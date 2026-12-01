@@ -19,6 +19,7 @@ Singleton {
     property var catalogueGeneration: null
     property var catalogueAliases: ({})
     property var backends: []
+    property var backendIssues: ({})
     property bool backendsKnown: false
     property string inferenceBackend: "auto"
     property bool resetBackend: false
@@ -51,6 +52,7 @@ Singleton {
     readonly property string selectedModel: models.find(row => row.id === preferredModel)?.id || models.find(row => row.downloaded && loaded.some(item => item.id === row.id))?.id || models.find(row => row.downloaded)?.id || (!online ? preferredModel : "")
     readonly property var selectedEntry: models.find(row => row.id === selectedModel) ?? null
     readonly property bool supportsTools: selectedEntry?.supportsTools ?? false
+    readonly property string backendIssue: online && backendsKnown && selectedEntry?.recipe === "llamacpp" && inferenceBackend !== "auto" ? backendIssues[inferenceBackend] || "" : ""
     readonly property var selectedLoaded: loaded.find(row => row.id === (selectedEntry?.target || selectedModel)) ?? null
     readonly property var selectedDownload: downloads.find(row => row.model_name === (selectedEntry?.target || selectedModel) && row.status !== "completed") ?? null
     readonly property bool modelAvailable: selectedEntry?.downloaded ?? false
@@ -841,6 +843,7 @@ Singleton {
                         root.backendsKnown = false;
                     if (value.backends !== undefined) {
                         root.backends = value.backends;
+                        root.backendIssues = value.backendIssues || {};
                         root.backendsKnown = true;
                     }
                     root.installed = !!value.installed;

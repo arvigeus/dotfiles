@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Update the user's installed Lemonade backends and downloaded models."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+UNIT = 'lemond.service'
+UPDATE_STATES = {'update_required', 'update_available'}
+NAME = re.compile(r'[a-z0-9][a-z0-9_-]*\Z')
+
+
+def settings():
+    directory = (
+        Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'lemonade'
+    )
+    path = directory / 'config.json'
+    config = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(config, dict):
+        raise ValueError('Invalid Lemonade configuration.')
+    port = config.get('port', 13305)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('Invalid Lemonade port.')
+    env = dict(os.environ)
+    path = directory / 'lemond.conf'
+    if path.exists():
+        for line in path.read_text().splitlines():
+            fields = shlex.split(line, comments=True)
+            if len(fields) == 1 and '=' in fields[0]:
+                name, value = fields[0].split('=', 1)
+                if name in ('LEMONADE_API_KEY', 'LEMONADE_ADMIN_API_KEY'):
+                    env.setdefault(name, value)
+    return port, env
+
+
+def query(port, env, path):
+    headers = {}
+    key = env.get('LEMONADE_API_KEY') or env.get('LEMONADE_ADMIN_API_KEY')
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
+    request = urllib.request.Request(f'http://127.0.0.1:{port}{path}', headers=headers)
+    # Never send local credentials through an environment-configured proxy.
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with client.open(request, timeout=15) as response:
+        return json.load(response)
+
+
+def health(port, env, version=None):
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            result = query(port, env, '/v1/health')
+            if version is None or result.get('version') == version:
+                return result
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError:
+            if time.monotonic() >= deadline:
+                raise
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                'Lemonade did not start with the installed server version.'
+            )
+        time.sleep(0.2)
+
+
+def connect(port, env, check):
+    system = subprocess.run(
+        ['systemctl', 'show', UNIT, '-p', 'ActiveState', '--value'],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    ).stdout.strip()
+    if system in ('active', 'activating', 'deactivating'):
+        raise RuntimeError(
+            'The system Lemonade service is running; this updater manages the user service.'
+        )
+    subprocess.run(['systemctl', '--user', 'start', UNIT], check=True, timeout=30)
+    status = health(port, env)
+    installed = (
+        subprocess.run(
+            ['lemond', '--version'],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        .stdout.strip()
+        .split()[-1]
+    )
+    if status.get('version') == installed:
+        return
+    downloads = query(port, env, '/v1/downloads')
+    jobs = downloads if isinstance(downloads, list) else downloads['downloads']
+    busy = (
+        any(
+            row.get('is_busy') or row.get('is_streaming') or row.get('pinned')
+            for row in status.get('all_models_loaded', [])
+        )
+        or any(
+            row.get('status') not in ('completed', 'failed', 'cancelled', 'paused')
+            for row in jobs
+        )
+        or status.get('model_sync', {}).get('status', 'idle')
+        not in (
+            'idle',
+            'success',
+            'failed',
+            'cancelled',
+            'completed',
+        )
+    )
+    if check or busy:
+        raise RuntimeError(
+            'The running Lemonade server does not match the installed package. '
+            'Restart it when idle and rerun lemonade-update.'
+        )
+    print('Restarting idle Lemonade to use the updated server package.', flush=True)
+    subprocess.run(['systemctl', '--user', 'restart', UNIT], check=True, timeout=30)
+    health(port, env, installed)
+
+
+def backend_updates(info):
+    updates = []
+    for recipe, details in info['recipes'].items():
+        for name, backend in details.get('backends', {}).items():
+            if backend.get('state') in UPDATE_STATES:
+                if not NAME.fullmatch(recipe) or not NAME.fullmatch(name):
+                    raise ValueError('Lemonade returned an invalid backend name.')
+                updates.append(f'{recipe}:{name}')
+    return sorted(updates)
+
+
+def update(check=False):
+    if os.geteuid() == 0:
+        raise RuntimeError('Run lemonade-update as your desktop user, without sudo.')
+    port, env = settings()
+    connect(port, env, check)
+    command = ['lemonade', '--no-discovery', '--host', '127.0.0.1', '--port', str(port)]
+    pending = backend_updates(query(port, env, '/v1/system-info'))
+    failed = False
+    for spec in pending:
+        print(f'{"Would update" if check else "Updating"} backend {spec}', flush=True)
+        if not check:
+            result = subprocess.run([*command, 'backends', 'install', spec], env=env)
+            failed |= result.returncode != 0
+    if not check and pending:
+        remaining = set(backend_updates(query(port, env, '/v1/system-info'))) & set(
+            pending
+        )
+        if remaining:
+            print(
+                'Backends still need updates: ' + ', '.join(sorted(remaining)),
+                file=sys.stderr,
+            )
+            failed = True
+    if not pending:
+        print('Installed backends are up to date.', flush=True)
+    print(
+        'Checking downloaded models.' if check else 'Updating downloaded models.',
+        flush=True,
+    )
+    result = subprocess.run(
+        [*command, 'update-models', '--wait', *(['--check'] if check else [])],
+        env=env,
+    )
+    return int(failed or result.returncode != 0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        '--check', action='store_true', help='Check updates without downloading them.'
+    )
+    args = parser.parse_args()
+    try:
+        return update(args.check)
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        IndexError,
+        subprocess.SubprocessError,
+    ) as error:
+        print(f'Lemonade update failed: {error}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

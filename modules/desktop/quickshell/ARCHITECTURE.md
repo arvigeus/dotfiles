@@ -449,10 +449,14 @@ the service sends a notification.
 
 `assistant.json` stores `model`, `length`, `style`, per-model/alias `thinking`,
 and a global llama.cpp backend choice. Installed backend choices come from the
-optional `/v1/system-info` endpoint and refresh when the options open. Explicit
-choices use `/v1/load` without saving Lemonade model options before chat; they
-reuse a matching loaded model and refuse to reload a busy or pinned one. Returning
-to Automatic requests a native load without a backend override so Lemonade's
+optional `/v1/system-info` endpoint and refresh when the options open. Backend
+choices accept `installed`, `update_available` and `update_required` backends:
+Lemonade's native model-load path installs required runtime updates. Unusable
+backends retain Lemonade's status message and action in the drawer and send
+errors, so a manual setup failure is distinguishable from unsupported hardware.
+Explicit choices use `/v1/load` without saving Lemonade model options before
+chat; they reuse a matching loaded model and refuse to reload a busy or pinned
+one. Returning to Automatic requests a native load without a backend override so Lemonade's
 model and server defaults apply, including after a shell restart. Automatic keeps
 the ordinary first-send path until that switch is made. Other model recipes ignore
 the choice. No model list is stored in this configuration.

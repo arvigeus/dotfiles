@@ -718,17 +718,31 @@ def chat_models(data, *, catalogue=False, aliases=None):
     )
 
 
-def installed_llamacpp_backends(url):
+def llamacpp_backends(url):
     info = get_json(url + '/v1/system-info')
     backends = info.get('recipes', {}).get('llamacpp', {}).get('backends', {})
-    return sorted(
-        name
+    return {
+        name: details
         for name, details in backends.items()
         if isinstance(name, str)
         and re.fullmatch(r'[a-z0-9_-]+', name)
         and isinstance(details, dict)
-        and details.get('state') == 'installed'
+    }
+
+
+def backend_loadable(details):
+    # Lemonade installs required runtime updates as part of loading a model.
+    # Rejecting update_required here prevents that native repair path.
+    return details.get('state') in ('installed', 'update_available', 'update_required')
+
+
+def backend_issue(name, details):
+    message = (
+        details.get('message')
+        or 'The backend is not installed or available in Lemonade.'
     )
+    action = details.get('action') or ''
+    return f'{name}: {message}' + (f' {action}' if action else '')
 
 
 def status(known_generation=None, known_aliases=None, need_backends=None):
@@ -770,7 +784,17 @@ def status(known_generation=None, known_aliases=None, need_backends=None):
         result['online'] = True
         if need_backends:
             try:
-                result['backends'] = installed_llamacpp_backends(url)
+                backends = llamacpp_backends(url)
+                result['backends'] = sorted(
+                    name
+                    for name, details in backends.items()
+                    if backend_loadable(details)
+                )
+                result['backendIssues'] = {
+                    name: backend_issue(name, details)
+                    for name, details in backends.items()
+                    if not backend_loadable(details)
+                }
             except (
                 OSError,
                 ValueError,
@@ -2845,13 +2869,10 @@ def chat(
     if entry['recipe'] == 'llamacpp' and (
         selected_backend != 'auto' or value.get('reset_backend') is True
     ):
-        if (
-            selected_backend != 'auto'
-            and selected_backend not in installed_llamacpp_backends(url)
-        ):
-            raise ValueError(
-                'The selected inference backend is not installed or available in Lemonade.'
-            )
+        if selected_backend != 'auto':
+            details = llamacpp_backends(url).get(selected_backend, {})
+            if not backend_loadable(details):
+                raise ValueError(backend_issue(selected_backend, details))
         aliases = model_aliases(url)
         target = model
         seen = set()

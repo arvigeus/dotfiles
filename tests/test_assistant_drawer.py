@@ -1031,7 +1031,12 @@ class AssistantBackendTests(unittest.TestCase):
 
     def test_backend_choice_loads_or_reuses_the_model_and_respects_busy_state(self):
         def exercise(
-            choice, loaded=None, reset=False, installed=True, recipe='llamacpp'
+            choice,
+            loaded=None,
+            reset=False,
+            installed=True,
+            recipe='llamacpp',
+            backend_state=None,
         ):
             calls = []
 
@@ -1044,9 +1049,14 @@ class AssistantBackendTests(unittest.TestCase):
                             'llamacpp': {
                                 'backends': {
                                     'rocm': {
-                                        'state': 'installed'
-                                        if installed
-                                        else 'installable'
+                                        'state': backend_state
+                                        or (
+                                            'installed' if installed else 'installable'
+                                        ),
+                                        'message': 'Backend update is required before use.'
+                                        if backend_state == 'update_required'
+                                        else '',
+                                        'action': 'lemonade backends install llamacpp:rocm',
                                     },
                                     'vulkan': {'state': 'installed'},
                                 }
@@ -1099,6 +1109,15 @@ class AssistantBackendTests(unittest.TestCase):
             'recipe_options': {'llamacpp_backend': 'rocm'},
         }
         self.assertEqual(len(exercise('rocm', loaded_rocm)), 1)
+        for state in ('update_available', 'update_required'):
+            with self.subTest(state=state):
+                calls = exercise('rocm', backend_state=state)
+                self.assertTrue(calls[0][0].endswith('/load'))
+                self.assertEqual(
+                    calls[0][1],
+                    {'model_name': 'local', 'llamacpp_backend': 'rocm'},
+                )
+                self.assertTrue(calls[1][0].endswith('/chat/completions'))
         self.assertEqual(
             exercise('auto', loaded_rocm, reset=True)[0][1], {'model_name': 'local'}
         )
@@ -1113,24 +1132,53 @@ class AssistantBackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'in use or pinned'):
             exercise('rocm', loaded_vulkan | {'pinned': True})
 
-    def test_backend_discovery_only_offers_installed_backends(self):
+    def test_backend_status_keeps_updatable_backends_and_explains_setup_failures(self):
         info = {
             'recipes': {
                 'llamacpp': {
                     'backends': {
                         'vulkan': {'state': 'installed'},
-                        'rocm': {'state': 'installed'},
+                        'rocm': {'state': 'update_available'},
                         'cuda': {'state': 'unsupported'},
                         'cpu': {'state': 'installable'},
+                        'metal': {
+                            'state': 'update_required',
+                            'message': 'Backend update is required before use.',
+                            'action': 'lemonade backends install llamacpp:metal',
+                        },
+                        'halobox': {
+                            'state': 'action_required',
+                            'message': 'Container runtime unavailable.',
+                            'action': 'Install Podman.',
+                        },
                     }
                 }
             }
         }
-        with patch.object(backend, 'get_json', return_value=info):
-            self.assertEqual(
-                backend.installed_llamacpp_backends('http://localhost'),
-                ['rocm', 'vulkan'],
-            )
+
+        def get(url):
+            if url.endswith('/system-info'):
+                return info
+            if url.endswith('/health'):
+                return dict(models_generation=1)
+            if url.endswith('/internal/aliases'):
+                return dict(aliases=[])
+            if url.endswith('/downloads'):
+                return []
+            raise AssertionError(url)
+
+        with (
+            patch.object(backend, 'service', return_value=('user', {})),
+            patch.object(backend, 'server_url', return_value='http://localhost'),
+            patch.object(backend, 'get_json', side_effect=get),
+        ):
+            result = backend.status(1, {}, need_backends=True)
+        self.assertEqual(result['backends'], ['metal', 'rocm', 'vulkan'])
+        self.assertNotIn('metal', result['backendIssues'])
+        self.assertEqual(
+            result['backendIssues']['halobox'],
+            'halobox: Container runtime unavailable. Install Podman.',
+        )
 
     def test_incomplete_stream_and_server_errors_remain_failures(self):
         with self.assertRaisesRegex(ValueError, 'disconnected'):
@@ -1541,12 +1589,20 @@ ShellRoot {
    request.reload();request.waitForJob();check(JSON.parse(request.text()).backend==="rocm","backend not sent");
    prefs.reload();prefs.waitForJob();check(JSON.parse(prefs.text()).backend==="rocm","choice not saved");
    AssistantService.chooseBackend("auto");AssistantService.draft="again";check(AssistantService.send(),"auto send refused");
-  }else{
+  }else if(stage===2){
    if(AssistantService.generating)return;
    request.reload();request.waitForJob();const sent=JSON.parse(request.text());
    check(sent.backend==="auto"&&sent.reset_backend,"auto did not request default reload");
    prefs.reload();prefs.waitForJob();const saved=JSON.parse(prefs.text());
    check(saved.backend==="auto"&&saved.backend_reset,"auto reset was not persisted");
+   AssistantService.backendIssues={rocm:"ROCm update required. The installed inference backend must be updated before use. lemonade backends install llamacpp:rocm"};
+   AssistantService.inferenceBackend="rocm";
+   check(drawer.statusText.includes("lemonade backends install llamacpp:rocm"),"backend repair action is hidden");
+  }else{
+   const status=find(drawer,"assistantStatus");
+   check(status.visible&&status.lineCount>1&&!status.truncated,"backend repair action is clipped");
+   AssistantService.chooseBackend("auto");
+   check(!AssistantService.backendIssue&&!drawer.statusText.includes("update required"),"automatic retains stale backend issue");
    console.log("DISPLAY_PASS");Qt.quit();
   }
   stage++;tries=0;

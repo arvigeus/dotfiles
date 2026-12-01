@@ -649,6 +649,16 @@
     "desktop": "hyprland",
     "files": [
       {
+        "source": "modules/ai/lemonade/files/home/.config/topgrade.d/lemonade.toml",
+        "target": "home/.config/topgrade.d/lemonade.toml",
+        "mode": "0644"
+      },
+      {
+        "source": "modules/ai/lemonade/files/home/.local/bin/lemonade-update",
+        "target": "home/.local/bin/lemonade-update",
+        "mode": "0755"
+      },
+      {
         "source": "modules/ai/claude/files/etc/environment.d/claude.conf",
         "target": "/etc/environment.d/claude.conf",
         "mode": "0644"

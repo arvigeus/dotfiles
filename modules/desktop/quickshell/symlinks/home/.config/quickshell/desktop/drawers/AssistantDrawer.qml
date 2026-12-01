@@ -35,13 +35,31 @@ DrawerPage {
         }
     ]
     readonly property var backendChoices: {
-        const names = {rocm: "ROCm", vulkan: "Vulkan", cuda: "CUDA", cpu: "CPU", metal: "Metal", system: qsTr("System")};
-        const choices = [{id: "auto", label: qsTr("Automatic")}];
+        const names = {
+            rocm: "ROCm",
+            vulkan: "Vulkan",
+            cuda: "CUDA",
+            cpu: "CPU",
+            metal: "Metal",
+            system: qsTr("System")
+        };
+        const choices = [
+            {
+                id: "auto",
+                label: qsTr("Automatic")
+            }
+        ];
         for (const id of AssistantService.backends)
-            choices.push({id, label: names[id] || id});
+            choices.push({
+                id,
+                label: names[id] || id
+            });
         const selected = AssistantService.inferenceBackend;
         if (selected !== "auto" && !AssistantService.backends.includes(selected))
-            choices.push({id: selected, label: qsTr("%1 (unavailable)").arg(names[selected] || selected)});
+            choices.push({
+                id: selected,
+                label: qsTr("%1 (unavailable)").arg(names[selected] || selected)
+            });
         return choices;
     }
     readonly property var promptStarters: [
@@ -77,6 +95,8 @@ DrawerPage {
             return qsTr("Model download paused");
         if (job?.error)
             return job.error;
+        if (service.backendIssue)
+            return service.backendIssue;
         if (service.selectedEntry && !service.modelAvailable)
             return service.generating ? qsTr("Downloading %1…").arg(service.selectedModel) : qsTr("%1 will download on first message").arg(service.selectedModel);
         return "";
@@ -210,7 +230,7 @@ DrawerPage {
                     Layout.preferredWidth: 7
                     Layout.preferredHeight: 7
                     radius: width / 2
-                    color: AssistantService.changingServer ? Theme.warning : AssistantService.online ? Theme.success : Theme.muted
+                    color: AssistantService.changingServer || AssistantService.backendIssue ? Theme.warning : AssistantService.online ? Theme.success : Theme.muted
                 }
                 ShellText {
                     id: assistantStatus
@@ -218,7 +238,8 @@ DrawerPage {
                     Layout.fillWidth: true
                     text: root.statusText
                     color: Theme.muted
-                    elide: Text.ElideRight
+                    elide: AssistantService.backendIssue ? Text.ElideNone : Text.ElideRight
+                    wrapMode: AssistantService.backendIssue ? Text.Wrap : Text.NoWrap
                     font.pixelSize: Theme.smallFontSize
                 }
             }
