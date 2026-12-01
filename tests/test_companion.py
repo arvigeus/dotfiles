@@ -36,6 +36,19 @@ def tone(seconds, rate=24000, amplitude=8000, frequency=220):
 
 
 class HelperTextTests(unittest.TestCase):
+    def test_voice_turn_starts_lemonade_after_capturing_speech(self):
+        path = Path('question.wav')
+        with (
+            mock.patch.object(helper, 'record', return_value=(path, '')),
+            mock.patch.object(helper, 'connect', return_value='http://localhost') as connect,
+            mock.patch.object(helper, 'transcribe', return_value='Hello') as transcribe,
+            mock.patch.object(helper, 'converse'),
+            mock.patch.object(helper, 'emit'),
+        ):
+            helper.turn({'listen': 'auto'})
+        connect.assert_called_once_with(True)
+        transcribe.assert_called_once_with(path, 'http://localhost')
+
     def test_stream_can_queue_another_line_while_synthesis_waits(self):
         started = threading.Event()
         release = threading.Event()
@@ -66,7 +79,7 @@ class HelperTextTests(unittest.TestCase):
         path = Path('question.wav')
         with (
             mock.patch.object(helper, 'settings', return_value={'language': 'en'}),
-            mock.patch.object(helper, 'transcriber', side_effect=OSError('offline')),
+            mock.patch.object(helper, 'catalogue', side_effect=OSError('offline')),
             mock.patch.object(helper, 'whisper_cli', return_value='[NOISE] Hello.'),
             mock.patch.object(helper, 'emit'),
         ):
@@ -166,7 +179,7 @@ def tool_stream(name, arguments):
 
 
 @contextlib.contextmanager
-def fake_lemonade(script=(), tts=True):
+def fake_lemonade(script=(), tts=True, chat=True):
     """A loopback Lemonade: status, models, scripted chat rounds, speech, transcription."""
     seen = []
     rounds = list(script)
@@ -211,6 +224,8 @@ def fake_lemonade(script=(), tts=True):
                         recipe='whispercpp',
                     ),
                 ]
+                if not chat:
+                    rows = [row for row in rows if 'chat' not in row['labels']]
                 self.reply({'data': rows})
             elif path in ('/v1/downloads', '/v1/load'):
                 self.reply([] if path == '/v1/downloads' else {'status': 'ok'})
@@ -415,6 +430,7 @@ class HelperProcessTests(unittest.TestCase):
                 'transcribing',
                 'heard',
                 'thinking',
+                'models',
                 'action',
                 'intent',
                 'speech',
@@ -425,7 +441,7 @@ class HelperProcessTests(unittest.TestCase):
             events,
         )
         self.assertEqual(events[2]['text'], 'What do bees eat?')
-        self.assertEqual(events[5]['arguments'], {'action': 'status'})
+        self.assertEqual(events[6]['arguments'], {'action': 'status'})
         speeches = [event for event in events if event['type'] == 'speech']
         self.assertEqual(
             [event['text'] for event in speeches],
@@ -630,6 +646,8 @@ class HelperProcessTests(unittest.TestCase):
                 dict(
                     type='models',
                     selected='Chat',
+                    voice=True,
+                    transcriber='Whisper-Small',
                     models=[
                         dict(id='Chat', vision=True),
                         dict(id='Second', vision=False),
@@ -643,6 +661,28 @@ class HelperProcessTests(unittest.TestCase):
         self.assertFalse(any(path in ('/v1/load', '/v1/pull') for path, _ in seen))
         payload = next(body for path, body in seen if path == '/v1/chat/completions')
         self.assertEqual(payload['model'], 'Second')
+        self.assertFalse(any(path.startswith('/v1/audio/') for path, _ in seen))
+
+    def test_prewarm_loads_the_selected_chat_and_downloaded_audio_models(self):
+        (self.config / 'companion.json').write_text(json.dumps({'model': 'Second'}))
+        with fake_lemonade() as (port, seen):
+            events = self.events(self.start(dict(op='warm'), port))
+        self.assertFalse(any(event['type'] in ('error', 'notice') for event in events))
+        self.assertEqual(
+            [body for path, body in seen if path == '/v1/load'],
+            [
+                dict(model_name=name)
+                for name in ('Second', 'kokoro-v1', 'Whisper-Small')
+            ],
+        )
+
+    def test_prewarm_works_with_only_a_transcription_model(self):
+        with fake_lemonade(chat=False, tts=False) as (port, seen):
+            self.events(self.start(dict(op='warm'), port))
+        self.assertEqual(
+            [body for path, body in seen if path in ('/v1/load', '/v1/pull')],
+            [dict(model_name='Whisper-Small')],
+        )
 
     def test_without_speech_model_lines_are_paced_for_reading_and_nothing_downloads(
         self,
@@ -667,11 +707,15 @@ class HelperProcessTests(unittest.TestCase):
         with fake_lemonade() as (port, seen):
             events = self.events(
                 self.start(
-                    dict(op='say', text='Hello there, friend!', voice=False), port
+                    dict(
+                        op='say', text='Hello there, friend!', start=True, voice=False
+                    ),
+                    port,
                 )
             )
         self.assertEqual([event['type'] for event in events], ['line', 'done'])
-        self.assertFalse(any(path == '/v1/audio/speech' for path, _ in seen))
+        self.assertEqual(seen, [])
+        self.assertFalse((self.log / 'systemctl').exists())
 
     def test_unavailable_lemonade_reports_offline_after_trying_the_user_unit(self):
         with fake_lemonade() as (port, _):
@@ -799,11 +843,9 @@ def emit(value):
     print(json.dumps(value), flush=True)
 op, text = request.get('op'), request.get('text', '')
 if op in ('warm', 'models'):
-    emit(dict(type='models', selected='Chat', models=[
+    emit(dict(type='models', selected='Chat', voice=True, transcriber='', models=[
         dict(id='Chat', vision=True), dict(id='Second', vision=False),
     ]))
-    if op == 'warm':
-        emit(dict(type='ready', voice=True, vision=True, model='Chat', transcriber=''))
 elif request.get('listen'):
     emit(dict(type='listening'))
     if request.get('followUp'):
@@ -887,7 +929,8 @@ ShellRoot {
         return JSON.parse(inbox.desktop(JSON.stringify({tool, args, context})));
     }
     readonly property var steps: [
-        [() => !!companion.window && companion.selectedChatModel?.vision === true, () => {
+        [() => !!companion.window, () => {
+            check(!companion.loadingModels && !helperText(), "idle startup contacted the model helper");
             check(companion.window.screen.name === "OUT-1", "wrong output: " + companion.window.screen.name);
             check(companion.behaviorId === "playful", "default behaviour " + companion.behaviorId);
         }],
@@ -997,7 +1040,8 @@ ShellRoot {
         [() => companion.phase === "idle" && helperText().includes("stdin:hold\\nstdin:stop"), () => {
             input.mouseClick(part("companionHitArea"), 72, 82, Qt.RightButton);
         }],
-        [() => companion.window.interactive && helperText().includes('"op": "models"'), () => {
+        [() => companion.window.interactive, () => {
+            check(!helperText().includes('"op": "models"'), "opening the main menu queried Lemonade");
             const menu = input.findChild(companion.window, "companionMenu");
             check(!!menu, "context menu was not created");
             const item = Array.from({length: menu.count}, (_, i) => menu.itemAt(i)).find(item => item.text === "Chat model");
@@ -1005,8 +1049,8 @@ ShellRoot {
             root.modelMenu = item.subMenu;
             click(item);
         }],
-        [() => root.modelMenu?.opened, () => {
-            check(companion.window.interactive && root.modelMenu.count === 2, "model menu did not accept input");
+        [() => root.modelMenu?.opened && companion.selectedChatModel?.vision === true, () => {
+            check(companion.window.interactive && companion.chatModels.length === 2, "model menu did not accept input");
             check(root.modelMenu.itemAt(0).marked, "default model was not marked");
             click(root.modelMenu.itemAt(1));
         }],
@@ -1040,8 +1084,22 @@ ShellRoot {
             fake({events: ["screencast>>1,monitor"]});
         }],
         [() => !companion.window && !companion.shown, () => fake({events: ["screencast>>0,monitor"]})],
-        [() => !!companion.window, () => { console.log("COMPANION_PASS"); Qt.quit(); }]
+        [() => !!companion.window, () => input.mouseClick(part("companionHitArea"), 72, 82, Qt.RightButton)],
+        [() => companion.window.interactive, () => {
+            const menu = input.findChild(companion.window, "companionMenu");
+            const prewarm = Array.from({length: menu.count}, (_, i) => menu.itemAt(i)).find(item => item.text === "Prewarm models on startup");
+            check(prewarm && !prewarm.checked, "prewarming should default to off");
+            click(prewarm);
+        }],
+        [() => companion.settings.prewarm === true, () => {
+            check(!helperText().includes('"op": "warm"'), "prewarmed before next launch");
+            nextLaunch.active = true;
+        }],
+        [() => nextLaunch.item?.selectedChatModel?.id === "Second" && helperText().includes('"op": "warm"'), () => {
+            console.log("COMPANION_PASS"); Qt.quit();
+        }]
     ]
+    LazyLoader { id: nextLaunch; active: false; Companion {} }
     property var modelMenu: null
     property var lastDrawer: []
     property string windowCommand: ""

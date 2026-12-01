@@ -59,6 +59,8 @@ Scope {
     property bool quitAfterReply: false
     property real micLevel: 0
     property var audioCapabilities: ({})
+    readonly property bool loadingModels: modelReader.running
+    property string modelError: ""
     property var chatModels: []
     property string defaultModel: ""
     readonly property var selectedChatModel: chatModels.find(row => row.id === settings.model) ?? chatModels.find(row => row.id === defaultModel)
@@ -338,9 +340,20 @@ Scope {
 
     function refreshModels(): void {
         if (!modelReader.running) {
+            modelError = "";
             modelReader.operation = "models";
             modelReader.running = true;
         }
+    }
+
+    function updateModels(event: var): void {
+        defaultModel = event.selected;
+        chatModels = event.models;
+        audioCapabilities = {
+            voice: event.voice,
+            transcriber: event.transcriber
+        };
+        modelError = "";
     }
 
     function selectModel(id: string): void {
@@ -554,7 +567,9 @@ Scope {
         if (!helper.accepting)
             return;
         const type = event.type;
-        if (type === "listening")
+        if (type === "models")
+            updateModels(event);
+        else if (type === "listening")
             recorderOpen = phase === "listening";
         else if (type === "listen_wait")
             followUpSeconds = event.seconds;
@@ -754,7 +769,8 @@ Scope {
         const requested = Quickshell.env("COMPANION_BEHAVIOR");
         behaviorId = behaviors[requested] ? requested : behaviors[settings.behavior] ? settings.behavior : "playful";
         screen = pinned ?? focusedScreen ?? Quickshell.screens[0] ?? null;
-        modelReader.running = true;
+        if (settings.prewarm === true)
+            modelReader.running = true;
         greeting.restart();
     }
 
@@ -939,17 +955,14 @@ Scope {
         stdout: SplitParser {
             onRead: data => {
                 const event = root.parse(data);
-                if (event.type === "models") {
-                    root.defaultModel = event.selected;
-                    root.chatModels = event.models;
-                } else if (event.type === "ready")
-                    root.audioCapabilities = {
-                        voice: event.voice,
-                        transcriber: event.transcriber
-                    };
+                if (event.type === "models")
+                    root.updateModels(event);
                 else if (event.type === "error" || event.type === "notice") {
-                    if (modelReader.operation === "models")
+                    if (event.type === "error") {
+                        root.modelError = event.error;
                         root.chatModels = [];
+                        root.audioCapabilities = {};
+                    }
                     console.warn("companion models:", event.error);
                 }
             }

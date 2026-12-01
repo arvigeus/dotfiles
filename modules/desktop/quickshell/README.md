@@ -170,8 +170,11 @@ playful reactions pause during Do Not Disturb, microphone use by other apps, or
 screen sharing. The **Timers** menu can start a 25-minute focus session, stop
 running timers, or open the clock and timer controls.
 
-Pip starts Lemonade when it opens and uses the Assistant's downloaded chat model
-by default. Choose a model with tool calling for desktop actions and a vision
+Pip loads each model on first use. For a faster
+first conversation, right-click Pip and enable **Prewarm models on startup**.
+The next launch prepares the selected chat model and available speech and
+transcription models. Pip uses the Assistant's downloaded chat model by
+default. Choose a model with tool calling for desktop actions and a vision
 model for screen questions. `lemonade pull kokoro-v1` adds its voice and
 `lemonade pull Whisper-Small` adds faster transcription. It can also transcribe
 with the local dictation model. Kokoro does not speak Bulgarian.

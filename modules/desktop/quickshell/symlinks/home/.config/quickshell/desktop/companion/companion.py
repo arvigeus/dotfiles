@@ -679,10 +679,6 @@ def voice_for(url):
     return Voice(url, voice or 'af_heart', speed)
 
 
-def chat_models(url):
-    return lemonade.chat_models({'data': list(catalogue(url).values())}) if url else []
-
-
 def preferred_model(rows):
     entries = {row['id']: row for row in rows}
     for wanted in (settings().get('model'), preference('assistant.json', 'model')):
@@ -693,12 +689,15 @@ def preferred_model(rows):
     )
 
 
-def report_models(rows):
+def report_models(models):
+    rows = lemonade.chat_models({'data': list(models.values())})
     entry = preferred_model(rows)
     emit(
         dict(
             type='models',
             selected=entry['id'] if entry else '',
+            voice=downloaded(models, TTS_MODEL),
+            transcriber=transcriber(models),
             models=[
                 dict(id=row['id'], vision='vision' in row['labels']) for row in rows
             ],
@@ -707,8 +706,7 @@ def report_models(rows):
     return entry
 
 
-def transcriber(url):
-    models = catalogue(url)
+def transcriber(models):
     wanted = settings().get('transcriber')
     for name in (wanted, *TRANSCRIBERS):
         if isinstance(name, str) and downloaded(models, name):
@@ -719,24 +717,24 @@ def transcriber(url):
 def warm():
     """Start Lemonade and load what conversations need, so the first is quick."""
     url = connect(True)
-    entry = report_models(chat_models(url))
-    if not entry:
-        raise Failure('model', 'No local chat model is downloaded.')
-    model = entry['id']
     models = catalogue(url)
+    entry = report_models(models)
     loads = []
-    backend = preference('assistant.json', 'backend')
-    options = {}
-    if entry['recipe'] == 'llamacpp' and re.fullmatch(r'[a-z0-9_-]+', backend or '-'):
-        if backend != 'auto':
+    if entry:
+        options = {}
+        backend = preference('assistant.json', 'backend')
+        if (
+            entry['recipe'] == 'llamacpp'
+            and backend != 'auto'
+            and re.fullmatch(r'[a-z0-9_-]+', backend)
+        ):
             options['llamacpp_backend'] = backend
-    loads.append((model, options))
+        loads.append((entry['id'], options))
     if downloaded(models, TTS_MODEL):
         loads.append((TTS_MODEL, {}))
-    heard = transcriber(url)
+    heard = transcriber(models)
     if heard:
         loads.append((heard, {}))
-    emit(dict(type='warming', model=model))
     for name, extra in loads:
         try:
             with lemonade.request(
@@ -745,15 +743,6 @@ def warm():
                 json.load(response)
         except (OSError, ValueError) as exc:
             emit(dict(type='notice', error=f'{name}: {exc}'))
-    emit(
-        dict(
-            type='ready',
-            model=model,
-            voice=downloaded(models, TTS_MODEL),
-            transcriber=heard,
-            vision='vision' in entry['labels'],
-        )
-    )
 
 
 def record(mode, follow_up):
@@ -951,7 +940,7 @@ def transcribe(path, url):
     )
     text = None
     try:
-        if url and (model := transcriber(url)):
+        if url and (model := transcriber(catalogue(url))):
             text = lemonade_transcribe(url, model, path, language)
             if not isinstance(text, str):
                 raise ValueError('Lemonade returned an invalid transcript.')
@@ -1249,9 +1238,13 @@ def instructions(behavior):
 
 
 def converse(url, behavior, question, attachments, request):
-    entry = preferred_model(chat_models(url))
+    entry = report_models(catalogue(url))
     if not entry:
         raise Failure('model', 'No local chat model is downloaded.')
+    if request.get('screen') is True:
+        if 'vision' not in entry['labels']:
+            raise Failure('model', 'Choose a vision model for screen questions.')
+        attachments.append(screenshot())
     model = entry['id']
     groups = behavior.get('tools', [])
     backend_names = {name for group in groups for name in TOOL_GROUPS.get(group, ())}
@@ -1392,7 +1385,7 @@ def turn(request):
             return
         emit({'type': 'transcribing'})
         try:
-            url = connect(False)
+            url = connect(True)
         except Failure as exc:
             emit(dict(type='notice', error=str(exc)))
         question = transcribe(path, url)
@@ -1408,8 +1401,6 @@ def turn(request):
             attachments = prepared['items']
             if prepared['error']:
                 emit(dict(type='notice', error=prepared['error']))
-        if request.get('screen') is True:
-            attachments.append(screenshot())
         if not question:
             question = (
                 "What's on my screen?"
@@ -1425,8 +1416,7 @@ def turn(request):
 
 
 def speak_text(text, start, voice=True):
-    url = connect(start)
-    speaker = Speaker(voice_for(url) if voice else Text(), 'all')
+    speaker = Speaker(voice_for(connect(start)) if voice else Text(), 'all')
     speaker.limit = 6000
     try:
         speaker.feed(text)
@@ -1447,7 +1437,7 @@ def main():
         if op == 'warm':
             warm()
         elif op == 'models':
-            report_models(chat_models(connect(False)))
+            report_models(catalogue(connect(True)))
         elif op == 'say':
             text = str(request.get('text', ''))[:6000]
             if not clean(text):

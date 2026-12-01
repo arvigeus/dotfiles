@@ -734,8 +734,11 @@ use or screen sharing.
 `companion.py` runs once per request under `timeout 0 setpriv --pdeathsig TERM`,
 like Space workers, so shell exit and cancellation reach its children. It reads
 one request line; a router thread then reads `stop`, `hold`, approval and intent
-replies from stdin. Requests are `warm` (start Lemonade and load the chat, voice
-and transcription models), `say`, `read` (the primary selection) and `turn`.
+replies from stdin. Starting Pip leaves Lemonade alone by default. The boolean
+`prewarm` preference in `companion.json` opts into a startup `warm` request for
+the selected chat model and downloaded voice and transcription models.
+`say` and `read` (the primary selection) use speech on demand. Text-only
+playback stays local to the companion helper.
 
 A turn records raw 16 kHz audio from `pw-record`. The noise floor learns from
 quiet frames, and hands-free recordings end after 0.8 s below the speech
@@ -749,8 +752,11 @@ available and falls back to `whisper-cli` with the dictation model. Bracketed
 noise annotations are dropped. Typed turns can carry dropped files or a
 screenshot of the focused output.
 
-The context menu refreshes the downloaded local chat catalogue through the
-`models` request. The saved companion preference takes priority, followed by
+Opening the Chat model submenu starts Lemonade if needed and reads the
+downloaded catalogue through a `models` request. Model discovery and chat
+turns both report capabilities to the UI. A screen question checks the chosen
+model's vision support before capturing the screen. The saved companion
+preference takes priority, followed by
 the Assistant's downloaded choice, a downloaded tool-calling model, and then
 any downloaded chat model. Both the picker and inference use this catalogue.
 Inference checks download status again before sending the chat request.

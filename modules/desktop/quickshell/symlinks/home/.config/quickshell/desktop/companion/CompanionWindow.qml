@@ -343,10 +343,7 @@ PanelWindow {
         width: 290
         padding: 6
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        onAboutToShow: {
-            window.menuContext = window.companion.context();
-            window.companion.refreshModels();
-        }
+        onAboutToShow: window.menuContext = window.companion.context()
         delegate: ShellMenuItem {}
         background: Surface {
             color: Theme.background
@@ -374,7 +371,7 @@ PanelWindow {
         }
         ShellMenuItem {
             text: qsTr("What's on my screen?")
-            enabled: window.companion.selectedChatModel?.vision === true
+            enabled: window.companion.selectedChatModel?.vision !== false
             onTriggered: window.companion.ask("", {
                 screen: true
             })
@@ -419,7 +416,7 @@ PanelWindow {
         Menu {
             id: chatModelMenu
             title: qsTr("Chat model")
-            enabled: window.companion.chatModels.length > 1
+            onAboutToShow: window.companion.refreshModels()
             popupType: Popup.Item
             cascade: false
             width: menu.width
@@ -427,6 +424,12 @@ PanelWindow {
             background: Surface {
                 color: Theme.background
                 radius: Theme.controlRadius
+            }
+            ShellMenuItem {
+                visible: !window.companion.chatModels.length
+                height: visible ? implicitHeight : 0
+                enabled: false
+                text: window.companion.loadingModels ? qsTr("Checking downloaded models…") : window.companion.modelError || qsTr("No downloaded chat models")
             }
             Instantiator {
                 model: window.companion.chatModels
@@ -439,6 +442,14 @@ PanelWindow {
                 onObjectAdded: (index, object) => chatModelMenu.insertItem(index, object)
                 onObjectRemoved: (index, object) => chatModelMenu.removeItem(object)
             }
+        }
+        ShellMenuItem {
+            text: qsTr("Prewarm models on startup")
+            checkable: true
+            checked: window.companion.settings.prewarm === true
+            onTriggered: window.companion.save({
+                prewarm: checked
+            })
         }
         Menu {
             id: timerMenu
