@@ -1,0 +1,29 @@
+# Repository metadata used by release and issue reviews.
+prefix_rule(
+    pattern = ["gh", ["release", "issue", "pr"], ["list", "view"]],
+    decision = "allow",
+)
+prefix_rule(pattern = ["gh", "repo", ["list", "view"]], decision = "allow")
+prefix_rule(
+    pattern = ["gh", "search", ["commits", "issues", "prs", "repos"]],
+    decision = "allow",
+)
+prefix_rule(
+    pattern = ["glab", ["release", "issue", "mr"], ["list", "view"]],
+    decision = "allow",
+)
+prefix_rule(pattern = ["glab", "repo", ["list", "search", "view"]], decision = "allow")
+
+# Both CLIs stop parsing options at -- and accept a single endpoint after it.
+prefix_rule(
+    pattern = ["gh", "api", "--hostname", "github.com", "--method", "GET", "--"],
+    decision = "allow",
+)
+prefix_rule(
+    pattern = [
+        "glab", "api", "--hostname",
+        ["gitlab.com", "gitlab.archlinux.org", "gitlab.freedesktop.org"],
+        "--method", "GET", "--",
+    ],
+    decision = "allow",
+)

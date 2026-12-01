@@ -9,8 +9,16 @@ run_as_user() {
     runuser -u "$user" -- env HOME="$user_home" \
         XDG_CONFIG_HOME="$user_home/.config" XDG_DATA_HOME="$user_home/.local/share" \
         XDG_STATE_HOME="$user_home/.local/state" XDG_CACHE_HOME="$user_home/.local/cache" \
+        CARGO_HOME="$user_home/.local/share/cargo" RUSTUP_HOME="$user_home/.local/share/rustup" \
         bash -lc 'exec "$@"' bash "$@"
 }
+
+# AUR builds can need Rust too; module hooks run after package installation.
+if jq -e '(.packages // []) | index("rustup") != null' "$config" > /dev/null; then
+    run_as_user rustup toolchain install stable --profile default \
+        --component clippy --component rustfmt --component rust-src --component rust-analyzer
+    run_as_user rustup default stable
+fi
 
 mapfile -t aur < <(jq -r '.extra.aur_packages[]' "$config")
 if ((${#aur[@]})); then
@@ -37,7 +45,7 @@ if ((${#aur[@]})); then
 fi
 
 while IFS= read -r crate; do
-    run_as_user env CARGO_HOME="$user_home/.local/share/cargo" cargo install --locked -- "$crate"
+    run_as_user cargo install --locked -- "$crate"
 done < <(jq -r '.extra.cargo_packages[]?' "$config")
 
 # Manage uv tools declared by selected modules. Keep a small ownership list so

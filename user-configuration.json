@@ -659,6 +659,11 @@
         "mode": "0644"
       },
       {
+        "source": "modules/ai/codex/files/home/.local/share/codex/rules/upstream-read.rules",
+        "target": "home/.local/share/codex/rules/upstream-read.rules",
+        "mode": "0644"
+      },
+      {
         "source": "modules/ai/copilot/files/etc/environment.d/copilot.conf",
         "target": "/etc/environment.d/copilot.conf",
         "mode": "0644"
@@ -4127,7 +4132,7 @@
     "uv",
     "ruff",
     "ty",
-    "rust",
+    "rustup",
     "lldb",
     "bat",
     "git-delta",

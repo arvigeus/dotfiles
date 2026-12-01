@@ -40,6 +40,10 @@ user, with `CARGO_HOME=~/.local/share/cargo`; it never installs into the staging
 home or compiles as root. Cargo skips installed current versions without forced
 rebuilds. Its toolchain must be declared by the owning language module. The
 system Cargo environment adds that directory's `bin` to the desktop PATH.
+When native packages declare `rustup`, the executor initializes the user's stable
+toolchain before either AUR or Cargo builds. Both package builds and toolchain
+setup receive the real user's Cargo and rustup homes, independent of staging.
+See [language toolchains](../modules/dev/languages/ARCHITECTURE.md).
 
 `extra.uv_tools` is a list of `{name, source}` records. The installer runs
 `uv tool install --upgrade --from SOURCE NAME` as the regular user. It records

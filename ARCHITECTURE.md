@@ -97,7 +97,8 @@ Aliases and other interactive Bash settings go in `files/etc/bash.bashrc.d/*.sh`
 which `/etc/bash.bashrc` sources. The managed `~/.bashrc` is empty so the
 system-wide settings take effect. Cache files use `~/.local/cache`; the Codex
 desktop runtime installer still creates `~/.cache/codex-runtimes`. Codex,
-Cargo, Go, Pi, and Copilot CLI use `~/.local/share/{codex,cargo,go,pi,copilot}`.
+Cargo, rustup, Go, Pi, and Copilot CLI use
+`~/.local/share/{codex,cargo,rustup,go,pi,copilot}`.
 Go's build cache and npm use XDG cache paths; npm config uses XDG config. Claude
 Code stores its config under `~/.config/claude`; its separate `~/.claude.json`
 remains at home. GnuPG keeps its standard private `~/.gnupg` home. Code - OSS extensions use

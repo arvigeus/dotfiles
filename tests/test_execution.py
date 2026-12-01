@@ -92,24 +92,30 @@ TEXT
             )
             for command in commands.iterdir():
                 command.chmod(0o755)
-            result = subprocess.run(
-                [
-                    'bash',
-                    str(REPO / 'scripts/extra-packages.sh'),
-                    str(config),
-                    'tester',
-                ],
-                env=dict(
-                    os.environ,
-                    PATH=str(commands) + ':' + os.environ['PATH'],
-                    HOME=str(root / 'staging'),
-                    CARGO_HOME=str(root / 'staging/cargo'),
-                    ACCOUNT_RECORD=f'tester:x:1000:1000::{home}:/bin/bash',
-                    CALL_LOG=str(log),
-                ),
-                capture_output=True,
-                text=True,
+            environment = dict(
+                os.environ,
+                PATH=str(commands) + ':' + os.environ['PATH'],
+                HOME=str(root / 'staging'),
+                CARGO_HOME=str(root / 'staging/cargo'),
+                RUSTUP_HOME=str(root / 'staging/rustup'),
+                ACCOUNT_RECORD=f'tester:x:1000:1000::{home}:/bin/bash',
+                CALL_LOG=str(log),
             )
+
+            def install():
+                return subprocess.run(
+                    [
+                        'bash',
+                        str(REPO / 'scripts/extra-packages.sh'),
+                        str(config),
+                        'tester',
+                    ],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                )
+
+            result = install()
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(len(calls), 2)
@@ -117,10 +123,48 @@ TEXT
                 self.assertEqual(call[:3], ['-u', 'tester', '--'])
                 self.assertIn('HOME=' + str(home), call)
                 self.assertIn('CARGO_HOME=' + str(home / '.local/share/cargo'), call)
+                self.assertIn('RUSTUP_HOME=' + str(home / '.local/share/rustup'), call)
                 self.assertEqual(
                     call[-5:], ['cargo', 'install', '--locked', '--', crate]
                 )
                 self.assertFalse(any('staging' in value for value in call))
+
+            # A fresh rustup installation must be usable before any crate builds.
+            data = json.loads(config.read_text())
+            data['packages'] = ['rustup']
+            config.write_text(json.dumps(data))
+            log.unlink()
+            result = install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len(calls), 4)
+            setup = calls[0][calls[0].index('rustup') :]
+            self.assertEqual(setup[:4], ['rustup', 'toolchain', 'install', 'stable'])
+            self.assertEqual(setup[setup.index('--profile') + 1], 'default')
+            for component in ('clippy', 'rustfmt', 'rust-src', 'rust-analyzer'):
+                self.assertIn(('--component', component), list(zip(setup, setup[1:])))
+            self.assertEqual(calls[1][-3:], ['rustup', 'default', 'stable'])
+            for call in calls:
+                self.assertEqual(call[:3], ['-u', 'tester', '--'])
+                self.assertIn('HOME=' + str(home), call)
+                self.assertIn('CARGO_HOME=' + str(home / '.local/share/cargo'), call)
+                self.assertIn('RUSTUP_HOME=' + str(home / '.local/share/rustup'), call)
+                self.assertFalse(any('staging' in value for value in call))
+            self.assertEqual(
+                calls[2][-5:], ['cargo', 'install', '--locked', '--', 'tokei']
+            )
+            self.assertEqual(
+                calls[3][-5:], ['cargo', 'install', '--locked', '--', 'just']
+            )
+
+            # A failed toolchain download must stop before invoking Cargo.
+            with (commands / 'runuser').open('a') as runner:
+                runner.write('sys.exit(7 if "toolchain" in sys.argv else 0)\n')
+            log.unlink()
+            result = install()
+            self.assertEqual(result.returncode, 7, result.stderr)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len(calls), 1)
 
     def test_xdg_folders_are_published_without_staging_paths(self):
         with tempfile.TemporaryDirectory() as directory:
