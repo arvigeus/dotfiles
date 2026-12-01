@@ -5,6 +5,7 @@ user=${1:?Username required}
 extensions=(
     npm:pi-web-access
     npm:pi-lens
+    npm:modern-web-guidance
 )
 IFS=: read -r _ _ user_uid _ _ user_home _ < <(getent passwd "$user")
 [[ $user_uid != 0 && $user_home == /* && $user_home != / ]]
