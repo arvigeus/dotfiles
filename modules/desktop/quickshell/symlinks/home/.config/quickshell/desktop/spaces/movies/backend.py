@@ -38,6 +38,7 @@ from spaces.movies.records import (
     official_anime_title,
     omdb_title,
     tmdb_credits,
+    tmdb_release_dates,
     tmdb_title,
     tmdb_trailers,
 )
@@ -1131,20 +1132,29 @@ class Backend:
             return self.anime_details(r)
         t = r['title']
         cached = self.get('detail:' + self.canonical(t['id']), 86400)
-        if cached and not r.get('refresh'):
+        if (
+            cached
+            and not r.get('refresh')
+            and (
+                t['kind'] != 'movie'
+                or 'releaseDates' in cached
+                or not self.config().get('tmdb_key')
+            )
+        ):
             return cached
         errors = []
         result = None
         if self.config().get('tmdb_key'):
             try:
                 t = self.identity(t)
-                result = tmdb_title(
-                    self.tmdb(
-                        f'{t["kind"]}/{t["tmdbId"]}',
-                        append_to_response='external_ids,credits,videos',
-                    ),
-                    t['kind'],
+                data = self.tmdb(
+                    f'{t["kind"]}/{t["tmdbId"]}',
+                    append_to_response='external_ids,credits,videos'
+                    + (',release_dates' if t['kind'] == 'movie' else ''),
                 )
+                result = tmdb_title(data, t['kind'])
+                if t['kind'] == 'movie':
+                    result['releaseDates'] = tmdb_release_dates(data)
                 if t.get('imdbId') and not result.get('imdbId'):
                     result['id'] = result['imdbId'] = t['imdbId']
             except MediaError as error:
@@ -1154,6 +1164,8 @@ class Backend:
                 d = self.omdb(i=t['imdbId'], plot='full')
                 if d:
                     result = omdb_title(d)
+                    if t['kind'] == 'movie':
+                        result['releaseDates'] = {}
             except MediaError as error:
                 errors.append(str(error))
         if result is None:

@@ -41,14 +41,75 @@ def setup(root):
 class MoviesSpaceTests(unittest.TestCase):
     run_qml = support.run_qml
 
+    def test_release_note_only_shows_known_upcoming_dates(self):
+        def release_setup(root):
+            setup(root)
+            from spaces.movies.backend import Backend
+
+            backend = Backend(
+                root / 'config/quickshell/desktop/spaces/movies/media.json',
+                root / 'data/quickshell/desktop/spaces/movies',
+                root / 'cache',
+            )
+            # Artwork cached before a detail refresh cannot restore obsolete dates.
+            movie = backend.get('title:tt001') | {
+                'releaseDates': {'home': '2099-01-01'}
+            }
+            backend.put('art:tt001', dict(title=movie, warnings=[], version=3))
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ InteractionState{id:interactions}
+ SpaceHost{id:host;interactionState:interactions}
+ property bool opened:false
+ function check(value,message){if(!value)throw Error(message);}
+ function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
+ Timer{interval:100;repeat:true;running:true;onTriggered:{try{
+  if(!opened){SpaceState.open("movies",Quickshell.screens[0]);opened=true;return;}
+  const page=host.currentPage;if(!page||!page.selected.id||page.busy)return;
+  const note=find(page,"movieReleaseNote");check(note,"release note missing");
+  page.releaseToday="2026-12-01";
+  function dates(value){page.selected=Object.assign({},page.selected,{releaseDates:value});}
+  check(!note.visible&&!note.text,"missing dates produced a notice");
+  dates({first:"1980-01-01",theatrical:"1980-02-01"});
+  check(!note.visible&&!note.text,"old movie without home metadata produced a notice");
+  dates({first:"2026-11-01",theatrical:"2026-11-20"});
+  check(!note.visible&&!note.text,"recent theatrical release with unknown home date produced a notice");
+  dates({first:"2026-12-10",theatrical:"2026-12-18"});
+  check(note.visible&&note.text==="Expected theatrical release: 18 December 2026","upcoming theatrical date missing: "+note.text);
+  dates({first:"2026-12-10"});
+  check(note.visible&&note.text==="Expected release: 10 December 2026","upcoming first release missing");
+  dates({theatrical:"2026-11-20",home:"2027-01-10"});
+  check(note.visible&&note.text==="Released theatrically · Expected home release: 10 January 2027","future home date missing: "+note.text);
+  page.localFiles=[{path:"/fixture.mkv",torrent:false}];
+  check(!note.visible&&!note.text,"local copy still shows a release notice");
+  page.localFiles=[];page.filesLoading=true;
+  check(!note.visible,"notice shown before local inventory was checked");page.filesLoading=false;
+  page.releaseToday="2027-01-10";
+  check(!note.visible&&!note.text,"note did not expire on release day");
+  page.releaseToday="2026-12-01";
+  dates({theatrical:"2026-12-18",home:"2026-11-30"});
+  check(!note.visible&&!note.text,"past home release did not override future theatrical date");
+  dates({home:"2027-01-10"});page.kind="tv";
+  check(!note.visible&&!note.text,"series shows a movie release notice");page.kind="movie";
+  SpaceState.close("movies");console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",String(error));Qt.quit();}}}
+ Timer{interval:9000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout");Qt.quit();}}
+}""",
+            setup=release_setup,
+        )
+
     def test_notifications_keep_torrent_review_and_report_completion_once(self):
         def notification_setup(root):
             setup(root)
             (root / 'spaces/movies/torrent_backend.py').write_text(
-                "import json,sys\n"
+                'import json,sys\n'
                 "job=dict(id='fixture-job',titleId='tt001',kind='movie',title='Fixture movie',"
                 "status='imported',active=False,progress=1,total=100,downloaded=100)\n"
-                "for line in sys.stdin:\n"
+                'for line in sys.stdin:\n'
                 " r=json.loads(line);print(json.dumps(dict(id=r['id'],error='Fixture queue failure') if r['op']=='queue' else dict(id=r['id'],result=[job] if r['op']=='jobs' else [])),flush=True)\n"
             )
 

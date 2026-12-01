@@ -1427,6 +1427,109 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(result['tmdbId'], 42)
         self.assertEqual(result['plot'], 'New plot')
 
+    def test_movie_details_use_earliest_release_dates_worldwide_and_clear_on_refresh(
+        self,
+    ):
+        self.configure({'tmdb_key': 'test', 'region': 'US'})
+        title = self.movie | {'tmdbId': 42}
+        # A pre-feature detail cache must not prevent the release-date lookup.
+        self.backend.put('detail:tt123', title)
+        data = {
+            'id': 42,
+            'title': 'Movie',
+            'release_date': '2026-12-18',
+            'release_dates': {
+                'results': [
+                    {
+                        'iso_3166_1': 'US',
+                        'release_dates': [
+                            {'type': 3, 'release_date': '2026-12-18T00:00:00Z'},
+                            {'type': 4, 'release_date': '2027-01-20T00:00:00Z'},
+                        ],
+                    },
+                    {
+                        'iso_3166_1': 'GB',
+                        'release_dates': [
+                            {'type': 1, 'release_date': '2026-11-01T00:00:00Z'},
+                            {'type': 2, 'release_date': '2026-12-10T00:00:00Z'},
+                            {'type': 5, 'release_date': '2027-01-10T00:00:00Z'},
+                            {'type': 4, 'release_date': '2026-02-30T00:00:00Z'},
+                            {'type': 4, 'release_date': ''},
+                            {'type': 99, 'release_date': '1900-01-01'},
+                        ],
+                    },
+                ]
+            },
+        }
+        expected = {
+            'first': '2026-11-01',
+            'theatrical': '2026-12-10',
+            'home': '2027-01-10',
+        }
+        with patch.object(self.backend, 'tmdb', return_value=data) as api:
+            result = self.backend.details({'title': title})
+            self.assertEqual(result['releaseDates'], expected)
+            self.assertIn('release_dates', api.call_args.kwargs['append_to_response'])
+            self.backend.details({'title': title})
+            self.assertEqual(api.call_count, 1)
+        # Artwork/catalogue saves retain dates; refreshed empty results clear them.
+        self.assertEqual(self.backend.save_title(title)['releaseDates'], expected)
+        with patch.object(
+            self.backend, 'tmdb', return_value={'id': 42, 'title': 'Movie'}
+        ):
+            result = self.backend.details({'title': result, 'refresh': True})
+        self.assertEqual(
+            result['releaseDates'], {'first': '', 'theatrical': '', 'home': ''}
+        )
+        self.assertEqual(
+            self.backend.get('title:tt123')['releaseDates'], result['releaseDates']
+        )
+
+    def test_tv_details_do_not_request_movie_release_dates(self):
+        self.configure({'tmdb_key': 'test'})
+        with patch.object(
+            self.backend, 'tmdb', return_value={'id': 42, 'name': 'Show'}
+        ) as api:
+            result = self.backend.details(
+                {'title': self.movie | {'kind': 'tv', 'tmdbId': 42}}
+            )
+        self.assertNotIn('release_dates', api.call_args.kwargs['append_to_response'])
+        self.assertNotIn('releaseDates', result)
+
+    def test_release_dates_ignore_missing_invalid_data_and_include_tv_home_release(
+        self,
+    ):
+        for releases in (
+            None,
+            {},
+            {'results': None},
+            {'results': [None, {'release_dates': None}]},
+        ):
+            with self.subTest(releases=releases):
+                self.assertEqual(
+                    m.tmdb_release_dates(
+                        {'release_date': 'invalid', 'release_dates': releases}
+                    ),
+                    {'first': '', 'theatrical': '', 'home': ''},
+                )
+        self.assertEqual(
+            m.tmdb_release_dates(
+                {
+                    'release_dates': {
+                        'results': [
+                            {
+                                'release_dates': [
+                                    {'type': 6, 'release_date': '2020-01-01'},
+                                    {'type': 4, 'release_date': '2027-01-01'},
+                                ]
+                            }
+                        ]
+                    }
+                }
+            )['home'],
+            '2020-01-01',
+        )
+
     def test_tmdb_episodes_load_seasons_and_episode_artwork(self):
         self.configure({'tmdb_key': 'test'})
         title = self.movie | {'kind': 'tv', 'tmdbId': 42}

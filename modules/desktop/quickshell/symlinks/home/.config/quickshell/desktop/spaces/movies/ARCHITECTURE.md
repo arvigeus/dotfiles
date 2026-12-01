@@ -83,6 +83,27 @@ is ready; failure retains the poster. Buffers reset on source changes. Pictures
 previews clear the prior original immediately, and logos reset immediately.
 Decode both layers for physical surface size.
 
+## Upcoming movie releases
+
+Movie details append TMDB's `release_dates` to the existing request and retain
+the earliest known worldwide first, theatrical (types 2/3), and home (digital,
+physical or TV: types 4/5/6) dates in `releaseDates`. The main release date also
+contributes to the first date only. Dates are validated calendar days; no date is
+estimated from a theatrical window or missing metadata. Empty refreshed dates
+replace old dates. Catalogue saves preserve them, and artwork replies cannot
+replace the detail response's release dates. Existing detail caches without this
+field are refreshed when a TMDB key is configured; subsequent reads use the usual
+24-hour detail cache and explicit Refresh bypass.
+
+The selected movie shows expected future theatrical/home dates, or its future
+first date when neither is known. A past theatrical date is mentioned only beside
+a future home date. Missing dates, a home release today or earlier, Series, and
+local copies produce no note. The note waits for local inventory, compares days
+in the desktop's time zone, and expires on the release day even with cached
+metadata. A minute timer updates the day only while a note is shown and the Space
+is active; showing the Space also updates it. Dates describe release schedules,
+not download availability or current cinema screenings.
+
 ## Artwork and response caches
 
 `ImageCache.qml` coalesces duplicate artwork requests through `ArtworkCache.qml`.

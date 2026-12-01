@@ -5,6 +5,7 @@ This boundary has no network or persistence side effects.
 
 import html
 import re
+from datetime import date
 
 
 class MediaError(Exception):
@@ -56,6 +57,50 @@ TMDB_GENRES = {
 
 def image_url(path, size='original'):
     return 'https://image.tmdb.org/t/p/' + size + path if path else ''
+
+
+def tmdb_release_dates(data):
+    """Earliest known dates worldwide, independent of viewing region."""
+    dates = {'first': '', 'theatrical': '', 'home': ''}
+
+    def keep(key, value):
+        if not isinstance(value, str) or not re.match(
+            r'^\d{4}-\d{2}-\d{2}(?:T|$)', value
+        ):
+            return
+        try:
+            day = date.fromisoformat(value[:10]).isoformat()
+        except ValueError:
+            return
+        if not dates[key] or day < dates[key]:
+            dates[key] = day
+
+    keep('first', data.get('release_date'))
+    releases = data.get('release_dates') or {}
+    if not isinstance(releases, dict):
+        return dates
+    countries = releases.get('results')
+    if not isinstance(countries, list):
+        return dates
+    for country in countries:
+        if not isinstance(country, dict):
+            continue
+        entries = country.get('release_dates')
+        if not isinstance(entries, list):
+            continue
+        for release in entries:
+            if not isinstance(release, dict):
+                continue
+            kind = release.get('type')
+            if kind not in (1, 2, 3, 4, 5, 6):
+                continue
+            value = release.get('release_date')
+            keep('first', value)
+            if kind in (2, 3):
+                keep('theatrical', value)
+            if kind in (4, 5, 6):
+                keep('home', value)
+    return dates
 
 
 def tmdb_title(d, kind):

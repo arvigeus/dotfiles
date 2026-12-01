@@ -69,6 +69,8 @@ FocusScope {
     property bool reviewPending: false
     property int watchIndex: 0
     property var localFiles: []
+    property string releaseToday: Qt.formatDate(new Date(), "yyyy-MM-dd")
+    readonly property string releaseNote: upcomingReleaseNote()
     property var torrentEpisode: ({})
     property string subtitlePath: ""
     property bool searchOpen: false
@@ -143,6 +145,32 @@ FocusScope {
 
     function fontSize(value) {
         return Math.round(value * MovieStyle.fontSize / 14);
+    }
+
+    function upcomingReleaseNote() {
+        if (kind !== "movie" || !selected.id || localFiles.length || filesLoading)
+            return "";
+
+        const dates = selected.releaseDates || {};
+        if (dates.home && dates.home <= releaseToday)
+            return "";
+
+        function label(day) {
+            const parts = day.split("-").map(Number);
+            return Qt.formatDate(new Date(parts[0], parts[1] - 1, parts[2]), "d MMMM yyyy");
+        }
+        const notes = [];
+        if (dates.theatrical && dates.theatrical > releaseToday)
+            notes.push("Expected theatrical release: " + label(dates.theatrical));
+        else if (dates.home && dates.theatrical)
+            notes.push("Released theatrically");
+
+        if (dates.home && dates.home > releaseToday)
+            notes.push("Expected home release: " + label(dates.home));
+        if (!notes.length && dates.first && dates.first > releaseToday)
+            notes.push("Expected release: " + label(dates.first));
+
+        return notes.join(" · ");
     }
 
     function updateCatalogue(items, append) {
@@ -740,7 +768,10 @@ FocusScope {
                     detailError = failure;
 
                 if (!failure) {
-                    applyDetails(result.title);
+                    const artwork = Object.assign({}, result.title);
+                    // Only details own release dates; cached artwork can predate a refresh.
+                    delete artwork.releaseDates;
+                    applyDetails(artwork);
                     artworkReady = true;
                     if (result.warnings.length)
                         detailError = "Some extra artwork or ratings could not load. " + result.warnings.join(" ");
@@ -995,6 +1026,7 @@ FocusScope {
             pagination.stop();
             searchDelay.stop();
         } else {
+            releaseToday = Qt.formatDate(new Date(), "yyyy-MM-dd");
             if (reviewPending && localMode) {
                 reviewPending = false;
                 scanDialog.open();
@@ -1187,6 +1219,13 @@ FocusScope {
 
         interval: 90
         onTriggered: root.hydrateSelection()
+    }
+
+    Timer {
+        interval: 60000
+        repeat: true
+        running: root.active && !!root.releaseNote
+        onTriggered: root.releaseToday = Qt.formatDate(new Date(), "yyyy-MM-dd")
     }
 
     Timer {
@@ -1435,7 +1474,6 @@ FocusScope {
                 searchDelay.stop();
                 root.browse(false);
             }
-
         }
 
         Item {
@@ -1667,6 +1705,15 @@ FocusScope {
                     Layout.minimumHeight: 28
                     ratings: root.selected.ratings || []
                     title: root.selected
+                }
+
+                MovieText {
+                    objectName: "movieReleaseNote"
+                    visible: !!root.releaseNote
+                    Layout.fillWidth: true
+                    text: root.releaseNote
+                    color: MovieStyle.muted
+                    wrapMode: Text.Wrap
                 }
 
                 Flow {
