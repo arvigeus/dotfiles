@@ -392,11 +392,27 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(still.read_bytes(), poster.read_bytes())
             self.assertEqual(engine.read_setting()['image'], poster.as_uri())
             self.assertEqual(engine.read_state()['status'], 'ready')
+            with patch.object(engine, 'hypr_query', return_value={}):
+                for _ in range(2):
+                    result = runtime.sync(
+                        {
+                            'monitors': [dict(monitors[0], dpmsStatus=False)],
+                            'clients': [],
+                        }
+                    )
+                    self.assertTrue(result['sleeping'])
+                    self.assertEqual(result['screens'], [])
+            self.assertFalse(
+                runtime.sync({'monitors': monitors, 'clients': []})['paused']
+            )
             client = {'monitor': 0, 'workspace': {'id': 1}, 'fullscreen': 2}
             self.assertTrue(
                 runtime.sync({'monitors': monitors, 'clients': [client]})['paused']
             )
-            self.assertEqual((self.root / 'pause.jsonl').read_text().split(), ['true'])
+            self.assertEqual(
+                (self.root / 'pause.jsonl').read_text().split(),
+                ['true', 'false', 'true'],
+            )
             pid = int((self.root / 'player.pid').read_text())
             setting.write_text(json.dumps(previous))
             self.assertEqual(runtime.sync({}), {'screens': []})

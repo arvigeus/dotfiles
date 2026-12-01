@@ -8,6 +8,7 @@ import "../movies"
 Item {
     id: root
     visible: false
+    property bool sleeping: false
     property bool animated: false
     property bool stopping: false
     property string selection: ""
@@ -88,6 +89,7 @@ Item {
         root.workerRestarts = 0;
         retry.stop();
         screens = [];
+        sleeping = false;
         refresh.restart();
     }
     function sync() {
@@ -102,6 +104,7 @@ Item {
         runtime.item.request("sync", {}, (result, error) => {
             pending = false;
             if (requestedGeneration === generation) {
+                sleeping = !error && !!result?.sleeping;
                 screens = error || !result ? [] : result.screens || [];
                 // Backoff budget covers consecutive worker failures, not a whole session.
                 if (!error)
@@ -145,7 +148,7 @@ Item {
         target: Hyprland
         enabled: root.animated && !root.failed && !root.retrying
         function onRawEvent(event) {
-            if (["fullscreen", "workspace", "workspacev2", "activespecial", "activespecialv2", "focusedmon", "monitoradded", "monitoraddedv2", "monitorremoved", "configreloaded"].includes(event.name)) {
+            if ((event.name === "custom" && event.data === "desktop-displays-changed") || ["fullscreen", "workspace", "workspacev2", "activespecial", "activespecialv2", "focusedmon", "monitoradded", "monitoraddedv2", "monitorremoved", "configreloaded"].includes(event.name)) {
                 refresh.restart();
             }
         }
@@ -163,7 +166,7 @@ Item {
         }
     }
     Timer {
-        interval: root.screens.length ? 5000 : 1000
+        interval: root.sleeping || root.screens.length ? 5000 : 1000
         repeat: true
         running: (root.animated && !root.failed && !root.retrying) || root.stopping
         onTriggered: root.sync()

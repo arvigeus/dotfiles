@@ -36,7 +36,7 @@ def run_qml(test, body, setup=None):
 
 # A stand-in for the input-method controller. It records its arguments in the
 # directory named by its first argument and keeps state there.
-CONTROLLER = """import json, sys, time
+CONTROLLER = """import json, os, sys, time
 from pathlib import Path
 here = Path(sys.argv[1])
 with open(here / 'calls.log', 'a') as log:
@@ -45,6 +45,8 @@ path = here / 'state.json'
 state = json.loads(path.read_text()) if path.exists() else dict(
     available=True, language='en', secondary='bg', running=False)
 action, *rest = sys.argv[2:]
+if 'INPUT_METHOD_CACHED_AVAILABLE' in os.environ:
+    (here / 'poll').write_text(os.environ['INPUT_METHOD_CACHED_AVAILABLE'])
 if (here / 'hang').exists():
     time.sleep(30)
 time.sleep(.1)
@@ -319,6 +321,7 @@ import "drawers"
 ShellRoot {
  FloatingWindow {visible:true;implicitWidth:480;implicitHeight:720;KeyboardDrawer{id:drawer;anchors.fill:parent;active:false}}
  property int stage:0
+ property int ticks:0
  Timer{interval:80;repeat:true;running:true;onTriggered:{try{
   if(stage===0){drawer.active=true;InputLanguage.refresh();InputLanguage.select("bg");InputLanguage.refresh();stage++;}
   else if(stage===1&&!InputLanguage.busy){
@@ -334,8 +337,8 @@ ShellRoot {
   }else if(stage===4)stage++; // Let the event debounce start its read.
   else if(stage===5&&!InputLanguage.busy){
    if(InputLanguage.keyboard!=="laptop")throw new Error("event keyboard lost");
-   console.log("DISPLAY_PASS");Qt.quit();
-  }
+   stage++;
+  }else if(stage===6 && ticks++ > 17){console.log("DISPLAY_PASS");Qt.quit();}
  }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
  Timer{interval:5000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout");Qt.quit();}}
 }
@@ -343,6 +346,7 @@ ShellRoot {
                 lambda root: install_controller(root, directory),
             )
             made = calls(directory)
+            self.assertEqual((Path(directory) / 'poll').read_text(), 'true')
         # One process per request; the pending refresh collapses into one read.
         self.assertEqual(made[:3], [['status'], ['select', 'bg'], ['status']])
         self.assertIn(['select', 'vi'], made)

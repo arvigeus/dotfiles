@@ -833,7 +833,7 @@ ShellRoot {
             for moment, request in hyprland.requests
             if request == 'j/clients' and stream['start'] < moment < stream['end']
         ]
-        self.assertTrue(refreshes, 'window order refresh waited for the stream')
+        self.assertEqual(len(refreshes), 1, 'repeated titles refreshed the client list')
 
     @unittest.skipUnless(shutil.which('dbus-run-session'), 'Private D-Bus is required')
     def test_notification_server_starts_despite_another_service_error(self):

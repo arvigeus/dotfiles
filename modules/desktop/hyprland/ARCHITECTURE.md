@@ -192,7 +192,8 @@ application idle inhibitor. The sleep command still checks logind sleep inhibito
 if one blocks the command after its condition succeeds, Hypridle has already
 fired the listener and will not retry until a new idle cycle. Manual lock, lid
 sleep, and before-sleep locks remain unconditional. Idle and system resume
-turn every display on with the DPMS dispatcher, then emit
+take the same session lock as blanking, so input during the policy check wakes
+every display after blanking completes. The wake hook then emits
 `desktop-displays-changed` so the display service reapplies adjustments it skipped
 while panels were dark.
 

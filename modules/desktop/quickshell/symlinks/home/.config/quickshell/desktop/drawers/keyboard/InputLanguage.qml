@@ -54,7 +54,7 @@ Singleton {
         keyboard = "";
         request("select", code);
     }
-    function request(action: string, code: string): void {
+    function request(action: string, code: string, cachedAvailability = false): void {
         if (requestActive) {
             if (action === "select")
                 selectionPending = code;
@@ -72,6 +72,9 @@ Singleton {
             finish(qsTr("The input language controller is not installed."), null);
             return;
         }
+        worker.environment = cachedAvailability ? {
+            INPUT_METHOD_CACHED_AVAILABLE: String(available)
+        } : {};
         worker.command = controller.concat(code ? [action, code] : [action]);
         worker.running = true;
     }
@@ -163,7 +166,8 @@ Singleton {
         interval: 1000
         repeat: true
         running: root.loaded && root.secondary === "vi"
-        onTriggered: root.refresh()
+        onTriggered: if (!root.busy)
+            root.request("status", root.keyboard, true)
     }
     Timer {
         id: layoutChanged

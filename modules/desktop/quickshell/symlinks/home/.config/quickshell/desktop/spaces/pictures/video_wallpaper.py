@@ -156,14 +156,14 @@ class Player:
         requirements()
         path = local_video(setting.get('video', ''))
         token = (setting['selection'], str(path))
-        if token != self.token or runtime.daemon:
+        if (self.token is not None and token != self.token) or runtime.daemon:
             runtime.stop()
         monitors = [m for m in request.get('monitors', []) if not m.get('disabled')]
         awake = any(m.get('dpmsStatus') is not False for m in monitors)
         if not self.process:
             if not awake:
                 runtime.publish('waiting')
-                return {'screens': []}
+                return {'screens': [], 'sleeping': True}
             layers = engine.hypr_query('layers')
             if any(
                 s.get('namespace') == 'mpvpaper'
@@ -209,9 +209,23 @@ class Player:
             raise ValueError(
                 'Video wallpaper playback stopped. Check video.log in the wallpaper runtime directory.'
             )
-        position = self.ipc.property(self.socket, 'time-pos')
-        if isinstance(position, (int, float)) and position > 0:
-            self.ready = True
+        # A sleeping output can lose its layer. On wake the player may need to
+        # run before the layer (or even its first frame) can appear again.
+        if awake and not self.ready:
+            position = self.ipc.property(self.socket, 'time-pos')
+            self.ready = isinstance(position, (int, float)) and position > 0
+        paused = not awake or (
+            self.ready
+            and engine.visible_fullscreen(monitors, request.get('clients', []))
+        )
+        if paused != self.paused:
+            if self.ipc.send(self.socket, ['set_property', 'pause', paused]):
+                self.paused = paused
+            elif self.ready:
+                raise ValueError('Could not control video wallpaper playback.')
+        if not awake:
+            self.started = time.monotonic()
+            return {'screens': [], 'sleeping': True}
         layers = engine.hypr_query('layers')
         screens = [
             m['name']
@@ -226,21 +240,12 @@ class Player:
             )
         ]
         if not self.ready or not screens:
-            if not awake:
-                self.started = time.monotonic()
-            if awake and time.monotonic() - self.started > 30:
+            if time.monotonic() - self.started > 30:
                 raise ValueError('Video wallpaper did not produce visible frames.')
             return {'screens': []}
         # Measure the timeout from the last visible frame, not from launch, so a
         # long-running wallpaper survives a brief output change or hotplug.
         self.started = time.monotonic()
-        paused = not awake or engine.visible_fullscreen(
-            monitors, request.get('clients', [])
-        )
-        if paused != self.paused:
-            if not self.ipc.send(self.socket, ['set_property', 'pause', paused]):
-                raise ValueError('Could not control video wallpaper playback.')
-            self.paused = paused
         if self.published != token:
             # Publish before reporting ready, under the runtime's control lock,
             # so Apply never succeeds with another choice's lock-screen still.

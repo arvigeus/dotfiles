@@ -95,7 +95,9 @@ systemd user manager reads them, and `/etc/profile.d/environment.sh` exports the
 same result to login shells; graphical sessions inherit it from the login shell.
 Aliases and other interactive Bash settings go in `files/etc/bash.bashrc.d/*.sh`,
 which `/etc/bash.bashrc` sources. The managed `~/.bashrc` is empty so the
-system-wide settings take effect. Cache files use `~/.local/cache`; the Codex
+system-wide settings take effect. Bash resolves mise-managed tools through shims.
+Use `mise exec -- command` when a command needs project-defined environment
+variables. Cache files use `~/.local/cache`; the Codex
 desktop runtime installer still creates `~/.cache/codex-runtimes`. Codex,
 Cargo, rustup, Go, Pi, and Copilot CLI use
 `~/.local/share/{codex,cargo,rustup,go,pi,copilot}`.

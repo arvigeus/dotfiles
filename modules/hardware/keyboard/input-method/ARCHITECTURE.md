@@ -13,6 +13,8 @@ started only on request.
 command for the integrated Quickshell UI. This is our UI's configuration, not a
 built-in Quickshell setting. The provider supports `status [keyboard]` and
 `select en|bg|vi`, returning `available`, `secondary`, `language`, and `running`
-as JSON. A failure exits non-zero with its reason as the first stderr line; the
+as JSON. The passive Vietnamese poll passes the previously confirmed capability in
+`INPUT_METHOD_CACHED_AVAILABLE` and uses `fcitx5-remote --check` to read the
+mode without starting the daemon. Explicit status reads probe availability. A failure exits non-zero with its reason as the first stderr line; the
 shell shows that line, and `--notify` sends it. No separate shell checkout is
 needed for Hyprland keyboard defaults.

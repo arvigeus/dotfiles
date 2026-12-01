@@ -19,6 +19,7 @@ case "$(basename "$0") $1 $2" in
         if [[ -n ${FAKE_HYPRCTL_FAIL:-} ]]; then echo 'hyprctl: boom' >&2; exit 1; fi ;;
     "hyprctl -j devices")
         echo '{"keyboards":[{"name":"laptop","main":true,"layout":"us,bg","active_layout_index":1}]}' ;;
+    "fcitx5-remote --check "*) echo 2 ;;
     "gdbus call"*) echo '(false,)' ;;
     "systemctl --user show") echo loaded ;;
 esac
@@ -94,6 +95,23 @@ class ControllerTests(unittest.TestCase):
             self.calls('notify-send'),
             ['Input method Could not change input language. ' + lines[1]],
         )
+
+    def test_vietnamese_status_poll_only_reads_the_current_mode(self):
+        directory = self.root / 'run/input-method/hyprland-a_b'
+        directory.mkdir(parents=True)
+        (directory / 'secondary').write_text('vi\n')
+        result = self.control('status', INPUT_METHOD_CACHED_AVAILABLE='true')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(
+            json.loads(result.stdout),
+            dict(
+                available=True,
+                secondary='vi',
+                language='vi',
+                running=True,
+            ),
+        )
+        self.assertEqual(self.log.read_text().splitlines(), ['fcitx5-remote --check'])
 
     def test_status_reads_the_event_keyboard_without_changing_anything(self):
         engine = self.root / 'share/fcitx5/inputmethod/unikey.conf'

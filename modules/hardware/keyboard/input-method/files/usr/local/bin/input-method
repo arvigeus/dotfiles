@@ -188,11 +188,16 @@ select_language() {
 status() {
     read_secondary
     local language=en active=false available=false state
-    if vietnamese_available; then available=true; fi
+    case ${INPUT_METHOD_CACHED_AVAILABLE:-} in
+        true | false) available=$INPUT_METHOD_CACHED_AVAILABLE ;;
+        *) if vietnamese_available; then available=true; fi ;;
+    esac
     if [[ $selected == vi ]]; then
-        if fcitx_running; then
+        # --check avoids activating an absent daemon and returns its mode in one call.
+        if ! command -v fcitx5-remote > /dev/null; then
+            active=false
+        elif state=$(run fcitx5-remote --check 2>&1); then
             active=true
-            state=$(run fcitx5-remote)
             case $state in
                 2) language='vi' ;;
                 0)
@@ -200,6 +205,13 @@ status() {
                     if [[ -r $directory/language ]]; then IFS= read -r language < "$directory/language" || true; fi
                     ;;
             esac
+        else
+            local code=$?
+            # An absent daemon returns 1 silently. Preserve transport errors.
+            if [[ -n $state || $code != 1 ]]; then
+                printf '%s\n' "$state" >&2
+                return "$code"
+            fi
         fi
     else
         # Alt+Shift changes the keyboard that received the keys, which need

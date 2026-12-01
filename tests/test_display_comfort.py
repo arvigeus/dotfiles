@@ -410,6 +410,53 @@ class IdleWrapperTests(unittest.TestCase):
             stream.write('\ndef broken(:\n')
         self.assertEqual((self.idle('allow-lock'), self.idle('allow-sleep')), (0, 2))
 
+    def test_wake_waits_for_pending_blank_then_restores_displays(self):
+        (self.helper / 'comfort.py').write_text(
+            'import subprocess, sys\n'
+            'print("checking", file=sys.stderr, flush=True)\n'
+            'input()\n'
+            'subprocess.run(["hyprctl", "blank"], check=True)\n'
+        )
+        # Run the installed hook expressions with the fixture binaries.
+        config = (WRAPPER.parents[3] / 'home/.config/hypr/hypridle.conf').read_text()
+        variables = {}
+        for line in config.splitlines():
+            if ' = ' in line:
+                key, value = line.strip().split(' = ', 1)
+                for name, replacement in variables.items():
+                    if name.startswith('$'):
+                        value = value.replace(name, replacement)
+                variables.setdefault(key, value)
+        (self.runtime.parent / 'bin/desktop-idle').symlink_to(WRAPPER)
+        with subprocess.Popen(
+            ['sh', '-c', variables['on-timeout']],
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as blank:
+            try:
+                self.assertEqual(blank.stderr.readline().strip(), 'checking')
+                with subprocess.Popen(
+                    ['sh', '-c', variables['on-resume']], env=self.env
+                ) as wake:
+                    try:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            wake.wait(timeout=0.2)
+                    finally:
+                        blank.communicate('continue\n', timeout=5)
+                    self.assertEqual(wake.wait(timeout=5), 0)
+            finally:
+                if blank.poll() is None:
+                    blank.communicate('continue\n', timeout=5)
+        self.assertEqual(
+            self.log.read_text().splitlines(),
+            [
+                'blank',
+                '--batch dispatch hl.dsp.dpms({action="on"}); dispatch hl.dsp.event("desktop-displays-changed")',
+            ],
+        )
+
     def test_only_a_confirmed_deferral_holds_locking_off(self):
         cases = {
             'print("defer"); raise SystemExit(1)': (1, 1),
