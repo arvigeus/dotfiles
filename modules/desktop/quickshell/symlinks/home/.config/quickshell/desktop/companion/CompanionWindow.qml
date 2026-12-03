@@ -7,15 +7,13 @@ import Quickshell.Wayland
 import "../ui"
 
 // A transparent Top-layer surface with the character at its bottom centre.
-// Only the character accepts input, so the rest passes through, and keyboard
-// focus is taken only while the menu or message box is open.
+// The character and visible controls accept input. The rest passes through.
 PanelWindow {
     id: window
 
     required property var companion
     readonly property alias puppet: puppet
     property bool holding: false
-    property var menuContext: null
     readonly property real screenWidth: screen?.width ?? width
     readonly property real screenHeight: screen?.height ?? height
     // The character's centre stays at least 80 px inside the screen.
@@ -23,7 +21,10 @@ PanelWindow {
     readonly property real homeBottom: clampBottom(companion.position.bottom ?? 16)
     readonly property real marginRight: companion.dragging ? companion.dragMargins.x : homeRight
     readonly property real marginBottom: companion.dragging ? companion.dragMargins.y : homeBottom
-    readonly property bool interactive: companion.composing || menu.visible || chatModelMenu.visible
+    readonly property real visibleLeft: Math.max(0, marginRight + width - screenWidth) + 4
+    readonly property real visibleRight: width - Math.max(0, -marginRight) - 4
+    readonly property real visibleWidth: Math.max(0, visibleRight - visibleLeft)
+    readonly property bool interactive: companion.composing || menu.visible || settingsMenu.visible || behaviorMenu.visible || chatModelMenu.visible
 
     function clampRight(value: real, peeking: bool): real {
         return Math.max(-(width / 2 + (peeking ? 20 : -80)), Math.min(screenWidth - width / 2 - 80, value));
@@ -33,10 +34,12 @@ PanelWindow {
     }
     // Cards centre over the character but stay inside the visible screen.
     function cardX(cardWidth: real): real {
-        const left = screenWidth - marginRight - width;
-        const visibleLeft = Math.max(0, -left) + 4;
-        const visibleRight = width - Math.max(0, -marginRight) - 4;
         return Math.max(visibleLeft, Math.min(visibleRight - cardWidth, puppet.x + puppet.width / 2 - cardWidth / 2));
+    }
+
+    function openLastReply(): void {
+        companion.composing = false;
+        companion.showDetails = true;
     }
 
     screen: companion.screen
@@ -66,12 +69,14 @@ PanelWindow {
     }
 
     HyprlandFocusGrab {
-        windows: [window]
+        windows: composer.pickingFiles ? [window, composer.attachmentWindow] : [window]
         active: window.interactive
         onCleared: {
             window.companion.composing = false;
-            menu.close();
             chatModelMenu.close();
+            behaviorMenu.close();
+            settingsMenu.close();
+            menu.close();
         }
     }
 
@@ -103,7 +108,7 @@ PanelWindow {
         running: window.visible
         asleep: window.companion.asleep
         calm: window.companion.calm
-        expression: window.companion.expression
+        expression: touch.pressed && !touch.interrupted && window.companion.phase === "idle" ? "curious" : window.companion.expression
         lively: !window.companion.quietDesktop && window.companion.tracking && !window.companion.cursorStill
         wander: window.companion.ambientAllowed && !window.companion.glancing && !window.companion.tracking
         gaze: window.companion.glancing ? window.companion.glance : window.cursorGaze
@@ -141,7 +146,7 @@ PanelWindow {
             id: hover
         }
         Timer {
-            running: hover.hovered && window.companion.phase === "idle"
+            running: hover.hovered && window.companion.phase === "idle" && !window.companion.handsFree
             interval: 1600
             onTriggered: {
                 window.companion.react(Math.random() < 0.3 ? "love" : "content", 2500);
@@ -151,17 +156,29 @@ PanelWindow {
             }
         }
         TapHandler {
+            id: touch
+            property bool interrupted: false
+            acceptedButtons: Qt.LeftButton
             longPressThreshold: 0.35
             onTapped: eventPoint => {
-                const point = hitArea.local(eventPoint.position);
-                window.companion.poke(point.x, point.y);
+                if (!touch.interrupted) {
+                    const point = hitArea.local(eventPoint.position);
+                    window.companion.poke(point.x, point.y);
+                }
             }
-            onDoubleTapped: window.companion.compose()
             onLongPressed: window.holding = window.companion.listen("hold")
-            onPressedChanged: if (!pressed && window.holding) {
-                window.holding = false;
-                window.companion.stopListening();
+            onPressedChanged: {
+                if (pressed)
+                    touch.interrupted = window.companion.interrupt();
+                else if (window.holding) {
+                    window.holding = false;
+                    window.companion.stopListening();
+                }
             }
+        }
+        TapHandler {
+            acceptedButtons: Qt.MiddleButton
+            onTapped: window.companion.compose()
         }
         TapHandler {
             acceptedButtons: Qt.RightButton
@@ -189,11 +206,14 @@ PanelWindow {
 
     Rectangle {
         id: bubble
-        readonly property bool interactive: visible && (more.visible || recordingControls.visible)
+        objectName: "companionBubble"
+        readonly property bool showsReply: window.companion.bubbleReply && !window.companion.showDetails && !window.companion.handsFree
+        readonly property bool interactive: visible && showsReply
+        readonly property real textWidth: Math.max(0, Math.min(300, window.visibleWidth - 28))
         readonly property real tail: Math.max(radius, Math.min(width - radius, puppet.x + puppet.width / 2 - x))
         visible: opacity > 0
-        opacity: window.companion.phase === "listening" || window.companion.bubbleText || (window.companion.status && window.companion.phase === "thinking") ? 1 : 0
-        width: Math.max(label.contentWidth, statusLine.visible ? statusLine.contentWidth : 0, more.visible ? more.implicitWidth : 0, recordingControls.visible ? recordingControls.implicitWidth : 0) + 28
+        opacity: window.companion.bubbleText || showsReply || (window.companion.status && window.companion.phase === "thinking") ? 1 : 0
+        width: Math.min(window.visibleWidth, Math.max(label.contentWidth, statusLine.visible ? statusLine.contentWidth : 0, showsReply ? replyLink.implicitWidth : 0) + 28)
         height: content.implicitHeight + 20
         x: window.cardX(width)
         y: puppet.y + 14 - height
@@ -225,7 +245,7 @@ PanelWindow {
             spacing: 4
             Text {
                 id: label
-                width: 300
+                width: bubble.textWidth
                 visible: text !== ""
                 text: window.companion.bubbleText
                 wrapMode: Text.Wrap
@@ -238,49 +258,28 @@ PanelWindow {
             }
             Text {
                 id: statusLine
-                width: 300
-                visible: window.companion.phase === "listening" || (window.companion.status !== "" && window.companion.phase === "thinking")
-                text: {
-                    if (window.companion.phase !== "listening")
-                        return window.companion.status;
-                    if (!window.companion.recorderOpen)
-                        return qsTr("Opening microphone…");
-                    const seconds = window.companion.followUpSeconds;
-                    return seconds > 0 ? qsTr("Listening for a follow-up · %1 s").arg(seconds) : qsTr("Microphone open");
-                }
+                width: bubble.textWidth
+                visible: text !== "" && window.companion.phase === "thinking"
+                text: window.companion.status
                 color: "#8a8170"
                 font.family: Theme.fontFamily
                 font.pixelSize: 13
             }
-            Row {
-                id: recordingControls
-                visible: window.companion.phase === "listening"
-                spacing: 6
-                ShellButton {
-                    objectName: "companionStopCapture"
-                    text: qsTr("Stop")
-                    onClicked: window.companion.stopCapture()
-                }
-                ShellButton {
-                    text: qsTr("Send now")
-                    enabled: window.companion.recorderOpen
-                    onClicked: window.companion.stopListening()
-                }
-            }
             Text {
-                id: more
-                visible: window.companion.phase !== "listening" && !!window.companion.details && !window.companion.showDetails && !window.companion.approval
-                text: qsTr("More…")
+                id: replyLink
+                objectName: "companionViewReply"
+                visible: bubble.showsReply
+                text: qsTr("View reply")
                 color: "#3f8f63"
                 font.family: Theme.fontFamily
                 font.pixelSize: 14
-                font.underline: moreHover.hovered
+                font.underline: replyHover.hovered
                 HoverHandler {
-                    id: moreHover
+                    id: replyHover
                     cursorShape: Qt.PointingHandCursor
                 }
                 TapHandler {
-                    onTapped: window.companion.showDetails = true
+                    onTapped: window.openLastReply()
                 }
             }
         }
@@ -289,8 +288,8 @@ PanelWindow {
     Column {
         id: cards
         // Children's visibility includes this column's, so test the conditions.
-        visible: !!window.companion.approval || (window.companion.showDetails && !!window.companion.details) || window.companion.composing
-        width: 380
+        visible: !!window.companion.approval || (window.companion.showDetails && !!window.companion.lastReply) || window.companion.composing
+        width: Math.min(380, window.visibleWidth)
         x: window.cardX(width)
         y: (bubble.visible ? bubble.y : puppet.y + 14) - height - 10
         spacing: 8
@@ -306,18 +305,32 @@ PanelWindow {
             id: details
             width: parent.width
             height: implicitHeight
-            visible: window.companion.showDetails && !!window.companion.details
-            text: window.companion.details
+            visible: window.companion.showDetails && !!window.companion.lastReply
+            text: window.companion.details || window.companion.lastReply?.text || ""
+            canRepeat: !!window.companion.lastReplySpeech && window.companion.phase === "idle"
             canContinue: !!window.companion.lastReply && !window.companion.openingDrawer
             onClosed: window.companion.showDetails = false
+            onRepeatRequested: window.companion.say(window.companion.lastReplySpeech)
             onContinueRequested: window.companion.continueInAssistant()
         }
         Composer {
             id: composer
+            output: window.screen
             width: parent.width
             visible: window.companion.composing
-            onSubmitted: text => window.companion.ask(text)
+            hasSelection: window.companion.composerSelection !== ""
+            canLook: window.companion.selectedChatModel?.vision !== false
+            canShowReply: !!window.companion.lastReply && !window.companion.approval
+            canReset: window.companion.phase === "idle" && !!window.companion.history.length
+            onSubmitted: (text, files) => window.companion.ask(text, files.length ? {files} : undefined)
             onDismissed: window.companion.composing = false
+            onConversationRequested: window.companion.listen("auto")
+            onReadRequested: text => window.companion.read(text)
+            onScreenRequested: window.companion.ask("", {
+                screen: true
+            })
+            onReplyRequested: window.openLastReply()
+            onResetRequested: window.companion.newConversation()
             onVisibleChanged: if (visible)
                 Qt.callLater(focusInput)
         }
@@ -338,12 +351,12 @@ PanelWindow {
         id: menu
         objectName: "companionMenu"
         popupType: Popup.Item
+        cascade: false
         x: window.cardX(width)
         y: puppet.y + 20 - height
-        width: 290
+        width: Math.min(290, window.visibleWidth)
         padding: 6
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        onAboutToShow: window.menuContext = window.companion.context()
         delegate: ShellMenuItem {}
         background: Surface {
             color: Theme.background
@@ -351,51 +364,16 @@ PanelWindow {
         }
 
         ShellMenuItem {
-            text: qsTr("Listen")
-            onTriggered: window.companion.listen("auto", false, window.menuContext)
-        }
-        ShellMenuItem {
-            text: qsTr("Microphone settings")
-            enabled: !window.companion.openingDrawer
-            onTriggered: window.companion.requestDrawer("microphone", {
-                action: "open"
-            })
-        }
-        ShellMenuItem {
-            text: qsTr("Type a message…")
-            onTriggered: window.companion.compose(window.menuContext)
-        }
-        ShellMenuItem {
-            text: qsTr("Read selected text")
-            onTriggered: window.companion.read()
-        }
-        ShellMenuItem {
-            text: qsTr("What's on my screen?")
-            enabled: window.companion.selectedChatModel?.vision !== false
-            onTriggered: window.companion.ask("", {
-                screen: true
-            })
-        }
-        ShellMenuItem {
-            text: qsTr("Repeat last message")
-            enabled: !!window.companion.lastSpoken
-            onTriggered: window.companion.repeat()
-        }
-        ShellMenuItem {
-            text: qsTr("Show last answer")
-            enabled: !!window.companion.details
-            onTriggered: window.companion.showDetails = true
-        }
-        ShellMenuItem {
-            text: qsTr("Continue in Assistant")
-            enabled: !!window.companion.lastReply && !window.companion.openingDrawer
-            onTriggered: window.companion.continueInAssistant()
+            text: qsTr("End conversation")
+            visible: window.companion.handsFree
+            height: visible ? implicitHeight : 0
+            onTriggered: window.companion.endConversation()
         }
         Menu {
             id: behaviorMenu
-            title: qsTr("Behaviour")
+            title: qsTr("Behavior")
             popupType: Popup.Item
-            width: 280
+            width: menu.width
             padding: 6
             background: Surface {
                 color: Theme.background
@@ -405,7 +383,8 @@ PanelWindow {
                 model: Object.keys(window.companion.behaviors)
                 delegate: ShellMenuItem {
                     required property string modelData
-                    text: (window.companion.behaviors[modelData]?.name ?? modelData) + " · " + (window.companion.behaviors[modelData]?.description ?? "")
+                    text: window.companion.behaviors[modelData]?.name ?? modelData
+                    Accessible.description: window.companion.behaviors[modelData]?.description ?? ""
                     marked: window.companion.behaviorId === modelData
                     onTriggered: window.companion.setBehavior(modelData)
                 }
@@ -414,108 +393,57 @@ PanelWindow {
             }
         }
         Menu {
-            id: chatModelMenu
-            title: qsTr("Chat model")
-            onAboutToShow: window.companion.refreshModels()
+            id: settingsMenu
+            title: qsTr("Settings")
             popupType: Popup.Item
-            cascade: false
             width: menu.width
             padding: 6
+            delegate: ShellMenuItem {}
             background: Surface {
                 color: Theme.background
                 radius: Theme.controlRadius
             }
-            ShellMenuItem {
-                visible: !window.companion.chatModels.length
-                height: visible ? implicitHeight : 0
-                enabled: false
-                text: window.companion.loadingModels ? qsTr("Checking downloaded models…") : window.companion.modelError || qsTr("No downloaded chat models")
-            }
-            Instantiator {
-                model: window.companion.chatModels
-                delegate: ShellMenuItem {
-                    required property var modelData
-                    text: modelData.id
-                    marked: modelData.id === window.companion.selectedChatModel?.id
-                    onTriggered: window.companion.selectModel(modelData.id)
+            Menu {
+                id: chatModelMenu
+                title: qsTr("Chat model")
+                onAboutToShow: window.companion.refreshModels()
+                popupType: Popup.Item
+                width: menu.width
+                padding: 6
+                background: Surface {
+                    color: Theme.background
+                    radius: Theme.controlRadius
                 }
-                onObjectAdded: (index, object) => chatModelMenu.insertItem(index, object)
-                onObjectRemoved: (index, object) => chatModelMenu.removeItem(object)
-            }
-        }
-        ShellMenuItem {
-            text: qsTr("Prewarm models on startup")
-            checkable: true
-            checked: window.companion.settings.prewarm === true
-            onTriggered: window.companion.save({
-                prewarm: checked
-            })
-        }
-        Menu {
-            id: timerMenu
-            title: qsTr("Timers")
-            property double now: Date.now()
-            popupType: Popup.Item
-            width: 240
-            padding: 6
-            onAboutToShow: now = Date.now()
-            Timer {
-                running: timerMenu.visible
-                interval: 1000
-                repeat: true
-                onTriggered: timerMenu.now = Date.now()
-            }
-            background: Surface {
-                color: Theme.background
-                radius: Theme.controlRadius
+                ShellMenuItem {
+                    visible: !window.companion.chatModels.length
+                    height: visible ? implicitHeight : 0
+                    enabled: false
+                    text: window.companion.loadingModels ? qsTr("Checking downloaded models…") : window.companion.modelError || qsTr("No downloaded chat models")
+                }
+                Instantiator {
+                    model: window.companion.chatModels
+                    delegate: ShellMenuItem {
+                        required property var modelData
+                        text: modelData.id
+                        marked: modelData.id === window.companion.selectedChatModel?.id
+                        onTriggered: window.companion.selectModel(modelData.id)
+                    }
+                    onObjectAdded: (index, object) => chatModelMenu.insertItem(index, object)
+                    onObjectRemoved: (index, object) => chatModelMenu.removeItem(object)
+                }
             }
             ShellMenuItem {
-                text: qsTr("Open clock and timers")
-                onTriggered: window.companion.requestDrawer("desktop", {
-                    tool: "timer",
-                    args: {
-                        action: "open"
-                    },
-                    context: window.menuContext
+                text: qsTr("Load models at startup")
+                checkable: true
+                checked: window.companion.settings.prewarm === true
+                onTriggered: window.companion.save({
+                    prewarm: checked
                 })
             }
             ShellMenuItem {
-                text: qsTr("Start 25 minutes of focus")
-                enabled: !window.companion.focusPhase
-                onTriggered: window.companion.requestDrawer("desktop", {
-                    tool: "timer",
-                    args: {
-                        action: "focus"
-                    },
-                    context: window.menuContext
-                })
+                text: qsTr("Open memory")
+                onTriggered: window.companion.openMemory()
             }
-            Instantiator {
-                model: window.companion.timers
-                delegate: ShellMenuItem {
-                    required property var modelData
-                    readonly property int remaining: Math.max(0, Math.ceil((modelData.deadline - timerMenu.now) / 1000))
-                    text: qsTr("%1 · %2:%3").arg(modelData.kind === "pomodoro" ? (modelData.phase === "break" ? qsTr("Stop break") : qsTr("Stop focus")) : qsTr("Stop %1").arg(modelData.message || qsTr("timer"))).arg(Math.floor(remaining / 60)).arg(String(remaining % 60).padStart(2, "0"))
-                    onTriggered: window.companion.requestDrawer("desktop", {
-                        tool: "timer",
-                        args: {
-                            action: "stop",
-                            id: modelData.id
-                        }
-                    })
-                }
-                onObjectAdded: (index, object) => timerMenu.insertItem(index + 2, object)
-                onObjectRemoved: (index, object) => timerMenu.removeItem(object)
-            }
-        }
-        ShellMenuItem {
-            text: qsTr("New conversation")
-            enabled: window.companion.history.length > 0
-            onTriggered: window.companion.newConversation()
-        }
-        ShellMenuItem {
-            text: qsTr("Open memory")
-            onTriggered: window.companion.openMemory()
         }
         ShellMenuItem {
             text: qsTr("Goodbye")

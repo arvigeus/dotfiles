@@ -155,7 +155,7 @@ class DAVClient:
             and not traverses(parsed.path)
         )
 
-    def request(self, method, url, body=None, headers=None):
+    def request(self, method, url, body=None, headers=None, timeout=18):
         headers = headers or {}
         # COPY/MOVE write to Destination, so it needs the same scope as the URL.
         destination = [
@@ -177,7 +177,7 @@ class DAVClient:
             },
         )
         try:
-            with self.opener.open(request, timeout=18) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 data = response.read(16 * 1024 * 1024 + 1)
                 if len(data) > 16 * 1024 * 1024:
                     raise NextcloudError(

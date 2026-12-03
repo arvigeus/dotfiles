@@ -339,8 +339,8 @@ context still requires a vision model. The quantization chooser prefers Q4_K_M.
 Collapsed result loaders are hidden as well as unloaded, so the column excludes
 their retained geometry.
 
-An explicit download uses the singleton's serialized control path and rechecks
-the repository's files before `/v1/pull`. Main, vision-projector and optional
+An explicit registry download uses the singleton's serialized control path and
+rechecks the repository's files before `/v1/pull`. Main, vision-projector and optional
 draft checkpoints and the selected registry come from this validation. Matching
 existing definitions are reused without changing their options; new `user.*`
 names include a source/checkpoint digest to avoid collisions, and conflicting
@@ -422,12 +422,14 @@ memory bounds are reached, or the user cancels; there is no fixed round or call
 count. Conversation text is bounded at one million characters and 24 MiB of
 serialized data to protect the shell and helper from unbounded input.
 
-First Send uses Lemonade's native download/load behavior, not a client download
-queue. In 2026.45.3 that path creates no managed download job and cannot cancel
-its server-side fetch: the client shows indeterminate status and detects completion
-by polling. Managed jobs from the Web App expose progress and pause/resume through
-`/v1/downloads`, `/v1/downloads/control` and `/v1/pull`; a stopped job (paused,
-failed or cancelled) stays listed and restarts with another pull. Deletion/unload recheck
+The catalogue download button selects the model and starts a managed Lemonade
+job immediately while the picker stays open. Clicking the row selects the model
+for chat. First Send can still use Lemonade's native download/load behavior.
+In 2026.45.3 first Send creates no managed download job and cannot cancel its
+server-side fetch. The client shows indeterminate status and detects completion
+by polling. Managed jobs expose progress and pause/resume through `/v1/downloads`,
+`/v1/downloads/control` and `/v1/pull`. A stopped job (paused, failed or cancelled)
+stays listed and restarts with another pull. Deletion/unload recheck
 busy/pinned/download state and let Lemonade own files. Deleting `user.*` also
 removes its registration. Alias operations affect their concrete target.
 Deletion is a `HoldButton`, like the shell's other destructive actions.
@@ -654,19 +656,19 @@ Screenshots, including the companion's own `look_at_screen`, report a screencast
 for milliseconds; hiding on those would cancel the very request that took them. Without
 a pinned `output`, it moves to the focused monitor after four seconds there.
 History (12 messages, with the Assistant's saved tool context) is memory-only and
-is dropped 15 minutes after the last reply. The sentences a request spoke become
-the last message, which **Repeat last message** says again, or shows as text when
-the behaviour has no voice (`say` with `voice: false`).
+is dropped 15 minutes after the last reply. The completed reply keeps its own
+spoken sentences for **Repeat**. The `repeat` IPC call replays the most recent
+spoken or paced-text output, including standalone speech.
 
 ### Window and input
 
 The window is a 460×640 transparent Top-layer surface with the character at its
 bottom centre. Home margins keep the character's centre 80 px inside the screen.
 Cards and the bubble are placed inside the visible part of the window. The input
-region is the character, plus the bubble while it offers **More…** or recording controls and the card
-column while a card shows. While the menu or message box is open, the whole
-window takes input with `OnDemand` keyboard focus and a `HyprlandFocusGrab`;
-clicking elsewhere clears the grab and closes them.
+region is the character, plus the bubble while it offers **View reply** or
+recording controls and the card column while a card shows. While the menu or
+message box is open, the whole window takes input with `OnDemand` keyboard focus
+and a `HyprlandFocusGrab`. Clicking elsewhere clears the grab and closes them.
 
 Wayland gives clients no pointer position outside their surfaces. While the
 pointer is in use, the companion asks Hyprland's request socket for `j/cursorpos`:
@@ -677,12 +679,15 @@ warning for every poll. Dragging places the window from the compositor's cursor
 and the press offset, because pointer deltas compound with configure latency as
 the surface moves under the pointer.
 
-Taps poke (the zone decides the reaction: face, head, side or belly), a double
-tap opens the message box, a 0.35 s press listens until release, and right-click
-opens the menu. `companion:talk` (Win+Space) starts a hands-free recording; still
-held after 450 ms, it becomes a held recording that its release ends.
-`companion:type` (Win+Shift+Space) opens the message box. A drop of local files
-asks about them through the Assistant's attachment handling.
+Left clicks poke (the zone decides the reaction: face, head, side or belly),
+a 0.35 s left press listens until release, and right-click opens the menu.
+A left press interrupts playback or ends a hands-free conversation. A press at
+rest uses the curious pose until the recorder reports its first samples and
+Pip switches to the listening pose. Tapping `companion:talk` (Win+Space)
+starts or ends a hands-free conversation. Holding it for 450 ms switches a new
+recording to hold-to-talk.
+Middle-click and `companion:type` (Win+Shift+Space) open the message box. A drop
+of local files asks about them through the Assistant's attachment handling.
 
 ### Rendering
 
@@ -717,7 +722,7 @@ dependable. A separate renderer would pay the same per-frame cost.
 
 `companion/behaviors.json` is read by both the app and the helper. Each behaviour
 sets `voice`, `playful` (silent reactions to waking, music starting, monitor
-changes and focus transitions), `followUp` (one hands-free follow-up),
+changes and focus transitions), `followUp` (resume listening after a hands-free reply),
 `speak` (`all`, or
 `summary`: the first paragraph of each tool round), the tool groups offered and a
 persona. Friend offers `desktop`, `research` and `library`; Playful, Assistant and Quiet
@@ -737,20 +742,30 @@ one request line; a router thread then reads `stop`, `hold`, approval and intent
 replies from stdin. Starting Pip leaves Lemonade alone by default. The boolean
 `prewarm` preference in `companion.json` opts into a startup `warm` request for
 the selected chat model and downloaded voice and transcription models.
-`say` and `read` (the primary selection) use speech on demand. Text-only
-playback stays local to the companion helper.
+`say` and `read` use speech on demand. Pip captures up to 24,000 bytes of
+Wayland primary selection text before the composer takes keyboard focus.
+The composer holds the snapshot until it closes. The read action takes the
+field contents, or the snapshot when the field is empty. Text-only playback
+stays local to the companion helper.
 
 A turn records raw 16 kHz audio from `pw-record`. The noise floor learns from
 quiet frames, and hands-free recordings end after 0.8 s below the speech
-threshold (or after 8 s, 5 s for a follow-up, without speech). Held recordings
-end on `stop`. Controls sent while a helper starts are buffered until its
-request is written. The recorder reports its first samples and the follow-up
-countdown. Stop terminates the helper, and Send now ends capture for
-transcription. A new request or opening the composer cancels a pending
-follow-up. Transcription uses downloaded Lemonade Whisper when
+threshold. Silence without speech ends the session after 8 s on the first turn
+or 10 s on a follow-up. Held recordings end on `stop`. Controls sent while a
+helper starts are buffered until its request is written. After each hands-free
+reply, a 300 ms delay follows completed playback before capture resumes when
+the behaviour allows it. Ending a conversation terminates the active helper and
+cancels scheduled capture. Opening the composer also ends the session.
+The composer starts hands-free capture using the desktop context it collected
+before taking focus. The right-click menu offers **End conversation** during
+active sessions.
+Do Not Disturb, other microphone use, and screen sharing stop automatic
+follow-ups. Transcription uses downloaded Lemonade Whisper when
 available and falls back to `whisper-cli` with the dictation model. Bracketed
-noise annotations are dropped. Typed turns can carry dropped files or a
-screenshot of the focused output.
+noise annotations are dropped. Typed turns can carry files or a screenshot of
+the focused output. The composer's file chooser runs in a screen-sized overlay
+and stages local URLs until Send. Selected and dropped files go through the same
+Assistant attachment preparation in the helper.
 
 Opening the Chat model submenu starts Lemonade if needed and reads the
 downloaded catalogue through a `models` request. Model discovery and chat
@@ -885,6 +900,15 @@ X11 on the GUI thread and can block startup. The service sets both
 `QT_FFMPEG_DECODING_HW_DEVICE_TYPES` and `QT_FFMPEG_ENCODING_HW_DEVICE_TYPES` empty;
 webcam video decodes in software. `FfmpegX11ProbeTests` detects when upstream no
 longer needs this workaround; then remove the variables, test and this note.
+
+After an update to the Qt Multimedia FFmpeg backend, run from the repository root:
+
+```sh
+python3 -B -m unittest discover -s tests -p 'test_capture_drawer.py' -k FfmpegX11ProbeTests -v
+```
+
+For suspected first-open delays, use the [desktop benchmark](../../../tests/ARCHITECTURE.md#desktop-performance)
+with `--drawer capture`.
 
 ## System
 

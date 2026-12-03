@@ -775,10 +775,9 @@ def record(mode, follow_up):
     voiced = silence = frames = 0
     speech_at = None
     hold = mode == 'hold'
-    patience = 5 if follow_up else 8
+    patience = 10 if follow_up else 8
     fd = child.stdout.fileno()
     ended = stream_closed = False
-    remaining = None
     while not ended:
         now = time.monotonic()
         hold = hold or ROUTER.hold.is_set()
@@ -786,15 +785,6 @@ def record(mode, follow_up):
             break
         if not hold and speech_at is None and now - started > patience:
             break
-        if audio and follow_up:
-            seconds = (
-                max(0, int(patience - (now - started) + 0.999))
-                if speech_at is None and not hold
-                else 0
-            )
-            if seconds != remaining:
-                remaining = seconds
-                emit(dict(type='listen_wait', seconds=remaining))
         if not select.select([fd], [], [], 0.05)[0]:
             if child.poll() is not None:
                 stream_closed = True
@@ -954,8 +944,9 @@ def transcribe(path, url):
 
 
 def selection():
+    command = ['wl-paste', '--primary', '--no-newline', '--type', 'text']
     try:
-        code, stdout, _ = run(['wl-paste', '--primary', '--no-newline'], timeout=3)
+        code, stdout, _ = run(command, timeout=3)
     except (OSError, subprocess.TimeoutExpired):
         return ''
     return stdout.decode(errors='replace').strip()[:6000] if code == 0 else ''
@@ -1446,7 +1437,8 @@ def main():
                 text, request.get('start') is True, request.get('voice') is not False
             )
         elif op == 'read':
-            text = selection()
+            text = request.get('text')
+            text = text.strip()[:6000] if isinstance(text, str) else selection()
             if not text:
                 emit(dict(type='nothing', reason='selection'))
             else:

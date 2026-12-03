@@ -5,15 +5,17 @@ import Quickshell
 import "../ui"
 import "../drawers/assistant/Markdown.js" as Markdown
 
-// The full answer when more was written than spoken. The Assistant's safe
-// Markdown segments keep code as plain text and load no remote content.
+// The completed reply. The Assistant's Markdown segments keep code as plain
+// text and load no remote content.
 Surface {
     id: root
 
     required property string text
+    property bool canRepeat: false
     property bool canContinue: false
 
     signal closed
+    signal repeatRequested
     signal continueRequested
 
     color: Theme.background
@@ -81,9 +83,15 @@ Surface {
                 }
             }
         }
-        RowLayout {
-            Layout.alignment: Qt.AlignRight
+        Flow {
+            Layout.fillWidth: true
             spacing: Theme.spacingSmall
+            ShellButton {
+                objectName: "companionRepeatReply"
+                visible: root.canRepeat
+                text: qsTr("Repeat")
+                onClicked: root.repeatRequested()
+            }
             ShellButton {
                 objectName: "continueInAssistant"
                 visible: root.canContinue
@@ -91,6 +99,7 @@ Surface {
                 onClicked: root.continueRequested()
             }
             ShellButton {
+                visible: root.text !== ""
                 text: qsTr("Copy")
                 onClicked: Quickshell.clipboardText = root.text
             }

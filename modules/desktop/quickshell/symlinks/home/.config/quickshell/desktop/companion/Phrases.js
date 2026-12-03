@@ -26,8 +26,7 @@ const lines = {
     microphone: ["I can't hear you. Is the microphone on?"],
     speech: ["I couldn't transcribe that. Try typing your message."],
     screen: ["I couldn't see the screen."],
-    other: ["Oops, my leaves got tangled. Can you try again?"],
-    interrupted: ["Okay!", "Got it."]
+    other: ["Oops, my leaves got tangled. Can you try again?"]
 };
 
 function pick(kind, name) {

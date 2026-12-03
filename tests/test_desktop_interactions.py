@@ -16,77 +16,6 @@ DESKTOP = support.DESKTOP
 QS = support.QS
 
 
-def production_shell(root, driver):
-    """Prepare the unchanged shell.qml, ending with driver, on two outputs.
-
-    Returns the environment and the command that runs it on a private bus.
-    """
-    support.copy_theme_ui(root)
-    for name in (
-        'icons',
-        'drawers',
-        'spaces',
-        'bar',
-        'launcher',
-        'integrations',
-    ):
-        shutil.copytree(DESKTOP / name, root / name)
-    # The unchanged shell.qml composes every startup service. Helpers are
-    # inert and host commands are stubs, so nothing reaches the session.
-    for path in root.rglob('*.py'):
-        path.write_text('import sys\nsys.stdin.read()\n')
-    stubs = root / 'bin'
-    stubs.mkdir()
-    for name in ('hyprctl', 'notify-send', 'systemctl', 'uwsm'):
-        (stubs / name).write_text('#!/bin/sh\nexit 1\n')
-        (stubs / name).chmod(0o755)
-    support.floating_window(root / 'ui/InteractionWindow.qml', 640, 480)
-    support.floating_window(root / 'bar/Bar.qml', 640)
-    support.floating_window(root / 'spaces/pictures/WallpaperBackground.qml', 640, 480)
-    support.floating_window(root / 'drawers/notifications/NotificationPopups.qml')
-    # Layer-shell attachments on a FloatingWindow stall the offscreen QPA.
-    for name in ('ui/DrawerHost.qml', 'launcher/Launcher.qml'):
-        path = root / name
-        path.write_text(
-            re.sub(r'^    WlrLayershell\..*\n', '', path.read_text(), flags=re.M)
-        )
-    (root / 'screens.json').write_text(
-        '{"screens": ['
-        '{"name": "OUT-1", "x": 0, "y": 0, "width": 640, "height": 480},'
-        '{"name": "OUT-2", "x": 640, "y": 0, "width": 800, "height": 600}]}'
-    )
-    shell = (DESKTOP / 'shell.qml').read_text()
-    (root / 'shell.qml').write_text(shell[: shell.rstrip().rindex('}')] + driver)
-    (root / 'runtime').mkdir(mode=0o700)
-    (root / 'config/quickshell/desktop').mkdir(parents=True)
-    (root / 'config/quickshell/desktop/theme-mode').write_text('dark\n')
-    env = {
-        **os.environ,
-        'PATH': f'{stubs}{os.pathsep}{os.environ.get("PATH", "")}',
-        'QT_QPA_PLATFORM': f'offscreen:configfile={root / "screens.json"}',
-        'XDG_RUNTIME_DIR': str(root / 'runtime'),
-        'XDG_CONFIG_HOME': str(root / 'config'),
-        'XDG_DATA_HOME': str(root / 'data'),
-        'XDG_STATE_HOME': str(root / 'state'),
-        'XDG_CACHE_HOME': str(root / 'cache'),
-        'XDG_DATA_DIRS': str(root / 'empty'),
-        'PIPEWIRE_REMOTE': 'dotfiles-tests-unavailable',
-    }
-    # Offscreen tests must not reach the session's displays. Qt Multimedia's
-    # FFmpeg hardware probe opens $DISPLAY on the GUI thread (Capture's camera
-    # list), which blocks when Xwayland is not accepting.
-    for key in ('WAYLAND_DISPLAY', 'DISPLAY', 'HYPRLAND_INSTANCE_SIGNATURE'):
-        env.pop(key, None)
-    command = [
-        *support.private_bus(root),
-        QS,
-        '--no-color',
-        '-p',
-        str(root / 'shell.qml'),
-    ]
-    return env, command
-
-
 @unittest.skipUnless(QS, 'Quickshell is required')
 class DesktopInteractionTests(unittest.TestCase):
     def test_replacement_dismissal_keyboard_and_preferences(self):
@@ -666,7 +595,7 @@ ShellRoot {
     @unittest.skipUnless(shutil.which('dbus-run-session'), 'Private D-Bus is required')
     def test_production_shell_starts_routes_outputs_and_reloads(self):
         with tempfile.TemporaryDirectory() as directory:
-            env, command = production_shell(
+            env, command = support.production_shell(
                 Path(directory),
                 """
     PersistentProperties {
@@ -783,7 +712,7 @@ ShellRoot {
         stream = {}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            env, command = production_shell(
+            env, command = support.production_shell(
                 root,
                 """
     Connections {
@@ -840,7 +769,7 @@ ShellRoot {
         # Notification senders wait on D-Bus activation until the server registers.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            env, command = production_shell(
+            env, command = support.production_shell(
                 root,
                 """
     Timer {

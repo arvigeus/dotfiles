@@ -42,18 +42,21 @@ Scope {
     property var history: []
     property string bubbleText: ""
     property bool bubbleQuote: false
+    property bool bubbleReply: false
     property string status: ""
     property string details: ""
     property var lastReply: null
+    property string lastReplySpeech: ""
     readonly property bool openingDrawer: drawerRequest.running
     property bool showDetails: false
     property var approval: null
     property bool composing: false
     property bool handsFree: false
-    property int followUps: 0
     property bool recorderOpen: false
-    property int followUpSeconds: 0
+    readonly property bool awaitingFollowUp: followUp.running || (phase === "listening" && helper.request?.followUp === true)
+    readonly property bool canFollowUp: handsFree && behavior.followUp === true && !!window && !quietDesktop && !showDetails && !window.interactive
     property var composerContext: null
+    property string composerSelection: ""
     property var turnContext: null
     property bool answered: false
     property bool quitAfterReply: false
@@ -72,7 +75,7 @@ Scope {
 
     // Expression: conversation phases first, then the latest reaction.
     property string mood: "neutral"
-    readonly property string expression: phase === "listening" ? "listening" : phase === "thinking" ? "thinking" : mood
+    readonly property string expression: phase === "listening" ? (recorderOpen ? "listening" : "curious") : phase === "thinking" ? "thinking" : mood
 
     // Global cursor from Hyprland, polled only while someone uses an input device.
     property point cursor: Qt.point(Number.NaN, Number.NaN)
@@ -95,7 +98,7 @@ Scope {
     readonly property string focusPhase: timers.find(row => row.kind === "pomodoro")?.phase ?? ""
     property string priorFocusPhase: ""
     readonly property bool quietDesktop: presence.quiet === true || presence.recording === true || casting
-    readonly property bool ambientAllowed: behavior.playful === true && !quietDesktop && focusPhase !== "focus" && !!window && phase === "idle" && !asleep && !window.interactive
+    readonly property bool ambientAllowed: behavior.playful === true && !quietDesktop && focusPhase !== "focus" && !!window && phase === "idle" && !handsFree && !asleep && !window.interactive
     property bool talkHeld: false
 
     // Outfits follow the season, time of day and local weather.
@@ -125,7 +128,7 @@ Scope {
         };
     }
     readonly property bool playing: Mpris.players.values.some(row => row.isPlaying)
-    readonly property real level: phase === "listening" ? micLevel : dancing ? Math.min(1, peaks.peak) : 0
+    readonly property real level: phase === "listening" && recorderOpen ? micLevel : dancing ? Math.min(1, peaks.peak) : 0
 
     // A file next to this one, independent of which entry point loaded it.
     function local(path: string): string {
@@ -159,6 +162,7 @@ Scope {
     }
 
     function show(text: string, seconds: real): void {
+        bubbleReply = false;
         bubbleText = text;
         bubbleQuote = false;
         bubbleReset.interval = Math.max(1500, seconds * 1000 + 2200);
@@ -211,14 +215,14 @@ Scope {
         helper.request = null;
         helper.accepting = false;
         helper.controls = [];
-        if (helper.running)
-            helper.running = false;
         phase = "idle";
         status = "";
         approval = null;
         handsFree = false;
         recorderOpen = false;
-        followUpSeconds = 0;
+        quitAfterReply = false;
+        if (helper.running)
+            helper.running = false;
         window?.puppet.stopSpeaking();
     }
 
@@ -241,12 +245,15 @@ Scope {
             say(lastSpoken);
     }
 
-    function read(): void {
-        if (!window)
+    function read(text: string): void {
+        const utterance = text.trim() || composerSelection;
+        if (!window || !utterance)
             return;
+        composing = false;
         phase = "thinking";
         send({
-            op: "read"
+            op: "read",
+            text: utterance
         });
     }
 
@@ -255,17 +262,15 @@ Scope {
             return false;
         approval = null;
         showDetails = false;
-        details = "";
         status = "";
         answered = false;
         handsFree = options.listen === "auto";
-        followUps = options.followUp === true ? followUps + 1 : 0;
-        turnContext = options.context ?? (options.followUp ? turnContext : composing ? composerContext : null) ?? context();
+        turnContext = (options.followUp ? turnContext : composing ? composerContext : null) ?? context();
         composing = false;
         micLevel = 0;
         recorderOpen = false;
-        followUpSeconds = 0;
         if (options.listen) {
+            bubbleReply = false;
             bubbleText = "";
             bubbleQuote = false;
         }
@@ -282,47 +287,51 @@ Scope {
         return true;
     }
 
-    function listen(mode: string, followUp = false, origin = null): bool {
+    function listen(mode: string, followUp = false): bool {
         if (!window || phase === "listening")
             return false;
         return ask("", {
             listen: mode,
-            followUp,
-            context: origin ?? (followUp ? turnContext : composing ? composerContext : null) ?? context()
+            followUp
         });
     }
 
     function stopListening(): void {
         if (phase === "listening") {
             write("stop");
+            recorderOpen = false;
             phase = "thinking";
         }
     }
 
-    function stopCapture(): void {
-        if (phase !== "listening")
+    function endConversation(): void {
+        if (!handsFree)
             return;
+        const showReply = !!lastReply && (answered || awaitingFollowUp);
         cancel();
         bubbleText = "";
+        if (showReply)
+            show("", 2);
+        bubbleReply = showReply;
     }
 
-    function compose(origin = null): void {
-        if (window && phase !== "listening") {
-            followUp.stop();
-            if (!composing)
-                composerContext = origin ?? context();
-            composing = true;
-        }
+    function compose(): void {
+        endConversation();
+        if (!window || phase === "listening" || composing || selectionReader.running)
+            return;
+        composerContext = context();
+        selectionReader.owner = window;
+        selectionReader.running = true;
     }
 
     function pressTalk(): void {
         holdTimer.stop();
         talkHeld = false;
-        if (phase === "listening") {
-            stopListening();
+        if (handsFree) {
+            endConversation();
             return;
         }
-        if (!window)
+        if (!window || phase === "listening")
             return;
         if (phase !== "idle")
             cancel();
@@ -391,10 +400,11 @@ Scope {
     }
 
     function newConversation(): void {
-        followUp.stop();
-        handsFree = false;
+        endConversation();
         history = [];
         lastReply = null;
+        lastReplySpeech = "";
+        bubbleReply = false;
         details = "";
         showDetails = false;
     }
@@ -409,9 +419,7 @@ Scope {
     function continueInAssistant(): void {
         if (!lastReply || openingDrawer)
             return;
-        followUp.stop();
-        if (phase === "listening" && followUps > 0)
-            cancel();
+        endConversation();
         const payload = Object.assign({
             output: screen?.name ?? ""
         }, lastReply);
@@ -434,16 +442,22 @@ Scope {
         Apps.launch(["sh", "-c", 'mkdir -p "$(dirname "$1")" && { [ -e "$1" ] || printf "# Companion memory\\n\\nOne fact per line; edit or delete freely.\\n\\n" > "$1"; } && exec xdg-open "$1"', "sh", memoryPath]);
     }
 
-    function poke(x: real, y: real): void {
-        if (!window)
-            return;
-        followUp.stop();
-        if (phase === "speaking" || phase === "thinking") {
-            cancel();
-            line("interrupted");
-            return;
+    function interrupt(): bool {
+        if (handsFree) {
+            endConversation();
+            return true;
         }
-        if (phase === "listening")
+        if (phase !== "speaking" && phase !== "thinking")
+            return false;
+        cancel();
+        bubbleText = "";
+        bubbleReply = false;
+        mood = "neutral";
+        return true;
+    }
+
+    function poke(x: real, y: real): void {
+        if (!window || interrupt() || phase === "listening")
             return;
         const zone = window.puppet.poke(x, y);
         const now = Date.now();
@@ -465,6 +479,7 @@ Scope {
     function startDrag(press: point): void {
         if (!window)
             return;
+        endConversation();
         stopListening();
         grab = press;
         dragMargins = Qt.point(window.marginRight, window.marginBottom);
@@ -571,13 +586,10 @@ Scope {
             updateModels(event);
         else if (type === "listening")
             recorderOpen = phase === "listening";
-        else if (type === "listen_wait")
-            followUpSeconds = event.seconds;
         else if (type === "level")
             micLevel = event.value;
         else if (type === "transcribing" || type === "thinking") {
             recorderOpen = false;
-            followUpSeconds = 0;
             phase = "thinking";
             if (!bubbleQuote)
                 show("…", 60);
@@ -623,6 +635,7 @@ Scope {
         } else if (type === "reply") {
             answered = true;
             if (event.id && (event.text || event.results?.length)) {
+                details = "";
                 lastReply = {
                     id: event.id,
                     model: event.model,
@@ -630,6 +643,10 @@ Scope {
                     text: event.text,
                     results: event.results
                 };
+                lastReplySpeech = spoken.join(" ");
+                if (!lastReplySpeech || !bubbleText)
+                    show("", 2);
+                bubbleReply = true;
             }
             history = history.concat([
                 {
@@ -652,7 +669,12 @@ Scope {
                 line("holdLonger");
             else if (event.reason === "selection")
                 line("selection");
-            else if (!(handsFree && followUps > 0))
+            else if (helper.request?.followUp === true) {
+                if (lastReply) {
+                    show("", 2);
+                    bubbleReply = true;
+                }
+            } else
                 line("nothing");
             handsFree = false;
         } else if (type === "error") {
@@ -671,7 +693,6 @@ Scope {
 
     function finish(): void {
         recorderOpen = false;
-        followUpSeconds = 0;
         if (spoken.length)
             lastSpoken = spoken.join(" ");
         if (phase !== "idle")
@@ -685,8 +706,8 @@ Scope {
             goodbye();
             return;
         }
-        // Hands-free questions get a short window for a follow-up.
-        if (handsFree && answered && behavior.followUp && followUps < 1 && !quietDesktop && !window?.interactive) {
+        // The helper finishes playback before the next recorder can open.
+        if (answered && canFollowUp) {
             followUp.restart();
             return;
         }
@@ -724,6 +745,8 @@ Scope {
         return labels[tool] ?? "";
     }
 
+    onComposingChanged: if (!composing)
+        composerSelection = ""
     onShownChanged: if (!shown) {
         cancel();
         dragging = false;
@@ -736,6 +759,8 @@ Scope {
         react("happy", 1500);
     }
     onBehaviorIdChanged: if (window && behaviorId) {
+        if (!behavior.followUp && awaitingFollowUp)
+            endConversation();
         window.puppet.play("hop");
         line(behaviorId);
     }
@@ -754,11 +779,8 @@ Scope {
         dancing = false
     onAmbientAllowedChanged: if (!ambientAllowed)
         dancing = false
-    onQuietDesktopChanged: if (quietDesktop) {
-        followUp.stop();
-        if (phase === "listening" && followUps > 0)
-            stopCapture();
-    }
+    onQuietDesktopChanged: if (quietDesktop && awaitingFollowUp)
+        endConversation()
     onFocusPhaseChanged: {
         if (priorFocusPhase === "focus" && focusPhase === "break" && ambientAllowed)
             window.puppet.play("stretch");
@@ -896,6 +918,23 @@ Scope {
     }
 
     Process {
+        id: selectionReader
+        property var owner: null
+        // Limit both opening latency and the amount retained before Pip takes focus.
+        command: ["timeout", "0.35s", "sh", "-c", "wl-paste --primary --no-newline --type text 2>/dev/null | head -c 24000"]
+        stdout: StdioCollector {
+            id: selectionOutput
+        }
+        onExited: code => {
+            const requestedWindow = owner;
+            owner = null;
+            if (!requestedWindow || root.window !== requestedWindow || root.phase === "listening")
+                return;
+            root.composerSelection = code === 0 ? selectionOutput.text.trim() : "";
+            root.composing = true;
+        }
+    }
+    Process {
         id: helper
         property var request: null
         property bool queued: false
@@ -935,7 +974,7 @@ Scope {
         }
         onExited: code => {
             let message = code ? qsTr("The desktop shell did not answer.") : drawerResponse.text.trim();
-            if (!code && ["microphone", "desktop"].includes(method))
+            if (!code && method === "microphone")
                 message = root.parse(message).error || "";
             if (message)
                 root.show(message, 4);
@@ -1010,8 +1049,10 @@ Scope {
     }
     Timer {
         id: bubbleReset
-        onTriggered: if (root.phase !== "thinking" && !root.approval)
+        onTriggered: if (root.phase !== "thinking" && !root.approval) {
             root.bubbleText = ""
+            root.bubbleReply = false;
+        }
     }
     // Conversations are short-lived; a later question starts afresh.
     Timer {
@@ -1022,8 +1063,11 @@ Scope {
     Timer {
         id: followUp
         interval: 300
-        onTriggered: if (root.phase === "idle" && !root.quietDesktop && !root.window?.interactive)
-            root.listen("auto", true)
+        onTriggered: {
+            if (root.canFollowUp && root.phase === "idle" && root.listen("auto", true))
+                return;
+            root.handsFree = false;
+        }
     }
     Timer {
         id: greeting
@@ -1064,7 +1108,7 @@ Scope {
     GlobalShortcut {
         appid: "companion"
         name: "talk"
-        description: qsTr("Talk to the companion: tap for hands-free, hold to talk")
+        description: qsTr("Tap to start or end a conversation, hold to talk")
         onPressed: root.pressTalk()
         onReleased: root.releaseTalk()
     }

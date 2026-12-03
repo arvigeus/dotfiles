@@ -1987,7 +1987,7 @@ ShellRoot {
    AssistantService.draft="keep this draft";drawer.modelPopup.open();
   }else if(stage===2){
    check(drawer.modelPopup.rows.map(row=>row.id).join(",")==="code,local,new"&&!find(drawer.modelPopup.contentItem,"assistantModelFilter"),"downloaded and available models are not in one ordered list");
-   check(remove("code").visible&&remove("local").visible&&!remove("new").visible&&!action("code").visible&&!action("new").visible,"delete action replaces selection button incorrectly");
+   check(remove("code").visible&&remove("local").visible&&!remove("new").visible&&!action("code").visible&&action("new").visible,"download and delete actions do not match model availability");
    check(remove("local").holdDuration===1300&&remove("local").armed,"deleting a model is not a deliberate hold");
    input.mouseClick(model("code"),2,model("code").height-2);
   }else if(stage===3){
@@ -2021,9 +2021,9 @@ ShellRoot {
    check(!AssistantService.error&&!AssistantService.models.find(row=>row.id==="local").downloaded&&!AssistantService.selectedLoaded,"native deletion did not refresh installed/loaded state");
    check(drawer.modelPopup.visible&&AssistantService.selectedModel==="code"&&AssistantService.messages.count===2&&AssistantService.draft==="keep this draft","deletion changed selection, conversation or draft");
    fixture.reload();fixture.waitForJob();const state=JSON.parse(fixture.text());check(state.deleted.join(",")==="local"&&!state.loaded,"delete did not unload and target exactly one model");
-   check(remove("local").visible===false&&find(drawer.modelPopup.contentItem,"assistantModelIndicator:local").visible,"deleted model still has a delete action");
+   check(!remove("local").visible&&action("local").visible,"deleted model did not regain a download action");
   }else if(stage===9){
-   input.mouseClick(find(drawer.modelPopup.contentItem,"assistantModelIndicator:local"));
+   input.mouseClick(model("local"),2,model("local").height-2);
   }else if(stage===10){
    check(AssistantService.selectedModel==="local"&&!AssistantService.modelAvailable&&AssistantService.canSend&&!drawer.modelPopup.visible,"deleted catalogue model cannot be selected again: "+JSON.stringify({model:AssistantService.selectedModel,available:AssistantService.modelAvailable,canSend:AssistantService.canSend,busy:AssistantService.busy,popup:drawer.modelPopup.visible,button:model("local")?.mapToItem(window.contentItem,0,0),height:model("local")?.height,width:model("local")?.width}));
    drawer.modelPopup.open();
@@ -2492,6 +2492,7 @@ ShellRoot {
 
         self.run_qml(
             """import QtQuick
+import QtTest
 import Quickshell
 import "ui"
 import "drawers"
@@ -2499,10 +2500,11 @@ import "drawers/assistant"
 ShellRoot {
  property int stage:0
  property int tries:0
- FloatingWindow {implicitWidth:480;implicitHeight:760;visible:true;color:Theme.background
+ FloatingWindow {id:window;implicitWidth:480;implicitHeight:760;visible:true;color:Theme.background
   Loader {id:header;x:16;y:0;sourceComponent:drawer.headerActions}
   AssistantDrawer {id:drawer;x:16;y:40;width:448;height:704;active:true}
  }
+ TestCase {id:input;name:"Catalogue download";when:false;parent:window.contentItem}
  function check(value,message){if(!value)throw new Error(message);}
  function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
  function action(){return find(drawer.modelPopup.contentItem,"assistantModelAction:new");}
@@ -2510,21 +2512,21 @@ ShellRoot {
   if(++tries>100)throw new Error("timeout "+stage+" "+AssistantService.error);
   if(stage===0){
    if(!AssistantService.online||AssistantService.checking)return;
-   AssistantService.draft="keep this draft";AssistantService.chooseModel("code");
-   check(AssistantService.draft==="keep this draft","switching model lost draft");
+   AssistantService.chooseModel("code");
    drawer.modelPopup.open();
   }else if(stage===1){
    check(!find(drawer.modelPopup.contentItem,"assistantModelFilter")&&drawer.modelPopup.rows.map(row=>row.id).join(",")==="code,local,new","picker did not merge and order downloaded models first");
   }else if(stage===2){
-   const model=find(drawer.modelPopup.contentItem,"assistantModelRow:new");if(!model)return;
-   check(!action().visible&&!!find(drawer.modelPopup.contentItem,"assistantModelIndicator:new"),"undownloaded indicator is an action");
-   model.clicked();
-   check(AssistantService.selectedModel==="new"&&!AssistantService.downloading&&AssistantService.canSend,"selection downloaded prematurely or disabled first send");
-   AssistantService.downloadModel("new");
+   if(AssistantService.checking||!action())return;
+   check(action().visible&&action().enabled&&action().text==="Download model","missing initial download button");
+   check(!AssistantService.draft&&!AssistantService.canSend,"initial download test has a prompt");
+   input.mouseClick(action());
   }else if(stage===3){
    if(AssistantService.checking)return;
    check(AssistantService.selectedModel==="new"&&AssistantService.downloading&&!AssistantService.modelAvailable,"download selection missing");
+   check(drawer.modelPopup.visible&&!AssistantService.draft&&!AssistantService.messages.count,"download closed the picker or changed the chat");
    check(drawer.modelPopup.progress(AssistantService.selectedDownload)===0.25,"wrong total download progress");
+   AssistantService.draft="keep this draft";
    drawer.active=false;
    check(AssistantService.downloading&&!drawer.modelPopup.visible,"closing drawer cancelled server download");
    drawer.active=true;

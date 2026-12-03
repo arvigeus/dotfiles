@@ -209,20 +209,13 @@ Popup {
                                     elide: Text.ElideRight
                                 }
                             }
-                            Icon {
-                                objectName: "assistantModelIndicator:" + row.modelData.id
-                                name: "download"
-                                color: row.selected ? Theme.accent : Theme.muted
-                                visible: !action.visible && !remove.visible
-                                Layout.preferredWidth: Theme.controlHeight
-                                Layout.preferredHeight: Theme.iconSize
-                            }
                             IconButton {
                                 id: action
                                 objectName: "assistantModelAction:" + row.modelData.id
-                                visible: !row.modelData.downloaded && (!!row.job?.running || row.stalled)
+                                visible: !row.modelData.downloaded
                                 iconName: row.job?.running ? "pause" : "download"
-                                text: row.job?.running ? qsTr("Pause download") : row.job?.status === "paused" ? qsTr("Resume download") : qsTr("Retry download")
+                                iconColor: row.selected ? Theme.accent : Theme.muted
+                                text: row.job?.running ? qsTr("Pause download") : row.job?.status === "paused" ? qsTr("Resume download") : row.stalled ? qsTr("Retry download") : qsTr("Download model")
                                 enabled: !AssistantService.busy && AssistantService.online
                                 onClicked: {
                                     if (row.job?.running)

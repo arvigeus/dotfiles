@@ -28,6 +28,7 @@ class ConditionalWriteTests(unittest.TestCase):
         self.path.write_bytes(b'local edited song')
         self.files = {'Music/song.flac': (b'original server song', '"v1"')}
         self.requests = []
+        self.timeouts = []
         self.after_copy = None
         self.before_put = None
         self.before_range = None
@@ -149,6 +150,7 @@ class ConditionalWriteTests(unittest.TestCase):
 
         class Loopback:
             def open(self, request, timeout):
+                case.timeouts.append((request.method, timeout))
                 return urlopen(
                     Request(
                         request.full_url.replace('https://cloud.example', origin),
@@ -255,6 +257,8 @@ class ConditionalWriteTests(unittest.TestCase):
             self.files['Music-history/history/song.flac'][0], b'original server song'
         )
         self.assertEqual(self.requests[-1][1]['If-Match'], '"v1"')
+        self.assertIn(('COPY', 18), self.timeouts)
+        self.assertEqual(self.timeouts[-1], ('PUT', 300))
         # Nextcloud keeps the checksum for later verification without a download.
         headers = {key.lower(): value for key, value in self.requests[-1][1].items()}
         self.assertEqual(headers['oc-checksum'], 'SHA1:abc')

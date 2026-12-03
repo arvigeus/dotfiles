@@ -137,6 +137,6 @@ class RemoteFiles:
             headers['OC-Checksum'] = 'SHA1:' + sha1
         with path.open('rb') as stream:
             _, response = self.dav.request(
-                'PUT', destination, UploadBody(stream), headers
+                'PUT', destination, UploadBody(stream), headers, timeout=300
             )
         return response.get('ETag') or response.get('Etag') or ''

@@ -137,24 +137,27 @@ if the Share action is missing. See [service details](ARCHITECTURE.md#assistant)
 from application search or with `desktop-companion`; starting it again says
 goodbye. It never starts with the session.
 
-Click to play (where you poke matters), drag to move, double-click to type and
-press and hold to talk. **Win+Space**: tap to talk hands-free, or hold until
-you finish speaking. Hands-free mode offers one brief follow-up and shows
-when the microphone is open. **Send now** submits what it heard and **Stop**
-discards the recording.
-**Win+Shift+Space** opens the message box. Right-click for listening, reading
-highlighted text aloud, looking at the screen, repeating the last message,
-behaviours, timers, the last answer, memory and goodbye. Choose **Chat model**
-to switch between your downloaded Lemonade models. Drop files on Pip to ask
-about them. Clicking while it talks interrupts.
+Click Pip to play or interrupt a reply, and drag to move. Middle-click or press
+**Win+Shift+Space** to open the command field and interaction list. Type a
+command and press **Enter**, or type or paste text and choose **Read aloud**.
+With the field empty, **Read selection** reads any highlight captured when you
+opened Pip. Use **Attach files** to add files to a command, or drop them on Pip
+for a quick description.
 
-Right-click for **Microphone settings** if Pip can't hear you, or type
-“Which microphone is active?” **Continue in Assistant** brings over the last
-question, answer, and available desktop and search results.
+Tap **Win+Space** or choose **Start conversation** below the command field.
+Pause after speaking, then speak again when Pip perks up to listen.
+Pip waits up to 10 seconds for a follow-up. Click Pip, tap **Win+Space** again,
+or choose **End conversation** from the right-click menu to stop sooner.
+For a single voice turn, hold Pip or **Win+Space** until you finish speaking.
+
+Open a reply to repeat it or use **Continue in Assistant**, which brings along
+the question, answer, and available desktop and search results. Right-click Pip
+to open **Behavior**, or use **Settings** to change chat model or edit Pip's memory.
 
 **Playful** is the default. **Friend** is geared toward children, **Assistant**
-keeps reactions minimal, and **Quiet** answers in text. Switch from the menu,
-by asking, or with `desktop-companion assistant`.
+keeps reactions minimal, and **Quiet** answers in text and takes one voice
+turn at a time. Switch from the menu, by asking, or with
+`desktop-companion assistant`.
 
 Pip can open apps, play songs, radio, TV, YouTube, movies and episodes from your
 Spaces (or open albums, series and games there), control music, change the
@@ -166,15 +169,14 @@ writes run only after you click **Run it** or **Write it** on the exact
 preview. Speech never approves anything.
 
 Pip folds its leaves during a focus session and stretches at the break. Its
-playful reactions pause during Do Not Disturb, microphone use by other apps, or
-screen sharing. The **Timers** menu can start a 25-minute focus session, stop
-running timers, or open the clock and timer controls.
+playful reactions pause during Do Not Disturb, microphone use by other apps,
+or screen sharing. Use the desktop clock to manage running timers.
 
-Pip loads each model on first use. For a faster
-first conversation, right-click Pip and enable **Prewarm models on startup**.
-The next launch prepares the selected chat model and available speech and
-transcription models. Pip uses the Assistant's downloaded chat model by
-default. Choose a model with tool calling for desktop actions and a vision
+**Load models at startup** prepares the selected chat model and any downloaded
+speech and transcription models when Pip starts. It can make the first
+conversation faster by using memory and compute at startup. With the toggle off,
+Pip loads models on first use. Pip uses the Assistant's downloaded chat model
+by default. Choose a model with tool calling for desktop actions and a vision
 model for screen questions. `lemonade pull kokoro-v1` adds its voice and
 `lemonade pull Whisper-Small` adds faster transcription. It can also transcribe
 with the local dictation model. Kokoro does not speak Bulgarian.

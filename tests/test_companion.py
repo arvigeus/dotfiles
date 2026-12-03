@@ -299,6 +299,12 @@ while True:
         out.flush()
     time.sleep(0.1)
 """
+PASTE = """#!/bin/sh
+case " $* " in
+  *" --primary "*) cat "$XDG_RUNTIME_DIR/primary.txt" ;;
+  *) exit 1 ;;
+esac
+"""
 STUBS = {
     # The user unit is active, so the helper never starts or targets a system one.
     'systemctl': """#!/bin/sh
@@ -310,6 +316,7 @@ case "$*" in
 esac
 """,
     'pw-record': RECORDER,
+    'wl-paste': PASTE,
     'pw-play': """#!/bin/sh
 for last; do :; done
 echo "$@" >> "$STUB_LOG/pw-play"
@@ -703,6 +710,36 @@ class HelperProcessTests(unittest.TestCase):
             any(path in ('/v1/audio/speech', '/v1/pull') for path, _ in seen)
         )
 
+    def test_read_uses_supplied_text_or_the_primary_selection(self):
+        (self.root / 'runtime/primary.txt').write_text('Different primary text.')
+        with fake_lemonade(tts=False) as (port, _):
+            for request, expected in (
+                (dict(op='read', text='Saved highlight.'), 'Saved highlight.'),
+                (dict(op='read'), 'Different primary text.'),
+            ):
+                with self.subTest(request=request):
+                    events = self.events(self.start(request, port))
+                    self.assertEqual(
+                        [event['text'] for event in events if event['type'] == 'line'],
+                        [expected],
+                    )
+
+    def test_file_turn_sends_the_question_and_file_text_together(self):
+        attachment = self.root / 'notes file.txt'
+        attachment.write_text('A note from the attached file.')
+        request = dict(op='turn', text='What is in the note?', files=[attachment.as_uri()])
+        with fake_lemonade([text_stream('A short note.')], tts=False) as (port, seen):
+            events = self.events(self.start(request, port))
+        self.assertIn('reply', [event['type'] for event in events])
+        payload = next(body for path, body in seen if path == '/v1/chat/completions')
+        self.assertEqual(
+            payload['messages'][-1]['content'],
+            [
+                dict(type='text', text='What is in the note?'),
+                dict(type='text', text='Attached file: notes file.txt\n\nA note from the attached file.'),
+            ],
+        )
+
     def test_text_only_requests_show_lines_even_when_a_voice_is_available(self):
         with fake_lemonade() as (port, seen):
             events = self.events(
@@ -826,9 +863,9 @@ ShellRoot {
 
 
 # The helper stand-in follows the real protocol: warm reports capabilities,
-# "say" speaks one sentence ("long" keeps speaking until cancelled), a held
-# turn logs the line that ends it, and "tool" asks for a timer and an approval.
-STUB_HELPER = r"""import json, os, signal, sys, time
+# "say" speaks one sentence ("long" keeps speaking until cancelled), voice
+# turns answer automatically or wait for release, and "tool" asks for approval.
+STUB_HELPER = r"""import json, os, select, signal, sys, time
 request = json.loads(sys.stdin.readline())
 log = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'helper.log')
 def note(text):
@@ -847,21 +884,34 @@ if op in ('warm', 'models'):
         dict(id='Chat', vision=True), dict(id='Second', vision=False),
     ]))
 elif request.get('listen'):
+    held = request['listen'] == 'hold'
+    if held:
+        time.sleep(0.45)
     emit(dict(type='listening'))
-    if request.get('followUp'):
-        emit(dict(type='listen_wait', seconds=5))
-    held = request.get('listen') == 'hold'
-    for line in sys.stdin:
-        command = line.strip()
+    if not held and select.select([sys.stdin], [], [], 0.9)[0]:
+        command = sys.stdin.readline().strip()
         note('stdin:' + command)
-        if command == 'hold':
-            held = True
-        if command == 'stop':
-            break
-    if not held and request.get('followUp') is False:
-        emit(dict(type='reply', question='voice', text='I heard you.'))
-    else:
+        held = command == 'hold'
+    if held:
+        for line in sys.stdin:
+            command = line.strip()
+            note('stdin:' + command)
+            if command == 'stop':
+                break
         emit(dict(type='nothing', reason='short'))
+    else:
+        turns = sum(row['role'] == 'user' and row['content'].startswith('voice ')
+                    for row in request.get('history', []))
+        if request.get('followUp') and turns >= 2:
+            emit(dict(type='nothing', reason='silent'))
+        else:
+            question = f'voice {turns + 1}'
+            emit(dict(type='transcribing'))
+            emit(dict(type='heard', text=question))
+            emit(dict(type='line', text='I heard you.', duration=0.4))
+            time.sleep(0.4)
+            emit(dict(type='reply', id=f'{turns + 1:032x}', model='Chat',
+                      question=question, text='I heard you.'))
 elif text == 'tool':
     emit(dict(type='thinking'))
     emit(dict(type='intent', id='i1', name='media_control', arguments={'action': 'status'}))
@@ -878,6 +928,9 @@ elif text == 'tool':
                   ])),
               ]))
     emit(dict(type='details', text='Done\n\n- one\n- two'))
+elif text == 'short reply' and op == 'turn':
+    emit(dict(type='line', text='A short answer.', duration=1))
+    emit(dict(type='reply', id='b' * 32, model='Chat', question=text, text='A short answer.'))
 else:
     emit(dict(type='speech', text=text + '.', envelope=[0.2, 0.9, 0.4] * 40, round=[0] * 120, fps=30, duration=4))
     time.sleep(30 if text == 'long' else 0.6)
@@ -886,6 +939,8 @@ emit(dict(type='done'))
 
 SHELL = """import QtQuick
 import QtTest
+import QtQuick.Controls
+import QtQuick.Window
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
@@ -907,6 +962,11 @@ ShellRoot {
         }
     }
     TestCase { id: input; when: false }
+    FileView {
+        id: primary
+        path: Quickshell.env("XDG_RUNTIME_DIR") + "/primary.txt"
+        blockWrites: true
+    }
     function check(value, message) { if (!value) throw new Error(message); }
     function fake(control) { Hyprland.dispatch("fake:" + JSON.stringify(control)); }
     // A reused FileView can return stale text after reload(); read afresh.
@@ -924,7 +984,15 @@ ShellRoot {
         return null;
     }
     function part(name) { return find(companion.window.contentItem, name); }
+    function filePicker() { return input.findChild(companion.window, "companionFilePicker"); }
+    function filePickerRow() {
+        const view = find(filePicker()?.parentWindow?.contentItem, "fileDialogListView");
+        return view?.itemAtIndex(0);
+    }
     function click(item) { input.mouseClick(item, item.width / 2, item.height / 2); }
+    function menuItem(menu, text) {
+        return Array.from({length: menu.count}, (_, i) => menu.itemAt(i)).find(item => item.text === text);
+    }
     function desktop(tool, args, context = {}) {
         return JSON.parse(inbox.desktop(JSON.stringify({tool, args, context})));
     }
@@ -941,18 +1009,47 @@ ShellRoot {
         [() => companion.bubbleText === "Hello there." && companion.window.puppet.speaking, () => {}],
         [() => companion.phase === "idle" && companion.lastSpoken === "Hello there.", () => companion.repeat()],
         // Repeating sends what was said, with the behaviour's voice setting.
-        [() => helperText().includes('"text": "Hello there.", "start": true, "voice": true') && companion.phase === "idle", () => companion.say("long")],
+        [() => helperText().includes('"text": "Hello there.", "start": true, "voice": true') && companion.phase === "idle", () => companion.ask("short reply")],
+        [() => !!part("companionViewReply")?.visible, () => click(part("companionViewReply"))],
+        [() => !!part("companionRepeatReply")?.visible, () => {
+            check(!companion.details && !!part("continueInAssistant")?.visible, "short reply lost its actions");
+            click(part("detailsClose"));
+            companion.say("Unrelated");
+        }],
+        [() => companion.phase === "idle" && companion.lastSpoken === "Unrelated.", () => {
+            const hit = part("companionHitArea");
+            input.mouseDoubleClickSequence(hit, 72, 82, Qt.LeftButton);
+            check(!companion.composing, "double-click opened the composer");
+            input.mouseClick(hit, 72, 82, Qt.MiddleButton);
+        }],
+        [() => !!part("companionLastReply")?.visible, () => click(part("companionLastReply"))],
+        [() => !!part("companionRepeatReply")?.visible, () => click(part("companionRepeatReply"))],
+        [() => helperText().includes('"text": "A short answer.", "start": true, "voice": true') && companion.phase === "idle", () => {
+            companion.newConversation();
+            companion.say("long");
+        }],
         [() => companion.phase === "speaking" && companion.bubbleText === "long.", () => {
             const hit = part("companionHitArea");
-            input.mouseClick(hit, 72, 120);
+            input.mousePress(hit, 72, 120);
+            check(companion.phase === "idle" && !companion.window.puppet.speaking, "press did not interrupt playback");
         }],
         [() => helperText().includes("terminated"), () => {
-            check(companion.phase === "idle", "interrupted phase " + companion.phase);
-            check(["Okay!", "Got it."].includes(companion.bubbleText), "bubble " + companion.bubbleText);
-            input.mousePress(part("companionHitArea"), 72, 82);
+            input.mouseRelease(part("companionHitArea"), 72, 120);
+            check(!companion.bubbleText, "interrupt release created another bubble");
+            const hit = part("companionHitArea");
+            input.mousePress(hit, 72, 82);
+            check(companion.window.puppet.expression === "curious" && !companion.recorderOpen, "no attention cue on press");
         }],
         // Holding the character listens until release.
-        [() => companion.phase === "listening", () => input.mouseRelease(part("companionHitArea"), 72, 82)],
+        [() => companion.phase === "listening" && !companion.recorderOpen, () => {
+            check(companion.window.puppet.expression === "curious", "Pip looked like it was listening before capture");
+        }],
+        [() => companion.recorderOpen, () => {
+            check(companion.window.puppet.expression === "listening", "Pip did not show the listening pose during capture");
+            check(!part("companionBubble").visible, "hold-to-talk showed a listening bubble");
+            input.mouseRelease(part("companionHitArea"), 72, 82);
+            check(!companion.recorderOpen && companion.window.puppet.expression !== "listening", "listening cue lingered after release");
+        }],
         [() => helperText().includes("stdin:stop") && companion.bubbleText === "Hold me while you talk!", () => {
             check(companion.ask("tool"), "ask was refused");
         }],
@@ -969,7 +1066,7 @@ ShellRoot {
             check(JSON.parse(inbox.microphone('{"action":"open"}')).opened && root.lastDrawer[0] === "microphone", "microphone drawer was not opened");
             AssistantService.draft = "Existing draft";
             AssistantService.appendUserMessage("Earlier question", []);
-            companion.showDetails = true;
+            click(part("companionViewReply"));
         }],
         [() => !!part("continueInAssistant")?.visible, () => click(part("continueInAssistant"))],
         [() => AssistantService.messages.count === 3 && !companion.openingDrawer, () => {
@@ -1010,9 +1107,10 @@ ShellRoot {
         }],
         [() => companion.focusPhase === "focus" && companion.timers.length === 2, () => {
             check(companion.window.puppet.foldLeaves, "Pip did not fold its leaves during focus");
-            const reminders = inbox.desktopActions.reminders;
             check(desktop("timer", {action: "stop", id: root.timerId}).stopped, "couldn't stop a shared timer");
-            reminders.tick(reminders.entries[0].deadline);
+        }],
+        [() => companion.timers.length === 1, () => {
+            inbox.desktopActions.reminders.tick(companion.timers[0].deadline);
         }],
         [() => companion.focusPhase === "break", () => {
             check(!companion.window.puppet.foldLeaves && root.timerPrompts === 1, "focus did not advance cleanly");
@@ -1020,17 +1118,28 @@ ShellRoot {
             companion.pressTalk();
             companion.releaseTalk();
         }],
-        [() => companion.phase === "listening" && helperText().includes('"listen": "auto"'), () => {
+        [() => companion.recorderOpen && !part("companionBubble").visible, () => {
             check(companion.handsFree, "tapping should leave hands-free listening active");
-            companion.pressTalk();
-            companion.releaseTalk();
+            check(companion.window.puppet.expression === "listening", "hands-free capture had no listening pose");
         }],
-        [() => companion.phase === "idle" && companion.history.length === 4, () => {
+        [() => companion.phase === "speaking" && part("companionBubble").visible, () => {
+            check(!companion.recorderOpen, "Pip was still recording while answering");
+        }],
+        [() => companion.history.length === 6 && companion.recorderOpen, () => {
+            check(companion.handsFree && companion.awaitingFollowUp, "Pip did not listen after a second reply");
+        }],
+        [() => companion.phase === "idle" && !companion.handsFree && !companion.recorderOpen, () => {
+            check(companion.history[2].content === "voice 1" && companion.history[4].content === "voice 2",
+                  "hands-free turns did not share history");
+            check(part("companionViewReply")?.visible,
+                  "silence did not close the conversation and leave the last reply");
+            root.voiceRequests = (helperText().match(/"followUp": true/g) || []).length;
             root.stamp = Date.now();
             companion.ask("long");
         }],
         [() => Date.now() - root.stamp > 500, () => {
-            check(companion.phase === "speaking" && !helperText().includes('"followUp": true'), "follow-up interrupted the typed turn");
+            check(companion.phase === "speaking" && (helperText().match(/"followUp": true/g) || []).length === root.voiceRequests,
+                  "follow-up interrupted the typed turn");
             companion.pressTalk();
         }],
         [() => companion.talkHeld, () => {
@@ -1044,26 +1153,85 @@ ShellRoot {
             check(!helperText().includes('"op": "models"'), "opening the main menu queried Lemonade");
             const menu = input.findChild(companion.window, "companionMenu");
             check(!!menu, "context menu was not created");
-            const item = Array.from({length: menu.count}, (_, i) => menu.itemAt(i)).find(item => item.text === "Chat model");
+            const visibleItems = Array.from({length: menu.count}, (_, i) => menu.itemAt(i)).filter(item => item.visible);
+            check(visibleItems.map(item => item.text).join("/") === "Behavior/Settings/Goodbye",
+                  "unexpected actions in Pip's main menu");
+            const item = menuItem(menu, "Behavior");
+            root.behaviorMenu = item.subMenu;
+            click(item);
+        }],
+        [() => root.behaviorMenu?.opened, () => {
+            const menu = input.findChild(companion.window, "companionMenu");
+            check(!menu.visible, "behavior menu overlapped the main menu");
+            check(Array.from({length: root.behaviorMenu.count}, (_, i) => root.behaviorMenu.itemAt(i).text).join("/") === "Playful/Friend/Assistant/Quiet",
+                  "unexpected behavior labels");
+            check(menuItem(root.behaviorMenu, "Playful").marked, "active behavior was not marked");
+            click(menuItem(root.behaviorMenu, "Assistant"));
+        }],
+        [() => !companion.window.interactive && companion.behaviorId === "assistant", () => {
+            input.mouseClick(part("companionHitArea"), 72, 82, Qt.RightButton);
+        }],
+        [() => companion.window.interactive, () => {
+            const menu = input.findChild(companion.window, "companionMenu");
+            const item = menuItem(menu, "Settings");
+            root.settingsMenu = item.subMenu;
+            click(item);
+        }],
+        [() => root.settingsMenu?.opened, () => {
+            const menu = input.findChild(companion.window, "companionMenu");
+            check(!menu.visible && !menuItem(root.settingsMenu, "Microphone settings"), "unexpected settings menu layout");
+            check(!helperText().includes('"op": "models"'), "opening settings queried Lemonade");
+            const item = menuItem(root.settingsMenu, "Chat model");
             check(!!item && item.enabled, "chat model selector is missing");
             root.modelMenu = item.subMenu;
             click(item);
         }],
         [() => root.modelMenu?.opened && companion.selectedChatModel?.vision === true, () => {
+            check(!root.settingsMenu.visible, "chat model menu overlapped settings");
             check(companion.window.interactive && companion.chatModels.length === 2, "model menu did not accept input");
             check(root.modelMenu.itemAt(0).marked, "default model was not marked");
             click(root.modelMenu.itemAt(1));
         }],
         [() => !companion.window.interactive && companion.selectedChatModel?.id === "Second", () => {
+            input.mouseClick(part("companionHitArea"), 72, 82, Qt.MiddleButton);
+        }],
+        [() => companion.composing, () => {
+            const start = part("companionStartConversation");
+            const read = part("companionReadText");
+            const last = part("companionLastReply");
+            check(start.text === "Start conversation" && start.y === read.y && start.x + start.width <= read.x
+                  && Math.abs(start.width - read.width) <= 1 && start.y + start.height <= last.y,
+                  "interactions were not arranged in two equal columns");
+            click(start);
+        }],
+        [() => companion.recorderOpen && companion.awaitingFollowUp, () => {
+            click(part("companionHitArea"));
+        }],
+        [() => companion.phase === "idle" && !companion.handsFree && !companion.recorderOpen, () => {
+            check(companion.history.length === 8 && part("companionViewReply")?.visible,
+                  "ending voice capture changed chat history or hid the reply");
             companion.pressTalk();
             companion.releaseTalk();
         }],
-        [() => companion.recorderOpen && companion.followUps === 0, () => companion.stopListening()],
-        [() => companion.recorderOpen && companion.followUpSeconds === 5 && !!part("companionStopCapture")?.visible, () => {
-            click(part("companionStopCapture"));
+        [() => companion.recorderOpen && companion.handsFree, () => {
+            input.mouseClick(part("companionHitArea"), 72, 82, Qt.RightButton);
         }],
-        [() => companion.phase === "idle" && !companion.recorderOpen, () => {
-            check(companion.history.length === 6, "cancelling follow-up changed chat history");
+        [() => companion.window.interactive, () => {
+            check(companion.handsFree && companion.recorderOpen, "opening the menu cut off capture");
+            const menu = input.findChild(companion.window, "companionMenu");
+            const end = menuItem(menu, "End conversation");
+            check(!!end, "active conversation had no end action");
+            click(end);
+        }],
+        [() => !companion.window.interactive && companion.phase === "idle" && !companion.recorderOpen, () => {
+            check(!companion.handsFree && companion.history.length === 8, "menu did not cancel voice capture");
+            companion.pressTalk();
+            companion.releaseTalk();
+        }],
+        [() => companion.recorderOpen && companion.handsFree, () => {
+            companion.pressTalk();
+            companion.releaseTalk();
+            check(companion.phase === "idle" && !companion.handsFree, "shortcut did not end the conversation");
             companion.setBehavior("quiet");
         }],
         [() => companion.settings.behavior === "quiet" && companion.selectedChatModel?.id === "Second", () => {
@@ -1087,12 +1255,71 @@ ShellRoot {
         [() => !!companion.window, () => input.mouseClick(part("companionHitArea"), 72, 82, Qt.RightButton)],
         [() => companion.window.interactive, () => {
             const menu = input.findChild(companion.window, "companionMenu");
-            const prewarm = Array.from({length: menu.count}, (_, i) => menu.itemAt(i)).find(item => item.text === "Prewarm models on startup");
+            const item = menuItem(menu, "Settings");
+            root.settingsMenu = item.subMenu;
+            click(item);
+        }],
+        [() => root.settingsMenu?.opened, () => {
+            const prewarm = menuItem(root.settingsMenu, "Load models at startup");
             check(prewarm && !prewarm.checked, "prewarming should default to off");
             click(prewarm);
         }],
         [() => companion.settings.prewarm === true, () => {
             check(!helperText().includes('"op": "warm"'), "prewarmed before next launch");
+            primary.setText("Saved highlight.");
+            input.mouseClick(part("companionHitArea"), 72, 82, Qt.MiddleButton);
+        }],
+        [() => companion.composing, () => {
+            primary.setText(""); // The source app withdrew its selection on blur.
+            const read = part("companionReadText");
+            check(read.text === "Read selection", "opening the composer lost the highlight");
+            click(read);
+        }],
+        [() => companion.phase === "idle" && helperText().includes('"op": "read", "text": "Saved highlight."'), () => {
+            input.mouseClick(part("companionHitArea"), 72, 82, Qt.MiddleButton);
+        }],
+        [() => companion.composing, () => {
+            const read = part("companionReadText");
+            check(!read.enabled, "read aloud was enabled without an input");
+            part("companionInput").text = "Read this draft.";
+            check(read.text === "Read aloud" && read.enabled, "the text field did not enable reading");
+            click(read);
+        }],
+        [() => companion.phase === "idle" && helperText().includes('"op": "read", "text": "Read this draft."'), () => {
+            input.mouseClick(part("companionHitArea"), 72, 82, Qt.MiddleButton);
+        }],
+        [() => part("companionInput")?.activeFocus, () => {
+            const field = part("companionInput");
+            check(!field.text, "reading left the spoken text in the field");
+            field.text = "Use this command.";
+            click(part("companionAttachFiles"));
+        }],
+        [() => filePicker()?.visible, () => {
+            check(filePicker().popupType === Popup.Item, "the picker escaped its overlay");
+            filePicker().reject();
+        }],
+        [() => !filePicker()?.visible, () => part("companionInput").Window.window.requestActivate()],
+        [() => !filePicker()?.visible && part("companionInput")?.activeFocus, () => {
+            check(part("companionInput").text === "Use this command." && !part("companionAttachedFiles").visible,
+                  "canceling the picker changed the draft");
+            filePicker().currentFolder = Qt.resolvedUrl("picker-fixture/");
+            click(part("companionAttachFiles"));
+        }],
+        [() => filePicker()?.visible && filePickerRow()?.fileName === "notes file.txt", () => {
+            const row = filePickerRow();
+            input.mouseDoubleClickSequence(row, row.width / 2, row.height / 2, Qt.LeftButton);
+        }],
+        [() => !filePicker()?.visible, () => part("companionInput").Window.window.requestActivate()],
+        [() => !filePicker()?.visible && part("companionInput")?.activeFocus, () => {
+            const attached = part("companionAttachedFiles");
+            check(attached.visible && attached.text === "notes file.txt", "the chosen file was not staged");
+            check(!helperText().includes('"text": "Use this command."'), "choosing files sent the command before confirmation");
+            input.keyClick(Qt.Key_Return);
+        }],
+        [() => companion.phase === "idle" && helperText().includes('"op": "turn", "text": "Use this command."'), () => {
+            const request = helperText().split("\\n").find(line => line.includes('"text": "Use this command."'));
+            const files = JSON.parse(request).files;
+            check(files.length === 1 && decodeURIComponent(files[0]).endsWith("/notes file.txt"), "the command lost its attachment");
             nextLaunch.active = true;
         }],
         [() => nextLaunch.item?.selectedChatModel?.id === "Second" && helperText().includes('"op": "warm"'), () => {
@@ -1100,11 +1327,14 @@ ShellRoot {
         }]
     ]
     LazyLoader { id: nextLaunch; active: false; Companion {} }
+    property var behaviorMenu: null
+    property var settingsMenu: null
     property var modelMenu: null
     property var lastDrawer: []
     property string windowCommand: ""
     property int timerId: 0
     property int timerPrompts: 0
+    property int voiceRequests: 0
     property double stamp: 0
     property int step: 0
     property int waits: 0
@@ -1163,6 +1393,9 @@ class CompanionAppTests(unittest.TestCase):
         )
         (root / 'companion/companion.py').write_text(STUB_HELPER)
         support.floating_window(root / 'companion/CompanionWindow.qml')
+        support.floating_window(root / 'companion/Composer.qml', width=640, height=520)
+        (root / 'picker-fixture').mkdir()
+        (root / 'picker-fixture/notes file.txt').write_text('Attachment for the command.')
         (root / 'shell.qml').write_text(SHELL)
         (root / 'screens.json').write_text(
             json.dumps(
@@ -1174,6 +1407,12 @@ class CompanionAppTests(unittest.TestCase):
         (config / 'theme-mode').write_text('dark\n')
         runtime = root / 'runtime'
         runtime.mkdir(mode=0o700)
+        (runtime / 'primary.txt').touch()
+        bin_dir = root / 'bin'
+        bin_dir.mkdir()
+        paste = bin_dir / 'wl-paste'
+        paste.write_text(PASTE)
+        paste.chmod(0o755)
         hyprland = support.FakeHyprland(
             runtime / 'hypr/test',
             clients=[],
@@ -1205,6 +1444,7 @@ class CompanionAppTests(unittest.TestCase):
         hyprland.state['cursorpos'] = {'x': 10, 'y': 80}
         env = {
             **os.environ,
+            'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
             'QT_QPA_PLATFORM': f'offscreen:configfile={root / "screens.json"}',
             'HYPRLAND_INSTANCE_SIGNATURE': 'test',
             'XDG_RUNTIME_DIR': str(runtime),

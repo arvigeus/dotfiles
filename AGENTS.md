@@ -1,5 +1,15 @@
 # Repository guidance
 
+## Performance impact
+
+- For changes likely to affect responsiveness, background CPU use, memory,
+  frame pacing or battery life, compare the affected workload with its baseline
+  under matching conditions. Use the [desktop benchmark](tests/ARCHITECTURE.md#desktop-performance)
+  for shell paths it covers and a workload-specific measurement elsewhere.
+- Flag meaningful, repeatable regressions before recommending or applying the
+  change. Give the user the measured cost, the benefit and the available
+  tradeoffs. Say which impacts remain unmeasured when evidence is incomplete.
+
 ## Configuration lifecycle
 
 - Treat the selected modules and generated configuration as the desired state,
