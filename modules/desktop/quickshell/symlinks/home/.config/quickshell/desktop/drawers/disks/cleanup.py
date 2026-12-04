@@ -54,9 +54,6 @@ def catalog():
     cargo = location('CARGO_HOME', data / 'cargo')
     state = location('XDG_STATE_HOME', home / '.local/state')
     private_state = location('DOTFILES_PRIVATE_STATE_DIR', state / 'dotfiles-private')
-    agent_state = location('SYSTEM_AGENT_STATE', state / 'system-agent')
-    agent_cache = location('SYSTEM_AGENT_CACHE', cache / 'system-agent')
-    agent_data = location('SYSTEM_AGENT_DATA', data / 'system-agent')
     # Each path has one owner. No blanket XDG cache or app-profile deletion.
     entries = [
         dict(
@@ -205,38 +202,16 @@ def catalog():
                 repo=repository(),
             )
         )
-    maintenance.extend(
-        [
-            dict(
-                id='private-backups',
-                title='Old private configuration backups',
-                detail='Keeps the last 30 days and the newest backup.',
-                group='Configuration & maintenance',
-                paths=[private_state / 'backups'],
-                state=private_state,
-                special='private-backups',
-            ),
-            dict(
-                id='agent-history',
-                title='Maintenance agent history',
-                detail='Keeps newest results, referenced evidence and pending reviews.',
-                group='Configuration & maintenance',
-                paths=[agent_state / 'runs', agent_state / 'updates'],
-                state=agent_state,
-                data=agent_data,
-                special='agent-history',
-            ),
-            dict(
-                id='agent-cache',
-                title='Maintenance agent downloads',
-                detail='Upstream documents rebuild as needed; keeps knowledge and proposals.',
-                group='Configuration & maintenance',
-                paths=[agent_cache],
-                state=agent_state,
-                cache=agent_cache,
-                special='agent-cache',
-            ),
-        ]
+    maintenance.append(
+        dict(
+            id='private-backups',
+            title='Old private configuration backups',
+            detail='Keeps the last 30 days and the newest backup.',
+            group='Configuration & maintenance',
+            paths=[private_state / 'backups'],
+            state=private_state,
+            special='private-backups',
+        )
     )
     private_repo = home / 'Projects/dotfiles-private'
     if (private_repo / '.git').exists():
@@ -400,100 +375,6 @@ def private_backups(state, *, now=None):
             os.close(fd)
 
 
-def read_json(path, default):
-    if path.is_symlink() or (path.exists() and path.stat().st_size > 2 * 1024 * 1024):
-        raise ValueError('Invalid maintenance metadata; preserve evidence for review.')
-    return json.loads(path.read_text()) if path.exists() else default
-
-
-def agent_references(state, data):
-    chunks = [json.dumps(read_json(state / 'updates.json', []))]
-    for folder in (data / 'knowledge', data / 'proposals'):
-        for path in folder.rglob('*'):
-            if (
-                path.is_file()
-                and not path.is_symlink()
-                and path.suffix in ('.md', '.json', '.py', '.patch', '.diff')
-            ):
-                if path.stat().st_size > 512 * 1024:
-                    raise ValueError(
-                        'Oversized maintenance metadata; preserve evidence for review.'
-                    )
-                chunks.append(path.read_text())
-    for name in ('findings.json', 'last-report.json', 'last-report.md'):
-        path = data / name
-        if path.is_file():
-            if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
-                raise ValueError(
-                    'Invalid maintenance metadata; preserve evidence for review.'
-                )
-            chunks.append(path.read_text())
-    if sum(map(len, chunks)) > 8 * 1024 * 1024:
-        raise ValueError(
-            'Oversized maintenance metadata; preserve evidence for review.'
-        )
-    return '\n'.join(chunks)
-
-
-def agent_history(state, data):
-    with operation(state, 'agent.lock'):
-        refs = agent_references(state, data)
-        count = 0
-        for kind in ('runs', 'updates'):
-            root = state / kind
-            try:
-                fd = open_directory(root)
-            except FileNotFoundError:
-                continue
-            try:
-                candidates, newest, statuses = [], set(), set()
-                for name in sorted(os.listdir(fd), reverse=True):
-                    if not re.fullmatch(
-                        r'[0-9]{8}T[0-9]{6}\.[0-9]{6}Z', name
-                    ) or not stat.S_ISDIR(
-                        os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
-                    ):
-                        continue
-                    if kind == 'runs':
-                        status = read_json(root / name / 'run.json', {}).get('status')
-                        if status not in ('complete', 'failed'):
-                            continue
-                        if status not in statuses:
-                            newest.add(name)
-                            statuses.add(status)
-                    elif not newest:
-                        newest.add(name)
-                    candidates.append(name)
-                # Any mention of kind/timestamp pins the evidence, whether it is
-                # written as an absolute, relative or ~ path.
-                selected = [
-                    name
-                    for name in candidates
-                    if name not in newest and f'{kind}/{name}' not in refs
-                ]
-                clear_directory(fd, only=selected)
-                count += len(selected)
-            finally:
-                os.close(fd)
-        return count
-
-
-def agent_cache(state, cache):
-    with operation(state, 'agent.lock'), operation(cache, 'http.lock'):
-        fd = open_directory(cache)
-        try:
-            names = [
-                name
-                for name in os.listdir(fd)
-                if name in ('notes-http.json', 'feeds-http.json')
-                or re.fullmatch(r'tool-[A-Za-z0-9_-]+', name)
-            ]
-            clear_directory(fd, only=names)
-            return len(names)
-        finally:
-            os.close(fd)
-
-
 def clear_path(path, archives=False):
     try:
         fd = open_directory(refuse_personal_root(path))
@@ -632,10 +513,6 @@ def clean(selected, emit):
                 development_cache(entry.get('repo'), entry.get('private', False))
             elif entry.get('special') == 'private-backups':
                 private_backups(entry['state'])
-            elif entry.get('special') == 'agent-history':
-                agent_history(entry['state'], entry['data'])
-            elif entry.get('special') == 'agent-cache':
-                agent_cache(entry['state'], entry['cache'])
             elif 'command' in entry:
                 run(*entry['command'])
             else:

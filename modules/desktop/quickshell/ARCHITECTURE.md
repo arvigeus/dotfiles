@@ -1074,13 +1074,8 @@ and the newest batch; `dotfiles-backup-cleanup` derives the caller from PKEXEC_U
 accepts no path/UID and holds apply's lock. Only UUID backup batches are eligible.
 Private backups use their own operation lock and the same retention window.
 
-Agent cleanup keeps newest success/failure/update logs, unfinished/unknown runs,
-pending updates and referenced evidence (`runs/TIMESTAMP` / `updates/TIMESTAMP`
-mentions in knowledge/findings/proposals/reports). Cache cleanup removes only
-known downloads and abandoned retrieval scratch data. Control state and lock
-inodes remain. Both hold agent.lock; downloads also hold http.lock. Busy owners
-fail promptly. Deletion tests must use temporary HOME/XDG trees, even when testing
-root/path refusal.
+Deletion tests use temporary HOME/XDG trees, including tests for root and
+path refusal.
 
 ## Battery and performance
 
