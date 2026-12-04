@@ -35,9 +35,9 @@ The Lemonade module owns its own custom command fragment and updater; see its
 
 Topgrade's built-in `config_update` launches pacdiff as root and preserves
 DIFFPROG, but does not use pacdiff's sudoedit mode. This fragment disables that
-step and replaces it with one post-command, `package-maintenance`. That command
-runs orphan review, the Meld module's `pacnew-review`, then service review in a
-fixed order. There is no second root GUI editor or duplicate pacnew merge step.
+step. Run `package-maintenance` explicitly to review orphans, run the Meld
+module's `pacnew-review`, and review services in a fixed order. Topgrade does not
+launch that interactive command.
 Topgrade's native distribution summary still lists pacnew/pacsave files.
 
 `pacnew-review` refuses root execution, explicitly exports `DIFFPROG=meld` and
