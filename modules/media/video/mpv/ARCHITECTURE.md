@@ -2,10 +2,13 @@
 
 ## Provisioning and defaults
 
-The module installs base `mpv.conf` / `input.conf` assets, then `50_mpv.sh` appends
-Linux-compatible shader profiles and uosc menu entries from the package-owned
-`pack-next.json`. Generated outputs are regular files, rebuilt from their base
-assets during apply. Windows-only profiles are omitted.
+The module uses mpv 0.42's built-in floating controller and context menu. The
+fixed settings and key bindings are home assets. `50_mpv.sh` builds Linux shader
+profiles from the package-owned `pack-next.json` and inserts their commands into
+the Shaders submenu of the module's `menu.conf` template, which is based on mpv's
+default menu. Apply rebuilds the generated files from those sources. Thumbfast
+still generates local seek thumbnails. `osc-thumbfast.lua` forwards the built-in
+controller's preview requests to the packaged thumbfast script.
 
 The default `standard` profile uses built-in Lanczos luma/chroma scaling,
 Hermite downscaling and linear-light downscaling, without custom shaders. Every

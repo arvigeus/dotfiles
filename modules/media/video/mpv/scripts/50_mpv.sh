@@ -81,29 +81,61 @@ profile=standard
 
 EOF
 
-    # Generate input.conf menu entries for profiles without manual keybindings
-    BOUND_PROFILES="AMD FidelityFX Super Resolution|generic-high|nnedi-very-high|anime4k-high-a|anime4k-high-b|anime4k-high-c|anime4k-high-aa|anime4k-high-bb|anime4k-high-ca"
+    # Fill the Shaders submenu in the native context menu.
     # shellcheck disable=SC2016 # jq owns the variables in its program.
-    file_append "${MPV_CONF_DIR}/input.conf" jq -r --arg skip "$BOUND_PROFILES" '
-    def menu_name:
-        if .key == "AMD FidelityFX Contrast Adaptive Sharpening" then "Sharpen"
-        elif .key == "nvscaler" then "Other > Nvidia"
-        elif .key | startswith("anime4k-") then
-            (.key | split("-")[2]) as $mode |
-            "Anime > Fast > " + ({a: "Blurry", b: "Ringing", c: "Sharp",
-                aa: "Blurry+", bb: "Ringing+", ca: "Sharp+"}[$mode] // $mode)
-        elif .key == "generic" then "Neural > FSRCNNX"
-        elif .key == "artcnn-sharp" then "Neural > ArtCNN Sharp"
-        elif .key == "artcnn-high" then "Neural > ArtCNN High"
-        elif .key == "nnedi-high" then "Neural > NNEDI"
-        elif .key == "artcnn" then "Neural > ArtCNN"
-        else .value.displayname // .key end;
-    ($skip | split("|")) as $skip_list |
-    .profiles | to_entries[] |
-    select((.value.platforms // ["linux"]) | index("linux")) |
-    select(.key as $k | $skip_list | index($k) | not) |
-    menu_name as $label |
-    "# apply-profile \"\(.key)\"; show-text \"\($label | split(" > ") | last)\" #! Profiles > \($label)"
+    file_write "${MPV_CONF_DIR}/menu.conf" jq -r \
+        --rawfile menu "$repo_dir/modules/media/video/mpv/menu.conf" '
+    def anime_label:
+        {a: "Blurry", b: "Ringing", c: "Sharp", aa: "Blurry+", bb: "Ringing+", ca: "Sharp+"}[.];
+
+    def menu_path:
+        if .key | test("^anime4k-(high|fast)-(a|b|c|aa|bb|ca)$") then
+            (.key | split("-")[1:]) as [$quality, $mode] |
+            ["Anime"] +
+            if $quality == "fast" then ["Fast", ($mode | anime_label)]
+            elif ($mode | length) == 2 then ["Strong", ($mode[0:1] | anime_label)]
+            else [($mode | anime_label)] end
+        else
+            {
+                "AMD FidelityFX Super Resolution": ["FSR"],
+                "AMD FidelityFX Contrast Adaptive Sharpening": ["Sharpen"],
+                "nvscaler": ["Other", "Nvidia"],
+                "generic": ["Neural", "FSRCNNX"],
+                "generic-high": ["Neural", "FSRCNNX High"],
+                "artcnn": ["Neural", "ArtCNN"],
+                "artcnn-sharp": ["Neural", "ArtCNN Sharp"],
+                "artcnn-high": ["Neural", "ArtCNN High"],
+                "nnedi-high": ["Neural", "NNEDI"],
+                "nnedi-very-high": ["Neural", "NNEDI High"]
+            }[.key] // [(.value.displayname // .key)]
+        end;
+
+    def profile_command($id; $label):
+        ($id | if test("^[a-zA-Z0-9_-]+$") then . else tojson end) as $name |
+        "apply-profile \($name); show-text \($label | tojson)";
+
+    def menu_lines($indent):
+        to_entries[] |
+        if (.value | type) == "string" then
+            "\($indent)\(.key)\t\(.value)"
+        elif (.value | length) > 0 then
+            "\($indent)\(.key)", (.value | menu_lines($indent + "\t"))
+        else empty end;
+
+    [ .profiles | to_entries[] |
+      select((.value.platforms // ["linux"]) | index("linux")) ] |
+    reduce .[] as $profile (
+        {
+            "Standard": profile_command("standard"; "Standard"),
+            "FSR": {}, "Neural": {}, "Anime": {}, "Other": {}, "Sharpen": {}
+        };
+        ($profile | menu_path) as $path |
+        ($profile.key | if . == "AMD FidelityFX Super Resolution" then "fsr" else . end) as $id |
+        (if $path[0:2] == ["Anime", "Strong"] then $path[-1] + "+" else $path[-1] end) as $label |
+        setpath($path; profile_command($id; $label))
+    ) |
+    [menu_lines("\t")] | join("\n") as $profiles |
+    $menu | sub("@shader-profiles@"; $profiles) | rtrimstr("\n")
 ' "${PACK_JSON}"
 }
 

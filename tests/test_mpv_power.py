@@ -173,14 +173,17 @@ class MpvGeneration(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             config = (root / 'config/mpv.conf').read_text()
-            menu = (root / 'config/input.conf').read_text()
+            menu = (root / 'config/menu.conf').read_text()
             self.assertNotIn('d3d11', config)
             self.assertNotIn('windows-only', menu)
             self.assertIn('[linux-only]', config)
             self.assertIn('linux-only', menu)
-            self.assertIn('Profiles > Standard', menu)
-            self.assertIn('Profiles > FSR', menu)
-            self.assertNotIn('Profiles > AMD FidelityFX', menu)
+            self.assertIn('&Shaders\n\tStandard\tapply-profile standard', menu)
+            self.assertIn('\tFSR\tapply-profile fsr', menu)
+            self.assertIn(
+                '\tNeural\n\t\tFSRCNNX High\tapply-profile generic-high', menu
+            )
+            self.assertNotIn('\tAMD FidelityFX', menu)
             self.assertNotIn('fsr-cas', config + menu)
             default = config.rsplit('[default]', 1)[1]
             self.assertIn('profile=standard', default)
@@ -284,12 +287,15 @@ class MpvGenerationTests(unittest.TestCase):
                 ['bash', str(hook)], env=env, check=True, capture_output=True
             )
             config = root / 'home/.config/mpv/mpv.conf'
+            menu = config.with_name('menu.conf')
             initial = config.read_text()
+            initial_menu = menu.read_text()
             self.assertEqual(initial.count('[generic-high]'), 1)
             self.assertIn('profile=standard', initial.rsplit('[default]', 1)[1])
             self.assertIn('scale=lanczos', initial)
             self.assertFalse(config.is_symlink())
             config.write_text('drift\n')
+            menu.write_text('drift\n')
             for filename in ('mpv.conf', 'input.conf'):
                 destination = root / 'home/.config/mpv' / filename
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -301,6 +307,7 @@ class MpvGenerationTests(unittest.TestCase):
                 ['bash', str(hook)], env=env, check=True, capture_output=True
             )
             self.assertEqual(config.read_text(), initial)
+            self.assertEqual(menu.read_text(), initial_menu)
 
 
 if __name__ == '__main__':

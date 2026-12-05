@@ -1544,6 +1544,16 @@
         "mode": "0644"
       },
       {
+        "source": "modules/media/video/mpv/files/home/.config/mpv/script-opts/osc.conf",
+        "target": "home/.config/mpv/script-opts/osc.conf",
+        "mode": "0644"
+      },
+      {
+        "source": "modules/media/video/mpv/files/home/.config/mpv/scripts/osc-thumbfast.lua",
+        "target": "home/.config/mpv/scripts/osc-thumbfast.lua",
+        "mode": "0644"
+      },
+      {
         "source": "modules/media/video/vlc/files/etc/vlc/vlcrc",
         "target": "/etc/vlc/vlcrc",
         "mode": "0644"
@@ -3996,7 +4006,6 @@
     "pre": ["modules/system/mirrorlist/pre.sh", "modules/system/package/repositories/pre.sh"],
     "scripts": [
       "modules/system/performance/gravity-mark/scripts/40_gravity-mark.sh",
-      "modules/media/video/mpv/scripts/40_sosc.sh",
       "modules/base/xdg/scripts/45_user-directories.sh",
       "modules/media/tools/audio/scripts/50_audio-tools.sh",
       "modules/base/bash/scripts/50_bash.sh",
@@ -4263,7 +4272,6 @@
     "chaotic-aur/ocrmypdf",
     "subtitlecomposer",
     "mpv-shim-default-shaders",
-    "chaotic-aur/mpv-uosc",
     "chaotic-aur/mpv-thumbfast-git",
     "syncplay",
     "vlc",
