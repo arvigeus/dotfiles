@@ -82,7 +82,7 @@ Item {
     property int findGeneration: 0
     property bool updatingCatalogue: false
     readonly property bool workSelected: !!selected.id && selected.source !== "provider" && /^OL\d+W$/.test(String(selected.id))
-    readonly property bool findLoading: tab === "torrent" && (torrentFind.connectionLoading || torrentFind.searching || torrentFind.extraSearching || torrentFind.reviewLoading || torrentFind.moreLoading || torrentFind.startLoading || torrentFind.launchPending)
+    readonly property bool findLoading: tab === "torrent" && (torrentFind.connectionLoading || torrentFind.searching || torrentFind.extraSearching || torrentFind.reviewLoading || torrentFind.moreLoading)
     readonly property bool busy: loading || detailLoading || offersLoading || providerResolving || findOffersLoading || (tab === "author" && authorLoading) || (tab === "editions" && editionsLoading) || findLoading || localService.pendingDownloads > 0 || localService.pendingChanges > 0 || service.activeJobCount > 0 || scanPanel.scanning || scanPanel.matching || scanPanel.importing
     readonly property string readingAction: selected.ebookAccess === "public" ? "Read on Open Library" : selected.ebookAccess === "borrowable" ? "Borrow on Open Library" : selected.ebookAccess === "printdisabled" ? "Preview on Open Library" : ""
 

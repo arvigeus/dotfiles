@@ -206,37 +206,85 @@ class TorrentTests(unittest.TestCase):
             with self.assertRaisesRegex(TorrentError, 'Invalid credentials'):
                 self.backend.handle({'op': 'probe'})
 
-    def test_start_qbittorrent_uses_installed_launcher_only_for_local_web_ui(self):
+    def test_search_starts_local_client_and_submits_the_original_query(self):
+        offline = QBitConnectionError('Web UI unreachable')
+        ready = self.backend.init({})
         with (
+            patch.object(self.backend, 'init', side_effect=[offline, offline, ready]),
             patch.object(self.backend, 'qbit_running', return_value=False),
             patch.object(
                 self.backend, 'qbit_launcher', return_value=['/usr/bin/qbittorrent']
             ),
-            patch('spaces.movies.torrent_backend.subprocess.Popen') as launch,
+            patch('spaces.movies.torrent_backend.subprocess.run') as launch,
+            patch('spaces.movies.torrent_backend.time.sleep'),
         ):
-            self.assertTrue(self.backend.handle({'op': 'start_qbittorrent'})['started'])
+            result = self.backend.handle({'op': 'search', 'query': 'The General 1926'})
             launch.assert_called_once_with(
-                ['uwsm', 'app', '-t', 'service', '--', '/usr/bin/qbittorrent'],
+                [
+                    'uwsm',
+                    'app',
+                    '-t',
+                    'service',
+                    '-u',
+                    'app-quickshell-qbittorrent.service',
+                    '--',
+                    '/usr/bin/qbittorrent',
+                    '--no-splash',
+                ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                check=True,
+                timeout=5,
             )
+        self.assertEqual(result, {'id': 42, 'query': 'The General 1926'})
+        self.assertEqual(
+            [call for call in self.fake.calls if call[0] == 'search/start'],
+            [
+                (
+                    'search/start',
+                    {
+                        'pattern': 'The General 1926',
+                        'plugins': 'enabled',
+                        'category': 'all',
+                    },
+                )
+            ],
+        )
+
+    def test_search_reports_remote_and_running_client_connection_errors(self):
+        with (
+            patch.object(
+                self.backend, 'init', side_effect=QBitConnectionError('Offline')
+            ),
+            patch.object(self.backend, 'qbit_running', side_effect=[True]),
+            patch.object(self.backend, 'qbit_launcher') as launcher,
+        ):
+            with self.assertRaisesRegex(QBitConnectionError, 'Offline'):
+                self.backend.handle({'op': 'search', 'query': 'The General'})
             self.backend.config_path.parent.mkdir(parents=True)
             self.backend.config_path.write_text(
                 json.dumps({'url': 'http://example.org:8080'})
             )
-            with self.assertRaisesRegex(TorrentError, 'Only a local'):
-                self.backend.handle({'op': 'start_qbittorrent'})
-            launch.assert_called_once()
-            self.backend.config_path.write_text(
-                json.dumps({'url': 'http://127.0.0.1:8080'})
-            )
-            with patch.object(self.backend, 'qbit_running', return_value=True):
-                self.assertFalse(
-                    self.backend.handle({'op': 'start_qbittorrent'})['started']
-                )
-            launch.assert_called_once()
+            with self.assertRaisesRegex(QBitConnectionError, 'Offline'):
+                self.backend.handle({'op': 'search', 'query': 'The General'})
+            launcher.assert_not_called()
+
+    def test_search_reports_timeout_when_launched_client_stays_unreachable(self):
+        with (
+            patch.object(
+                self.backend, 'init', side_effect=QBitConnectionError('Offline')
+            ),
+            patch.object(self.backend, 'qbit_running', return_value=False),
+            patch.object(self.backend, 'qbit_launcher', return_value=['qbittorrent']),
+            patch('spaces.movies.torrent_backend.subprocess.run'),
+            patch(
+                'spaces.movies.torrent_backend.time.monotonic', side_effect=[0, 1, 30]
+            ),
+            patch('spaces.movies.torrent_backend.time.sleep'),
+        ):
+            with self.assertRaisesRegex(TorrentError, 'did not become available'):
+                self.backend.handle({'op': 'search', 'query': 'The General'})
 
     def test_flatpak_launcher_is_supported(self):
         with (

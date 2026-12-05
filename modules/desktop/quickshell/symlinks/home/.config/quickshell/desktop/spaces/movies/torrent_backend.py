@@ -467,31 +467,47 @@ class TorrentBackend:
                 else 'qBittorrent is not installed. Install it and enable its Web UI.',
             }
 
-    def start_qbittorrent(self, request):
-        if not self.local_web_ui():
-            raise TorrentError(
-                'Only a local qBittorrent installation can be started here.'
-            )
-        if self.qbit_running():
-            return {'started': False}
+    def start_qbittorrent_for_search(self, request):
         command = self.qbit_launcher()
         if not command:
             raise TorrentError(
                 'qBittorrent is not installed. Install it and enable its Web UI.'
             )
         try:
-            subprocess.Popen(
-                ['uwsm', 'app', '-t', 'service', '--', *command],
+            subprocess.run(
+                [
+                    'uwsm',
+                    'app',
+                    '-t',
+                    'service',
+                    '-u',
+                    'app-quickshell-qbittorrent.service',
+                    '--',
+                    *command,
+                    '--no-splash',
+                ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                check=True,
+                timeout=5,
             )
-        except OSError:
-            raise TorrentError(
-                'Could not start qBittorrent. Launch it from your applications menu.'
-            ) from None
-        return {'started': True}
+        except (OSError, subprocess.SubprocessError):
+            # Another Space may have started the same app concurrently.
+            if not self.qbit_running():
+                raise TorrentError(
+                    'Could not start qBittorrent. Launch it from your applications menu.'
+                ) from None
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                return self.init(request)
+            except QBitConnectionError:
+                time.sleep(0.25)
+        raise TorrentError(
+            'qBittorrent did not become available. Check that it started and its Web UI is enabled.'
+        ) from None
 
     def move_torrent_files(self, torrent, assignments):
         """Let qBittorrent rename and relocate its own payload before indexing it."""
@@ -840,7 +856,13 @@ class TorrentBackend:
         ).strip()
         if len(pattern) < 2 or len(pattern) > 250:
             raise TorrentError('Enter a search term between 2 and 250 characters.')
-        if not self.init(request)['plugins']:
+        try:
+            connection = self.init(request)
+        except QBitConnectionError:
+            if not self.local_web_ui() or self.qbit_running():
+                raise
+            connection = self.start_qbittorrent_for_search(request)
+        if not connection['plugins']:
             raise TorrentError(
                 'Enable at least one qBittorrent search plugin in qBittorrent first.'
             )
@@ -1876,7 +1898,6 @@ class TorrentBackend:
         if operation not in (
             'init',
             'probe',
-            'start_qbittorrent',
             'search',
             'results',
             'status',
@@ -1905,7 +1926,6 @@ def main():
         backend.handle,
         errors=(TorrentError, ValueError),
         controls=(
-            'start_qbittorrent',
             'queue',
             'stop',
             'jobs',

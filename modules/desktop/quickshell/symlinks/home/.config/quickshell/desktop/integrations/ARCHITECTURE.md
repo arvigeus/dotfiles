@@ -82,6 +82,10 @@ Requests never follow redirects: urllib would copy the `Authorization` header to
 any redirect target. Set `url` to the final Web UI origin. A non-HTTP listener on
 that origin reports the Web UI as unreachable.
 
+Submitting a search starts the local client if the Web UI is unreachable and
+the client is stopped. The search waits for the Web UI and then submits the
+original query. Opening Find and polling download jobs only check connectivity.
+
 The managed loopback client needs only `{"url":"http://127.0.0.1:8080"}`.
 The qBittorrent module enables localhost authentication bypass. Leave credentials
 empty for that connection: a nonempty `api_key` selects Bearer authentication,

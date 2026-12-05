@@ -118,7 +118,7 @@ FocusScope {
         case "episodes":
             return episodeLoading;
         case "torrent":
-            return torrentPanel.connectionLoading || torrentPanel.searching || torrentPanel.extraSearching || torrentPanel.reviewLoading || torrentPanel.moreLoading || torrentPanel.startLoading || torrentPanel.launchPending;
+            return torrentPanel.connectionLoading || torrentPanel.searching || torrentPanel.extraSearching || torrentPanel.reviewLoading || torrentPanel.moreLoading;
         case "subtitles":
             return subtitlePanel.loading || subtitlePanel.searching || subtitlePanel.moreLoading || subtitlePanel.changing || subtitlePanel.generating;
         default:

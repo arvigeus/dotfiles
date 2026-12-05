@@ -18,11 +18,6 @@ ColumnLayout {
     property bool pollLoading: false
     property bool connected: false
     property bool connectionLoading: false
-    property bool canStartQbittorrent: false
-    property bool startLoading: false
-    property bool launchPending: false
-    property bool launchTimedOut: false
-    property double launchDeadline: 0
     property int searchId: -1
     property string contextId: ""
     property int generation: 0
@@ -148,47 +143,18 @@ ColumnLayout {
             return;
 
         connectionLoading = true;
+        const current = generation;
         service.request("probe", {}, (result, failure) => {
             connectionLoading = false;
-            if (!visible)
+            if (!visible || current !== generation || searching)
                 return;
 
             connected = !failure && !!result && result.connected;
-            canStartQbittorrent = !failure && !!result && result.canStart && !startLoading && !launchPending;
-            if (connected) {
-                launchPending = false;
-                launchTimedOut = false;
+            if (connected)
                 error = result.plugins.length ? "" : "Enable a search plugin in qBittorrent first.";
-            } else if (!launchPending && !startLoading) {
-                error = launchTimedOut ? "qBittorrent did not become available. Check that it started and its Web UI is enabled." : failure || (result && result.error) || "Cannot connect to qBittorrent.";
-            }
-            if (!launchPending)
-                refreshJobs();
-        });
-    }
-
-    function startQbittorrent() {
-        if (!canStartQbittorrent || startLoading || launchPending)
-            return;
-
-        startLoading = true;
-        canStartQbittorrent = false;
-        launchTimedOut = false;
-        error = "";
-        service.request("start_qbittorrent", {}, (result, failure) => {
-            startLoading = false;
-            if (failure) {
-                error = failure;
-                canStartQbittorrent = true;
-                return;
-            }
-            if (result && result.started && host) {
-                host.hide();
-                return;
-            }
-            launchPending = true;
-            launchDeadline = Date.now() + 30000;
-            connect();
+            else
+                error = result && result.canStart ? "" : failure || (result && result.error) || "Cannot connect to qBittorrent.";
+            refreshJobs();
         });
     }
 
@@ -226,6 +192,7 @@ ColumnLayout {
                     error = failure;
                     return;
                 }
+                connected = true;
                 searchId = result.id;
                 pollSearch();
             });
@@ -511,22 +478,6 @@ ColumnLayout {
         onTriggered: root.refreshJobs()
     }
 
-    Timer {
-        interval: 1800
-        repeat: true
-        running: root.visible && root.launchPending
-        onTriggered: {
-            if (Date.now() >= root.launchDeadline) {
-                root.launchPending = false;
-                root.launchTimedOut = true;
-                root.error = "qBittorrent did not become available. Check that it started and its Web UI is enabled.";
-                root.connect();
-            } else {
-                root.connect();
-            }
-        }
-    }
-
     RowLayout {
         Layout.fillWidth: true
         spacing: 8
@@ -578,24 +529,6 @@ ColumnLayout {
         text: root.error
         color: MovieStyle.danger
         wrapMode: Text.Wrap
-    }
-
-    RowLayout {
-        visible: root.canStartQbittorrent || root.startLoading || root.launchPending
-
-        MovieButton {
-            iconName: "power"
-            text: "Start qBittorrent"
-            enabled: root.canStartQbittorrent && !root.startLoading && !root.launchPending
-            onClicked: root.startQbittorrent()
-        }
-
-        MovieSpinner {
-            running: root.startLoading || root.launchPending
-            visible: root.showLoading && running
-            Layout.preferredWidth: 24
-            Layout.preferredHeight: 24
-        }
     }
 
     MovieText {
