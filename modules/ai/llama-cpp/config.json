@@ -1,0 +1,6 @@
+{
+    "packages": [
+        "extra/llama-cpp",
+        "extra/ggml-vulkan"
+    ]
+}

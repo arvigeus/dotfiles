@@ -118,14 +118,14 @@ def select(items):
     return list(dict.fromkeys(items[number - 1] for number in numbers))
 
 
-def perform(action, path, task=None, runner='mise', arguments=(), *, model=None):
+def perform(action, path, task=None, runner='mise', arguments=()):
     path = Path(path).resolve()
     if action == 'opencode':
         return subprocess.run(['opencode'], cwd=path, check=False).returncode
     if action == 'pi':
         sys.path.insert(0, str(LIB))
         from project_ai import open_pi
-        return open_pi(path, model)
+        return open_pi(path)
     root = repository(path)
     working = root or path
     # These are user-triggered terminal operations; config trust stays interactive.
@@ -228,15 +228,13 @@ def git_action(action, root):
     return subprocess.run(['git', '-C', str(root), *command], check=False).returncode
 
 
-def open_terminal(action, path, task=None, runner='mise', arguments=(), *, model=None):
+def open_terminal(action, path, task=None, runner='mise', arguments=()):
     command = ['uwsm', 'app', '-t', 'service', '--', 'xdg-terminal-exec', f'--dir={path}']
     if action != 'terminal':
         command += ['--hold', sys.executable, str(Path(__file__).resolve()), '--action', action]
         if task is not None:
             command += ['--runner', runner, '--task', task]
             command.extend('--task-arg=' + value for value in arguments)
-        if model is not None:
-            command.append('--model=' + model)
         command.append(str(path))
     return subprocess.Popen(command)
 
@@ -263,21 +261,15 @@ def main():
     parser.add_argument('--task', help='Run a project task (with --action task).')
     parser.add_argument('--runner', choices=['mise', 'package', 'make', 'just'], default='mise')
     parser.add_argument('--task-arg', action='append', default=[])
-    parser.add_argument('--model', help='Lemonade model (with --action pi).')
     parser.add_argument('path', nargs='?')
     options = parser.parse_args()
     if options.action and not options.path:
         parser.error('An action requires a project path.')
     if options.task is not None and options.action != 'task':
         parser.error('--task requires --action task.')
-    if options.model is not None and options.action != 'pi':
-        parser.error('--model requires --action pi.')
     try:
         if options.action:
-            return perform(
-                options.action, options.path, options.task, options.runner,
-                options.task_arg, model=options.model,
-            )
+            return perform(options.action, options.path, options.task, options.runner, options.task_arg)
         return window(options.path)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         print(f'Project action failed: {error}', file=sys.stderr)

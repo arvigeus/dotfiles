@@ -289,7 +289,7 @@ ShellRoot {
   }else if(stage===1){
    if(helper.running||helper.result<0||AssistantService.preparing)return;
    check(helper.result===0,"IPC helper failed: "+helper.stderr.text);
-   check(AssistantService.attachments.length===2&&!AssistantService.checked&&!page.active,"closed drawer did not accept files or started Lemonade");
+   check(AssistantService.attachments.length===2&&!AssistantService.checked&&!page.active,"closed drawer did not accept files or started llama.cpp");
    check(AssistantService.messages.count===0&&AssistantService.draft==="Keep this draft","files submitted or changed draft");
    mutate.running=true;invoke(["image #100%.png","Việt\nmore.txt"]);
   }else if(stage===2){

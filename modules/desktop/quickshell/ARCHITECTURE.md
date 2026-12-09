@@ -240,11 +240,12 @@ Native tool models receive the current local date for relative year
 requests. Models without native tools retain ordinary chat.
 
 Inference prompts omit UI action payloads while saved tool transcripts retain them
-for validated follow-up refs. Before each round, the backend checks the loaded
-runtime's slot size (not its advertised model capacity). For an unloaded model,
-Lemonade's resolved context estimate is used when available; an unavailable
-endpoint falls back to 8,192 tokens. Local llama.cpp backends provide the full
-chat template and tokenizer; other/unloaded backends use a byte estimate. The
+for validated follow-up refs. Before each round, the backend reads the running
+instance's window from `GET /props?model=…&autoload=false` (not the model's
+trained capacity); that read never wakes a sleeping model. Before the first load
+it uses the preset's `--ctx-size`, then the router's measured fit, then 8,192
+tokens. A running instance provides the full chat template and tokenizer through
+the router's `/apply-template` and `/tokenize`; otherwise a byte estimate applies. The
 budget reserves reply space, removes whole older turns, then bounds
 tool results without splitting call/result exchanges or truncating the current
 user request. A server context rejection updates the estimate and retries that
@@ -296,69 +297,62 @@ by ID into wl-copy's stdin. Dismissal drops queued previews.
 
 `AssistantService` is created by the first drawer or external attachment request.
 It retains conversation/draft and a streaming process across dismissal; shell
-exit drops them. Lemonade is independent. Opening requests read-only Status;
-Send/Retry, model selection and Open Lemonade connect on demand. Status polls only
+exit drops them. The model server is independent. Opening requests read-only
+Status; Send/Retry and model selection connect on demand. Status polls only
 while observed/online or awaiting a model download; generation and control work
-suspend redundant polling. `models_generation` and native alias changes refresh
-the catalogue independently. A helper that cannot start, or exits unanswered,
+suspend redundant polling. A helper that cannot start, or exits unanswered,
 ends its request with an error; `Process` emits no `exited` for a failed start.
 
-Start/Stop use the packaged user `lemond.service`, without enabling it; an active
-system unit takes precedence. Start awaits the HTTP listener, also for a unit that
-is already starting. The loopback port comes from the instance's `config.json`
-under its XDG config directory (default 13305); the system instance's is private
-to its user, so an unreadable file means the default. Optional `LEMONADE_API_KEY`
-and `LEMONADE_ADMIN_API_KEY` (preferred for `/internal/`) come from the shell's
-environment, then from the user unit's `lemonade/lemond.conf`. The system unit's
-`/etc/default/lemond` is root-only: its key must reach the shell's environment.
-HTTP bypasses proxies/redirects. Stop refuses known active
-requests and downloads. There is no server ownership lease or
-atomic idle shutdown: drawer visibility must never drive automatic server stop.
-The singleton completes Open Lemonade even after dismissal, then launches the
-packaged app through UWSM.
+The server is the llama.cpp router owned by the
+[llama.cpp module](../../ai/llama-cpp/ARCHITECTURE.md): the packaged user
+`llama-server.service`, never enabled. Start awaits the HTTP listener, also for
+a unit that is already starting (`Type=simple` reports started before
+listening). The client always uses `127.0.0.1`; the port is `LLAMA_ARG_PORT`
+from the unit's optional EnvironmentFile,
+`$XDG_CONFIG_HOME/llama/server/environment.conf` (default 9931). An optional
+`LLAMA_API_KEY` comes from the shell's environment, then that file. HTTP
+bypasses proxies/redirects. Stop refuses known active requests and downloads.
+There is no server ownership lease or atomic idle shutdown: drawer visibility
+must never drive automatic server stop. Idle instances release their memory
+through the router's own sleep timer instead.
 
-The backend uses health, models and streaming chat-completion APIs. Only local,
-standalone chat models are eligible; image context additionally requires vision.
-No independent memory-fit estimate is maintained. Native aliases are resolved
-again before concrete download/delete/unload operations. An unavailable optional
-`/internal/aliases` endpoint leaves public inference usable without alias grouping.
-The protocol follows [Lemonade's Chat Completions API](https://lemonade-server.ai/docs/api/openai/).
+Status reads `GET /models`, which never loads, wakes or downloads a model. The
+Assistant lists the router's curated presets tagged `chat`; cached models
+without a preset (for Pi) and the `speech` preset (for Pip) are not offered.
+Tags supply capabilities: `tools` enables tool calling and `vision` image
+context. A preset counts as downloaded once the router reports its
+`context_length`, which it reads from complete local GGUF files only. The size
+shown is the router's measured weight size. Instances report `loading`,
+`loaded` or `sleeping`; a sleeping instance has released its memory and
+reloads on its next request. Busy means `llamacpp:requests_processing` or
+`requests_deferred` above zero in `GET /metrics?model=…&autoload=false`, read
+only for loaded instances; the unit therefore runs with `--metrics`. No
+independent memory-fit estimate is maintained: the router fits each load to
+free memory and evicts the least recently used instance beyond two. The
+protocol follows the [router API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
 
-`ModelPicker` filters the local catalogue immediately and searches Hugging Face
-and ModelScope through `/v1/registry/search` after a 350 ms debounce and three
-characters. Downloaded models precede active downloads, followed by the rest of
-the catalogue; native alias and catalogue ordering is preserved within each group.
-Download ordering follows concrete targets and updates with managed job state.
-The two `RegistryModels` sections own independent `RegistryRequest`
-helpers, loading/error states and retries. Searches do not hold the singleton's
-control lock; query changes, dismissal and going offline cancel metadata helpers.
-Request revisions discard late replies. No discovery polling or eager per-result
-file inspection runs. Opening a repository requests `/v1/pull/variants`; only
-standalone llama.cpp GGUF chat models with valid files are installable. Vision
-context still requires a vision model. The quantization chooser prefers Q4_K_M.
-Collapsed result loaders are hidden as well as unloaded, so the column excludes
-their retained geometry.
+`ModelPicker` filters the presets locally. Downloaded models precede active
+downloads, followed by the rest. Refresh requests `GET /models?reload=1`, so
+files changed outside the Assistant are noticed. A preset's files download under
+their Hugging Face reference through `POST /models`; that entry, not the
+preset, reports `downloading`, and its byte progress exists only as
+`download_progress` events on `GET /models/sse`. Status therefore reads that
+stream for at most a second, and only while a download runs. Cancel unloads the
+downloading entry and deletes the `incomplete` entry it leaves, with any
+partial files. An interrupted download (router restart, network
+failure) stays `incomplete` with its partial files and is listed as failed;
+Retry requests it again, which resumes from those files. There is no pause.
+Delete refuses busy, loading or downloading models, unloads an idle instance,
+deletes the files by their Hugging Face reference (presets themselves are not
+removable) and rescans with `reload=1`, because the router otherwise keeps
+describing a deleted preset as downloaded. Deletion is a `HoldButton`, like the
+shell's other destructive actions. Presets load with `offline = true`, so a load
+never fetches files; downloads happen only through these explicit requests.
 
-An explicit registry download uses the singleton's serialized control path and
-rechecks the repository's files before `/v1/pull`. Main, vision-projector and optional
-draft checkpoints and the selected registry come from this validation. Matching
-existing definitions are reused without changing their options; new `user.*`
-names include a source/checkpoint digest to avoid collisions, and conflicting
-definitions are refused. Lemonade owns the download (`stream: true`,
-`subscribe: false`); its normal jobs, pause/resume and deletion remain in use.
-Successful registration selects/reveals the model without changing the chat or
-draft. Registry errors stay in their own sections; unsupported server search
-APIs are reported there. Registry requests use the same loopback connection and
-server-managed credentials as the catalogue, never direct provider requests.
-`test_assistant_registry.py` covers provider routing, file validation, source
-preservation, existing-definition reuse, collisions, per-provider failures,
-quantization choice, row collapse, native download controls and stale/cancelled searches.
-
-Tool calling is enabled only when Lemonade's model labels include
-`tool-calling`; other models receive the existing ordinary chat request. The
-backend sends native OpenAI `tools` and `tool_choice: auto` fields and reassembles
-streamed argument fragments by call index. Tool-capable aliases use their
-catalogue labels. Argument fragments are bounded and calls execute only after
+Tool calling is enabled only when the preset is tagged `tools`; other models
+receive the existing ordinary chat request. The backend sends native OpenAI
+`tools` and `tool_choice: auto` fields and reassembles streamed argument
+fragments by call index. Argument fragments are bounded and calls execute only after
 `finish_reason: tool_calls` and the SSE completion marker. Truncated calls never
 execute. Missing/repeated call IDs are normalized before returning results. A
 rejected, malformed, or unknown call becomes a tool result so the model can
@@ -400,10 +394,10 @@ memory limits. Unexecuted calls receive explicit results; interrupted executions
 warn of uncertain side effects. Switching to a model without tools retains the
 transcript as untrusted text in an ordinary assistant message. Saved transcripts
 must have matched call/result pairs and a terminal assistant message. Tool output
-is wrapped as untrusted data before it returns to Lemonade.
+is wrapped as untrusted data before it returns to the model.
 
-Inference retains the existing per-request deadline (ten minutes for a downloaded
-model, one hour for its first native download/load). An approval expires after
+Inference has a ten-minute per-request deadline, which includes loading the
+model; a first Send waits up to an hour for its download beforehand. An approval expires after
 five minutes; tool argument preparation and file snapshots have a ten-second
 deadline. Fixed inspection commands time out after ten seconds, searches after
 eight seconds, and arbitrary shell commands after thirty seconds. Every tool also
@@ -422,17 +416,11 @@ memory bounds are reached, or the user cancels; there is no fixed round or call
 count. Conversation text is bounded at one million characters and 24 MiB of
 serialized data to protect the shell and helper from unbounded input.
 
-The catalogue download button selects the model and starts a managed Lemonade
-job immediately while the picker stays open. Clicking the row selects the model
-for chat. First Send can still use Lemonade's native download/load behavior.
-In 2026.45.3 first Send creates no managed download job and cannot cancel its
-server-side fetch. The client shows indeterminate status and detects completion
-by polling. Managed jobs expose progress and pause/resume through `/v1/downloads`,
-`/v1/downloads/control` and `/v1/pull`. A stopped job (paused, failed or cancelled)
-stays listed and restarts with another pull. Deletion/unload recheck
-busy/pinned/download state and let Lemonade own files. Deleting `user.*` also
-removes its registration. Alias operations affect their concrete target.
-Deletion is a `HoldButton`, like the shell's other destructive actions.
+The download button selects the model and starts its download while the picker
+stays open. Clicking the row selects the model for chat. A first Send on a
+preset that is not downloaded starts the same download, then polls the router
+until the preset is complete before its first request; the client shows progress
+from Status meanwhile. Cancelling that reply leaves the download running.
 
 SSE parsing handles Unicode, multiline events, errors and premature EOF; text
 received before a failure is kept. Cancel terminates the request and retains
@@ -445,23 +433,13 @@ turns of one role, left by a failed reply, are sent as one turn because many cha
 templates require alternation. Reasoning is bounded separately to 64,000
 characters and excluded from future context. Reply length changes the system
 instruction, not token caps that would also consume the reasoning budget.
-`thinking` sends Lemonade's `enable_thinking` only for explicit on/off; style sets
+`thinking` sends `chat_template_kwargs.enable_thinking` only for explicit on/off;
+templates without that switch ignore it. Style sets
 temperature only for Precise/Creative. A reply that ends while no drawer observes
 the service sends a notification.
 
-`assistant.json` stores `model`, `length`, `style`, per-model/alias `thinking`,
-and a global llama.cpp backend choice. Installed backend choices come from the
-optional `/v1/system-info` endpoint and refresh when the options open. Backend
-choices accept `installed`, `update_available` and `update_required` backends:
-Lemonade's native model-load path installs required runtime updates. Unusable
-backends retain Lemonade's status message and action in the drawer and send
-errors, so a manual setup failure is distinguishable from unsupported hardware.
-Explicit choices use `/v1/load` without saving Lemonade model options before
-chat; they reuse a matching loaded model and refuse to reload a busy or pinned
-one. Returning to Automatic requests a native load without a backend override so Lemonade's
-model and server defaults apply, including after a shell restart. Automatic keeps
-the ordinary first-send path until that switch is made. Other model recipes ignore
-the choice. No model list is stored in this configuration.
+`assistant.json` stores `model`, `length`, `style` and per-model `thinking`.
+No model list is stored in this configuration.
 Chat stays in memory, bounded to 80 messages. Offline Send freezes prompt/settings/
 attachments; after connecting, that exact model must still exist. A missing model
 or failed startup preserves the draft, including later typing.
@@ -508,7 +486,9 @@ spinner. These patterns draw on T3 Code's
 and [follow behavior](https://github.com/pingdotgg/t3code/blob/main/apps/web/src/components/chat/useTimelineFollow.ts),
 using the shell's existing controls, palette and type scale.
 
-`test_assistant_agent.py` covers adversarial streams, ID reuse, approval expiry,
+`test_assistant_drawer.py` runs the backend against a loopback fake router:
+preset filtering, busy and sleeping instances, SSE progress, cancel, delete and
+first-send downloads. `test_assistant_agent.py` covers adversarial streams, ID reuse, approval expiry,
 context closure, output/loop/deadline bounds, startup/config execution injection,
 file/directory replacement and real process-group cancellation. Native drawer
 fixtures cover approval decisions, stable expansion, interleaving, cancellation
@@ -608,7 +588,7 @@ reject remote URLs/folders/special files and call the exact shell configuration'
 `assistant.addFiles` IPC with an object containing `files` (a bare array would
 expand into CLI arguments). Requests cap at six paths/96 KiB. `AssistantInbox`
 exists while the drawer is closed; accepted preparation preserves the draft and
-never connects to Lemonade. Completion notifications describe actual additions
+never connects to the model server. Completion notifications describe actual additions
 and partial errors. See [Purpose's protocol](https://github.com/KDE/purpose/blob/v6.31.0/README.md#separate-process).
 
 ### Native desktop tools
@@ -739,9 +719,14 @@ use or screen sharing.
 `companion.py` runs once per request under `timeout 0 setpriv --pdeathsig TERM`,
 like Space workers, so shell exit and cancellation reach its children. It reads
 one request line; a router thread then reads `stop`, `hold`, approval and intent
-replies from stdin. Starting Pip leaves Lemonade alone by default. The boolean
-`prewarm` preference in `companion.json` opts into a startup `warm` request for
-the selected chat model and downloaded voice and transcription models.
+replies from stdin. Starting Pip leaves the model server alone by default. The
+boolean `prewarm` preference in `companion.json` opts into a startup `warm`
+request. It starts the [llama.cpp router](../../ai/llama-cpp/ARCHITECTURE.md),
+asks it to load the selected chat model and, when downloaded, `kokoro`
+(`POST /models/load` answers at once), wakes the transcriber with half a second
+of silence, then polls `/models` until each load is `loaded` or reports
+`failed`, for at most 300 s. Failures become `notice` events. Loaded and loading
+instances are left alone, and so is a sleeping one: its next request reloads it.
 `say` and `read` use speech on demand. Pip captures up to 24,000 bytes of
 Wayland primary selection text before the composer takes keyboard focus.
 The composer holds the snapshot until it closes. The read action takes the
@@ -760,21 +745,24 @@ The composer starts hands-free capture using the desktop context it collected
 before taking focus. The right-click menu offers **End conversation** during
 active sessions.
 Do Not Disturb, other microphone use, and screen sharing stop automatic
-follow-ups. Transcription uses downloaded Lemonade Whisper when
-available and falls back to `whisper-cli` with the dictation model. Bracketed
-noise annotations are dropped. Typed turns can carry files or a screenshot of
+follow-ups. Speech goes to the [transcriber](#transcription) while a thread
+starts the router for the answer. Typed turns can carry files or a screenshot of
 the focused output. The composer's file chooser runs in a screen-sized overlay
 and stages local URLs until Send. Selected and dropped files go through the same
 Assistant attachment preparation in the helper.
 
-Opening the Chat model submenu starts Lemonade if needed and reads the
-downloaded catalogue through a `models` request. Model discovery and chat
-turns both report capabilities to the UI. A screen question checks the chosen
-model's vision support before capturing the screen. The saved companion
-preference takes priority, followed by
-the Assistant's downloaded choice, a downloaded tool-calling model, and then
-any downloaded chat model. Both the picker and inference use this catalogue.
-Inference checks download status again before sending the chat request.
+Opening the Chat model submenu starts the router if needed and reads its
+`GET /models` list, which never wakes a model, through a `models` request. Pip
+offers the backend's `chat_models()` whose files are downloaded: curated presets
+tagged `chat`, never other cached models or the speech preset. It never
+downloads one. Tool use follows `supportsTools`, and screen questions require
+the `vision` tag before the screen is captured. The saved companion preference
+takes priority, followed by the Assistant's choice when downloaded, a downloaded
+tool model, and then any downloaded chat model. Both the picker and inference use
+this list; `chat()` checks download status again before sending. The `models`
+event also reports `voice` (`kokoro` downloaded) and `transcriber` (the Whisper
+checkpoint name, empty without one), which the `status` IPC returns as
+capabilities.
 
 Conversation runs the Assistant backend's `chat()` in-process. It accepts
 `instructions`, `tools`, `delegate` and `approve`, so the companion supplies the
@@ -793,15 +781,23 @@ cards, the inbox strips `command` and `actions` keys, so a client cannot supply
 a provider command; the Space resolves its own. The companion's instructions
 tell the model to play results directly, since it cannot show cards.
 Weather (the weather drawer's backend), screen descriptions (a one-shot vision
-request), notifications (the shell's `notifications.recent` IPC), volume
-(`wpctl`), reading the selection and memory run in the helper. Memory is a plain
+request with `chat_template_kwargs.enable_thinking` off), notifications (the
+shell's `notifications.recent` IPC), volume (`wpctl`), reading the selection and
+memory run in the helper. Memory is a plain
 Markdown list of at most 60 facts, included in the instructions.
 
-Sentences are synthesized with `kokoro-v1` as 16-bit PCM while earlier ones play
-through `pw-play`. A per-turn worker takes sentences from the chat stream and
-renders them in order, so speech synthesis and paced text can run alongside
-tool calls and model output. The reply completes after its queued output.
-Missing or failing voice turns the rest into `line` events paced for reading.
+Sentences are synthesized by the router's `kokoro` preset (`/v1/audio/speech`,
+`response_format: pcm`) while earlier ones play through `pw-play`. The sample
+rate comes from the reply's `Content-Type`
+(`audio/pcm;rate=24000;encoding=signed-int;bits=16`); another format fails the
+voice. Voices are Kokoro's names (`af_heart` by default, or `voice` and `speed`
+from `companion.json`). The GGUF's phonemizer handles English only. A warm
+sentence takes 0.30–0.35 s on the RX 6800S; the first one after a load waits
+for it. A per-turn worker takes sentences
+from the chat stream and renders them in order, so speech synthesis and paced
+text can run alongside tool calls and model output. The reply completes after
+its queued output. Missing or failing voice turns the rest into `line` events
+paced for reading.
 The mouth envelope is loudness per 1/30 s against the 99th percentile with a
 1.5 power curve, narrowed
 by zero-crossing rate; lip rounding spreads the sentence's o/u/w letters over the
@@ -822,21 +818,82 @@ Events: `listening`, `level`, `transcribing`, `heard`, `thinking`, `tool`
 (Assistant activity, including `pending_approval`), `action`, `intent`, `speech`
 or `line`, `reply`, `details`, `nothing` (`short`, `silent`, `selection`),
 `error` (`offline`, `model`, `microphone`, `speech`, `screen`, `voice`, `other`),
-`notice`, `warming`, `ready`, `done` and `cancelled`. Lemonade is started on
-demand and never stopped.
+`notice`, `warming`, `ready`, `done` and `cancelled`. The helper starts
+`llama-server.service` on demand and never stops it.
+
+### Transcription
+
+llama.cpp does not serve Whisper, so this module runs a warm whisper.cpp
+`whisper-server` on demand through three user units:
+
+- `desktop-transcriber.socket` listens on `%t/desktop-transcriber.sock` (mode
+  0600) and is enabled with the graphical session.
+- A connection starts `desktop-transcriber.service`:
+  `systemd-socket-proxyd --exit-idle-time=10min 127.0.0.1:9932`. It is ordered
+  after the server and `BindsTo=` it, so it forwards nothing before the model has
+  loaded and stops if the server dies; the next connection starts both again.
+- `desktop-transcriber-server.service` (`StopWhenUnneeded=yes`) runs
+  `companion/transcriber.py serve 9932`. It execs `whisper-server --host
+  127.0.0.1 --port 9932` with Pip's Whisper model and at most eight threads.
+  Flash attention and the first Vulkan device are whisper.cpp 1.9.5 defaults. Its
+  `ExecStartPost=` (`transcriber.py wait 9932`) returns once the port accepts
+  connections, and fails after 30 s or when the main process exits.
+
+Ten minutes after the last connection the proxy exits and the server stops with
+it. To start it by hand, start `desktop-transcriber.service`; `StopWhenUnneeded=`
+stops the server unit whenever nothing needs it. The backend port is
+loopback-only and unauthenticated. On the Zephyrus, a
+[hardware drop-in](../../hardware/devices/zephyrus/ARCHITECTURE.md) pins it to the
+RX 6800S, as for the router; otherwise ggml takes the 680M. The router's 1 GiB
+memory margin covers the small model's weights next to a chat model; a large
+checkpoint would not fit there.
+
+`transcriber.model()` serves both the unit and the helper: Pip's `speechModel`,
+else the dictation model from `speech.json`, then the first downloaded of small,
+base, tiny, medium, large-v3-turbo and large-v3 in
+`$XDG_DATA_HOME/voxtype/models`. The server keeps the model it started with
+until it idles out. Without a model the helper fails with `speech` before
+touching the socket. Otherwise it posts the WAV to `/inference` as multipart
+(`response_format=json`, `language` from Pip's or dictation's setting, else
+`auto`) with `http.client` over `AF_UNIX`. The 120 s timeout covers activation.
+A missing socket, connection, HTTP or payload failure emits a `notice` and runs
+`whisper-cli` on the same model. Activation that keeps failing should trip the
+socket's trigger limit; Pip then falls back at once until the socket restarts
+with the next session. Bracketed, parenthesized and starred noise annotations
+such as `[BLANK_AUDIO]` are dropped. The helper resolves the socket
+from `XDG_RUNTIME_DIR`, as systemd resolves `%t`, which also lets tests serve it.
+
+Measured on the Zephyrus with `ggml-small.bin` and a 2.1 s English utterance:
+
+| Path | Result |
+| --- | --- |
+| Server start until listening, wrapper included | 0.6–1.7 s |
+| First request after start | 0.72 s with a cold Mesa shader cache, else 0.19 s |
+| Warm request on the RX 6800S, `en` / `auto` | 0.18–0.20 s / 0.31–0.34 s |
+| Warm request on the 680M, `en` / `auto` | 0.35 s / 0.57 s |
+| `whisper-cli` per call: RX 6800S / 680M / CPU | 0.69 s / 0.87 s / 1.7 s |
+| Warm server | 115–135 MB resident, 487 MB of weights in VRAM |
 
 ### Verification
 
 `tests/test_companion.py` covers text cleaning, the envelope and rounding,
-spoken summaries, memory and instructions. Against a fake Lemonade with stub
-recorder and player, it runs a hands-free turn with GPU transcription and a
-desktop intent, a refused file write, a refused unoffered tool, memory writes,
-cancellation while recording, held and silent recordings, the voiceless fallback
-and an offline start. The app test drives gaze, speech, interruption,
-hold-to-talk, intents, the approval card, behaviour persistence, dragging and
-screencast hiding with a stub helper. Native checks remain manual: audible
-playback, microphone capture, global shortcut release events, drag and drop onto
-the layer surface, and frame cost on Hyprland.
+spoken summaries, memory, instructions, the speech format check and the
+transcriber's model choice, launch arguments and readiness wait. A loopback fake
+router serves presets with load progress, SSE chat, PCM speech at a non-default
+rate, `/props` and `/metrics`; a fake `whisper-server` listens on the runtime
+socket. With stub `systemctl`, `llama-server`, `whisper-cli`, recorder and
+player, it runs a hands-free turn transcribed by the server with a desktop
+intent, the `whisper-cli` fallback without a socket and on a server error, a
+refused file write, a refused unoffered tool, memory writes, cancellation while
+recording, held and silent recordings, model listing, warm loads (chat model,
+`kokoro` and the transcriber; skipped and failed loads), the voiceless fallback
+and an offline start of `llama-server.service`. The app test drives gaze,
+speech, interruption, hold-to-talk, intents, the approval card, behaviour
+persistence, dragging and screencast hiding with a stub helper. Native checks
+remain manual: audible playback, microphone capture, global shortcut release
+events, drag and drop onto the layer surface, frame cost on Hyprland, and the
+transcriber units' activation, idle stop and GPU selection after apply
+(`systemctl --user status desktop-transcriber.service`).
 
 ## Capture
 

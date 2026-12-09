@@ -35,9 +35,6 @@ pacman. The module declares `cargo-update` through `extra.cargo_packages`; its
 `cargo-install-update` executable is required for Topgrade to upgrade Cargo tools.
 Topgrade's installed build has no self-update feature enabled.
 
-The Lemonade module owns its own custom command fragment and updater; see its
-[update lifecycle](../../../ai/lemonade/ARCHITECTURE.md#updates).
-
 Topgrade's built-in `config_update` launches pacdiff as root and preserves
 DIFFPROG, but does not use pacdiff's sudoedit mode. This fragment disables that
 step. Run `package-maintenance` explicitly to review orphans, run the Meld

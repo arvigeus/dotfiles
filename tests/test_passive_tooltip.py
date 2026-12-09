@@ -45,7 +45,7 @@ FloatingWindow {
         x: 240; y: 160; width: 180; height: 65; padding: 5
         UI.ShellChoice {
             id: choice; width: 150; model: ["Automatic", "ROCm"]; enabled: false
-            UI.PassiveToolTip { id: choiceTip; target: choice; text: "Start Lemonade first" }
+            UI.PassiveToolTip { id: choiceTip; target: choice; text: "Start the service first" }
         }
     }
     UI.PassiveToolTip { id: saveTip; target: save }
@@ -174,7 +174,7 @@ FloatingWindow {
                 input.mouseMove(choice, 30, 20);
                 check(!choiceTip.visible, "disabled choice tooltip skipped delay");
             } else if (stage === 20) {
-                check(choiceTip.visible && choiceTip.text === "Start Lemonade first", "disabled choice tooltip missing");
+                check(choiceTip.visible && choiceTip.text === "Start the service first", "disabled choice tooltip missing");
                 input.mouseClick(choice, 30, 20);
                 check(!choice.popup.visible, "disabled choice opened");
                 console.log("PASSIVE_TOOLTIP_PASS"); Qt.quit(); return;

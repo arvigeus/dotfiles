@@ -4,8 +4,9 @@ One process per request. It reads one JSON request line from stdin and writes
 JSON event lines to stdout. While it works, later stdin lines carry `stop` and
 `hold` for recordings and the shell's approval and intent replies.
 
-- `warm` starts Lemonade and loads the chat, voice and transcription models.
-- `models` reports the installed chat models and the current choice.
+- `warm` starts llama.cpp, loads the chat model and the voice, and starts the
+  speech recognition server.
+- `models` reports the downloaded chat models and the current choice.
 - `say` speaks text; `read` speaks the highlighted text.
 - `turn` listens (hands-free or held), or takes typed text, files or a
   screenshot, then runs the behaviour's persona and tools through the
@@ -25,46 +26,41 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
-import urllib.request
 import uuid
 import wave
 
 HERE = Path(__file__).resolve().parent
 DESKTOP = HERE.parent
-# The Assistant backend owns Lemonade discovery, credentials, on-demand start,
-# stream parsing, tools, approvals and context limits; the companion adds a
-# persona, a tool selection and its own desktop tools.
+# The Assistant backend owns the llama.cpp router: discovery, credentials,
+# on-demand start, stream parsing, tools, approvals and context limits. The
+# companion adds a persona, a tool selection and its own desktop tools.
 sys.path.insert(0, str(DESKTOP / 'drawers/assistant'))
-import backend as lemonade  # noqa: E402
+sys.path.insert(0, str(HERE))
+import backend as assistant  # noqa: E402
+import transcriber  # noqa: E402
 
-Files = lemonade.Files
+Files = assistant.Files
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
 DATA = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
 MEMORY = DATA / 'companion/memory.md'
 BEHAVIORS = json.loads((HERE / 'behaviors.json').read_text())
-TTS_MODEL = 'kokoro-v1'
-TRANSCRIBERS = (
-    'Whisper-Large-v3-Turbo',
-    'Whisper-Small',
-    'Whisper-Medium',
-    'Whisper-Base',
-    'Whisper-Large-v3',
-    'Whisper-Tiny',
-)
-WHISPER_FILES = ('small', 'base', 'tiny', 'medium', 'large-v3-turbo', 'large-v3')
+# The router's speech preset; voices are Kokoro's (`af_heart`, `bf_emma`, ...).
+TTS_MODEL = 'kokoro'
+LOAD_SECONDS = 300
 FPS = 30
 RATE = 16000
 FRAME_BYTES = RATE * 2 * 30 // 1000
 MAX_RECORDING = 30
 SPOKEN_LIMIT = {'all': 900, 'summary': 320}
 TOOL_GROUPS = {
-    'desktop': ('microphone', *lemonade.DESKTOP_TOOLS),
+    'desktop': ('microphone', *assistant.DESKTOP_TOOLS),
     'research': ('web_search', 'read_web_page', 'search_lyrics', 'get_song_lyrics'),
     'library': ('search_spaces', 'space_filters'),
     'inspect': ('inspect_system', 'read_file', 'list_directory', 'search_files'),
@@ -418,6 +414,22 @@ def level(frame):
     return (sum(x * x for x in samples) / max(1, len(samples))) ** 0.5
 
 
+def pcm_rate(headers):
+    """The sample rate of signed 16-bit PCM, from the speech reply's
+    `Content-Type` (`audio/pcm;rate=24000;encoding=signed-int;bits=16`)."""
+    rate = headers.get_param('rate') or ''
+    if (
+        headers.get_content_type() != 'audio/pcm'
+        or headers.get_param('encoding', 'signed-int') != 'signed-int'
+        or headers.get_param('bits', '16') != '16'
+        or not (isinstance(rate, str) and rate.isascii() and rate.isdigit())
+        or not 8000 <= int(rate) <= 192000
+    ):
+        kind = headers.get('Content-Type') or 'no audio format'
+        raise Failure('voice', f'Unsupported speech audio: {kind}.')
+    return int(rate)
+
+
 class Voice:
     """Synthesizes sentences ahead of playback, which stays strictly in order."""
 
@@ -438,15 +450,14 @@ class Voice:
             speed=self.speed,
             response_format='pcm',
         )
-        with lemonade.request(
+        with assistant.request(
             self.url + '/v1/audio/speech', payload, timeout=90
         ) as response:
-            kind = response.headers.get('Content-Type', '')
-            match = re.search(r'rate=(\d+)', kind)
+            rate = pcm_rate(response.headers)
             pcm = response.read(64 * 1024 * 1024)
         if not pcm:
-            raise Failure('voice', 'Lemonade returned no audio.')
-        return int(match.group(1)) if match else 24000, pcm
+            raise Failure('voice', 'llama.cpp returned no audio.')
+        return rate, pcm
 
     def say(self, text):
         if self.error:
@@ -633,9 +644,10 @@ class Speaker:
 
 
 def connect(start):
-    """Lemonade's URL, starting the user service when asked; None when offline."""
+    """The llama.cpp router's URL, starting its user unit when asked; None when
+    it is offline and was not started."""
     try:
-        snapshot = lemonade.control('connect' if start else 'status')
+        snapshot = assistant.control('connect' if start else 'status')
     except (
         OSError,
         ValueError,
@@ -647,30 +659,26 @@ def connect(start):
     if snapshot.get('online'):
         return snapshot['url']
     if start:
-        raise Failure('offline', snapshot.get('error') or 'Lemonade is not running.')
+        raise Failure('offline', snapshot.get('error') or 'llama.cpp is not running.')
     return None
 
 
-def catalogue(url):
-    return {
-        row['id']: row
-        for row in lemonade.get_json(url + '/v1/models?show_all=true').get('data', [])
-        if isinstance(row, dict) and isinstance(row.get('id'), str)
-    }
-
-
-def downloaded(models, name):
-    return models.get(name, {}).get('downloaded') is True
+def speech_ready(rows):
+    """Whether the voice preset's files are complete; Pip never downloads them."""
+    return any(
+        row['id'] == TTS_MODEL and type(row.get('context_length')) is int
+        for row in rows
+    )
 
 
 def voice_for(url):
-    """Speech when the text-to-speech model is downloaded; it never downloads one."""
+    """Speech when the voice preset is downloaded, otherwise paced text."""
     try:
-        models = catalogue(url) if url else {}
-    except (OSError, ValueError) as exc:
+        rows = assistant.catalogue(url) if url else []
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         emit(dict(type='notice', error=str(exc)))
-        models = {}
-    if not downloaded(models, TTS_MODEL):
+        rows = []
+    if not speech_ready(rows):
         return Text()
     config = settings()
     voice = config.get('voice') if isinstance(config.get('voice'), str) else ''
@@ -679,70 +687,121 @@ def voice_for(url):
     return Voice(url, voice or 'af_heart', speed)
 
 
-def preferred_model(rows):
-    entries = {row['id']: row for row in rows}
+def preferred_model(models):
+    entries = {row['id']: row for row in models}
     for wanted in (settings().get('model'), preference('assistant.json', 'model')):
         if isinstance(wanted, str) and wanted in entries:
             return entries[wanted]
     return next(
-        (row for row in rows if row['supportsTools']), rows[0] if rows else None
+        (row for row in models if row['supportsTools']),
+        models[0] if models else None,
     )
 
 
-def report_models(models):
-    rows = lemonade.chat_models({'data': list(models.values())})
-    entry = preferred_model(rows)
+def report_models(rows):
+    """Downloaded curated chat presets and the choice; Pip never downloads one."""
+    models = [row for row in assistant.chat_models(rows) if row['downloaded']]
+    entry = preferred_model(models)
+    whisper = transcriber.model()
     emit(
         dict(
             type='models',
             selected=entry['id'] if entry else '',
-            voice=downloaded(models, TTS_MODEL),
-            transcriber=transcriber(models),
+            voice=speech_ready(rows),
+            transcriber=whisper.stem.removeprefix('ggml-') if whisper else '',
             models=[
-                dict(id=row['id'], vision='vision' in row['labels']) for row in rows
+                dict(id=row['id'], vision='vision' in row['labels']) for row in models
             ],
         )
     )
     return entry
 
 
-def transcriber(models):
-    wanted = settings().get('transcriber')
-    for name in (wanted, *TRANSCRIBERS):
-        if isinstance(name, str) and downloaded(models, name):
-            return name
-    return ''
+def load(url, rows, names):
+    """Ask the router to load models; it answers before they are ready. A
+    sleeping instance is left alone: its next request reloads it."""
+    states = {row['id']: row['status'] for row in rows}
+    waiting = {}
+    for name in names:
+        status = states.get(name, {})
+        if status.get('value') in ('loaded', 'sleeping'):
+            continue
+        if status.get('value') != 'loading':
+            try:
+                with assistant.request(
+                    url + '/models/load', dict(model=name), timeout=30
+                ) as response:
+                    json.load(response)
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                emit(dict(type='notice', error=f'{name}: {exc}'))
+                continue
+        # An earlier failure stays reported until this load starts.
+        waiting[name] = status.get('failed') is True
+    return waiting
+
+
+def await_loads(url, waiting):
+    """Poll until the requested loads finish; failures become notices."""
+    loading = set()
+
+    def settled(rows):
+        for row in rows:
+            name, status = row['id'], row['status']
+            if name not in waiting:
+                continue
+            if status.get('value') == 'loading':
+                loading.add(name)
+            elif status.get('value') in ('loaded', 'sleeping'):
+                del waiting[name]
+            elif status.get('failed') is True and (
+                name in loading or not waiting[name]
+            ):
+                del waiting[name]
+                emit(
+                    dict(
+                        type='notice',
+                        error=f'{name} did not load. Check the llama-server log.',
+                    )
+                )
+        return not waiting
+
+    try:
+        if waiting and not assistant.wait_for(url, settled, LOAD_SECONDS, interval=0.5):
+            names = ', '.join(waiting)
+            emit(dict(type='notice', error=f'{names} did not load in time.'))
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        emit(dict(type='notice', error=str(exc)))
+
+
+def warm_transcriber():
+    """Start the speech recognition server with a moment of silence, which also
+    compiles its GPU work before the first question."""
+    if not transcriber.model():
+        return
+    path = Path(WORKDIR) / 'silence.wav'
+    with wave.open(str(path), 'wb') as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(RATE)
+        output.writeframes(bytes(RATE))
+    try:
+        server_transcribe(path, spoken_language())
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        emit(dict(type='notice', error=f'Speech recognition: {exc}'))
 
 
 def warm():
-    """Start Lemonade and load what conversations need, so the first is quick."""
+    """Start llama.cpp and prepare what conversations need, so the first is quick."""
     url = connect(True)
-    models = catalogue(url)
-    entry = report_models(models)
-    loads = []
-    if entry:
-        options = {}
-        backend = preference('assistant.json', 'backend')
-        if (
-            entry['recipe'] == 'llamacpp'
-            and backend != 'auto'
-            and re.fullmatch(r'[a-z0-9_-]+', backend)
-        ):
-            options['llamacpp_backend'] = backend
-        loads.append((entry['id'], options))
-    if downloaded(models, TTS_MODEL):
-        loads.append((TTS_MODEL, {}))
-    heard = transcriber(models)
-    if heard:
-        loads.append((heard, {}))
-    for name, extra in loads:
-        try:
-            with lemonade.request(
-                url + '/v1/load', dict(model_name=name, **extra), timeout=900
-            ) as response:
-                json.load(response)
-        except (OSError, ValueError) as exc:
-            emit(dict(type='notice', error=f'{name}: {exc}'))
+    rows = assistant.catalogue(url)
+    entry = report_models(rows)
+    names = [entry['id']] if entry else []
+    if speech_ready(rows):
+        names.append(TTS_MODEL)
+    waiting = load(url, rows, names)
+    # The router loads in its own processes meanwhile.
+    warm_transcriber()
+    await_loads(url, waiting)
 
 
 def record(mode, follow_up):
@@ -846,54 +905,71 @@ def record(mode, follow_up):
     return path, ''
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+class UnixConnection(http.client.HTTPConnection):
+    """HTTP over the transcriber's private socket."""
+
+    def __init__(self, address, timeout):
+        super().__init__('localhost', timeout=timeout)
+        self.address = address
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.address)
 
 
-def lemonade_transcribe(url, model, path, language):
-    boundary = uuid.uuid4().hex
-    fields = [('model', model)] + (
-        [('language', language)] if language != 'auto' else []
+def spoken_language():
+    value = (
+        settings().get('language') or preference('speech.json', 'language') or 'auto'
     )
+    valid = isinstance(value, str) and re.fullmatch(r'auto|[a-z]{2,3}', value)
+    return value if valid else 'auto'
+
+
+def server_transcribe(path, language):
+    """Whisper through the socket-activated server, which stays warm between
+    turns. The first connection waits while systemd starts it."""
+    address = transcriber.socket_path()
+    if not address.is_socket():
+        raise ConnectionError('desktop-transcriber.socket is not listening.')
+    boundary = uuid.uuid4().hex
     body = b''.join(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
-        for name, value in fields
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+        f'{value}\r\n'.encode()
+        for name, value in (('response_format', 'json'), ('language', language))
     )
     body += (
         f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
         'filename="question.wav"\r\nContent-Type: audio/wav\r\n\r\n'
     ).encode()
     body += path.read_bytes() + f'\r\n--{boundary}--\r\n'.encode()
-    headers = {'Content-Type': f'multipart/form-data; boundary={boundary}'}
-    keys = lemonade.api_keys(lemonade.SCOPE)
-    if key := keys.get('LEMONADE_API_KEY') or keys.get('LEMONADE_ADMIN_API_KEY'):
-        headers['Authorization'] = f'Bearer {key}'
-    # Like the Assistant's requests: no proxy and no redirects.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    request = urllib.request.Request(
-        url + '/v1/audio/transcriptions', data=body, headers=headers
-    )
-    with opener.open(request, timeout=120) as response:
-        value = json.load(response)
-    return value.get('text') if isinstance(value, dict) else None
+    connection = UnixConnection(str(address), timeout=120)
+    try:
+        connection.request(
+            'POST',
+            '/inference',
+            body,
+            {'Content-Type': f'multipart/form-data; boundary={boundary}'},
+        )
+        response = connection.getresponse()
+        value = json.loads(response.read(1024 * 1024))
+    finally:
+        connection.close()
+    if (
+        response.status != 200
+        or not isinstance(value, dict)
+        or not isinstance(value.get('text'), str)
+    ):
+        error = value.get('error') if isinstance(value, dict) else None
+        raise ValueError(
+            error
+            if isinstance(error, str) and error
+            else f'whisper-server returned HTTP {response.status}.'
+        )
+    return value['text']
 
 
-def whisper_cli(path, language):
-    name = settings().get('speechModel') or preference('speech.json', 'model')
-    folder = DATA / 'voxtype/models'
-    model = next(
-        (
-            folder / f'ggml-{candidate}.bin'
-            for candidate in (name, *WHISPER_FILES)
-            if isinstance(candidate, str)
-            and re.fullmatch(r'[a-z0-9.-]+', candidate)
-            and (folder / f'ggml-{candidate}.bin').is_file()
-        ),
-        None,
-    )
-    if not model:
-        raise Failure('speech', 'No speech recognition model is set up.')
+def whisper_cli(path, language, model):
     output = Path(WORKDIR) / 'question'
     try:
         code, _, stderr = run(
@@ -924,21 +1000,16 @@ def whisper_cli(path, language):
         raise Failure('speech', str(exc)) from exc
 
 
-def transcribe(path, url):
-    language = (
-        settings().get('language') or preference('speech.json', 'language') or 'auto'
-    )
-    text = None
+def transcribe(path):
+    language = spoken_language()
+    model = transcriber.model()
+    if not model:
+        raise Failure('speech', 'No speech recognition model is set up.')
     try:
-        if url and (model := transcriber(catalogue(url))):
-            text = lemonade_transcribe(url, model, path, language)
-            if not isinstance(text, str):
-                raise ValueError('Lemonade returned an invalid transcript.')
+        text = server_transcribe(path, language)
     except (OSError, ValueError, http.client.HTTPException) as exc:
         emit(dict(type='notice', error=f'Using local Whisper transcription: {exc}'))
-        text = None
-    if text is None:
-        text = whisper_cli(path, language)
+        text = whisper_cli(path, language, model)
     # Whisper describes silence and noise in brackets; that is not a question.
     return clean(re.sub(r'\[[^\]]*\]|\([^)]*\)|\*[^*]*\*', ' ', text))
 
@@ -983,7 +1054,7 @@ def look(url, model, entry, question):
         model=model,
         stream=False,
         max_tokens=500,
-        enable_thinking=False,
+        chat_template_kwargs={'enable_thinking': False},
         messages=[
             {
                 'role': 'system',
@@ -993,7 +1064,7 @@ def look(url, model, entry, question):
             {'role': 'user', 'content': content},
         ],
     )
-    with lemonade.request(
+    with assistant.request(
         url + '/v1/chat/completions', payload, timeout=300
     ) as response:
         data = json.load(response)
@@ -1131,7 +1202,7 @@ def forget(words):
 
 def open_space(args):
     """Hand a search result to the desktop shell, as a card's Open or Play does."""
-    item = lemonade.SPACE_RESULTS.get(str(args.get('ref', '')))
+    item = assistant.SPACE_RESULTS.get(str(args.get('ref', '')))
     if not item:
         return {
             'error': 'That result is not available. Search again with search_spaces or search_lyrics.'
@@ -1216,7 +1287,7 @@ def instructions(behavior):
         'Only use refs returned by your tools. Use source URLs for web research.'
     )
     if 'research' in behavior.get('tools', []):
-        text += '\n\n' + lemonade.LYRICS_INSTRUCTIONS
+        text += '\n\n' + assistant.LYRICS_INSTRUCTIONS
     text += (
         '\n\nYou forget everything between conversations except what you save '
         'with the remember tool. When asked to remember something, call remember '
@@ -1229,7 +1300,7 @@ def instructions(behavior):
 
 
 def converse(url, behavior, question, attachments, request):
-    entry = report_models(catalogue(url))
+    entry = report_models(assistant.catalogue(url))
     if not entry:
         raise Failure('model', 'No local chat model is downloaded.')
     if request.get('screen') is True:
@@ -1240,7 +1311,7 @@ def converse(url, behavior, question, attachments, request):
     groups = behavior.get('tools', [])
     backend_names = {name for group in groups for name in TOOL_GROUPS.get(group, ())}
     offered = [
-        row for row in lemonade.TOOLS if row['function']['name'] in backend_names
+        row for row in assistant.TOOLS if row['function']['name'] in backend_names
     ]
     if 'desktop' in groups:
         offered += DESKTOP_TOOLS
@@ -1259,7 +1330,6 @@ def converse(url, behavior, question, attachments, request):
         model=model,
         messages=[*history, current],
         thinking='off',
-        backend=preference('assistant.json', 'backend') or 'auto',
         desktop_context=request.get('context'),
     )
     output = voice_for(url) if behavior.get('voice') else Text()
@@ -1276,7 +1346,7 @@ def converse(url, behavior, question, attachments, request):
         elif kind == 'tool':
             speaker.tools = True
             activity = dict(event.get('activity') or {})
-            if activity.get('name') in lemonade.HANDOFF_TOOLS and activity.get(
+            if activity.get('name') in assistant.HANDOFF_TOOLS and activity.get(
                 'state'
             ) in ('completed', 'failed'):
                 handoff_results.append(
@@ -1322,17 +1392,17 @@ def converse(url, behavior, question, attachments, request):
         }
 
     def approve(identifier):
-        reply = ROUTER.wait('approval', identifier, lemonade.APPROVAL_SECONDS)
+        reply = ROUTER.wait('approval', identifier, assistant.APPROVAL_SECONDS)
         if reply is None:
             return False, 'Approval expired before the operation was approved.'
         if reply.get('approved') is True:
             return True, ''
         return False, 'The user rejected this operation.'
 
-    original = lemonade.emit
-    lemonade.emit = tap
+    original = assistant.emit
+    assistant.emit = tap
     try:
-        lemonade.chat(
+        assistant.chat(
             value,
             instructions=instructions(behavior),
             tools=offered,
@@ -1341,7 +1411,7 @@ def converse(url, behavior, question, attachments, request):
             downloaded_only=True,
         )
     finally:
-        lemonade.emit = original
+        assistant.emit = original
         speaker.finish()
     if 'error' in state:
         raise Failure('model', state['error'].get('error', ''))
@@ -1364,9 +1434,30 @@ def converse(url, behavior, question, attachments, request):
         emit(dict(type='details', text=details))
 
 
+class Background:
+    """A call on its own thread; `result()` returns its value or raises."""
+
+    def __init__(self, call, *args):
+        self.value = self.error = None
+        self.thread = threading.Thread(target=self.run, args=(call, args), daemon=True)
+        self.thread.start()
+
+    def run(self, call, args):
+        try:
+            self.value = call(*args)
+        except Exception as exc:  # Raised again in the caller's thread.
+            self.error = exc
+
+    def result(self):
+        self.thread.join()
+        if self.error:
+            raise self.error
+        return self.value
+
+
 def turn(request):
     behavior = BEHAVIORS.get(request.get('behavior')) or BEHAVIORS['playful']
-    url = None
+    starting = None
     attachments = []
     listen = request.get('listen')
     if listen in ('auto', 'hold'):
@@ -1375,11 +1466,9 @@ def turn(request):
             emit(dict(type='nothing', reason=reason))
             return
         emit({'type': 'transcribing'})
-        try:
-            url = connect(True)
-        except Failure as exc:
-            emit(dict(type='notice', error=str(exc)))
-        question = transcribe(path, url)
+        # The answer needs llama.cpp next; start it while Whisper works.
+        starting = Background(connect, True)
+        question = transcribe(path)
         if not question:
             emit(dict(type='nothing', reason='silent'))
             return
@@ -1403,7 +1492,8 @@ def turn(request):
         if not question:
             raise ValueError('Nothing to answer.')
     emit({'type': 'thinking'})
-    converse(url or connect(True), behavior, question, attachments, request)
+    url = starting.result() if starting else connect(True)
+    converse(url, behavior, question, attachments, request)
 
 
 def speak_text(text, start, voice=True):
@@ -1428,7 +1518,7 @@ def main():
         if op == 'warm':
             warm()
         elif op == 'models':
-            report_models(catalogue(connect(True)))
+            report_models(assistant.catalogue(connect(True)))
         elif op == 'say':
             text = str(request.get('text', ''))[:6000]
             if not clean(text):
@@ -1452,7 +1542,7 @@ def main():
     except urllib.error.HTTPError as exc:
         emit(
             dict(
-                type='error', kind='model', error=f'Lemonade returned HTTP {exc.code}.'
+                type='error', kind='model', error=f'llama.cpp returned HTTP {exc.code}.'
             )
         )
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:

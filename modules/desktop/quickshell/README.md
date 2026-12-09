@@ -92,16 +92,17 @@ pause survives shell reloads until the next login and leaves existing history.
 
 ## Assistant
 
-Assistant uses local Lemonade models and starts the server on demand for sending,
-model selection or opening its app. Closing the drawer keeps replies/downloads
+Assistant chats with the desktop's local llama.cpp models and starts the model
+server on demand for sending or model selection. The model list shows the
+[curated models](../../ai/llama-cpp/README.md): download one from the list or by
+sending a first message, cancel a download, or hold the trash button to delete
+its files. Idle models release their memory after ten minutes and reload on the
+next message; the header's memory button releases the selected one at once.
+Closing the drawer keeps replies/downloads
 running; a reply that finishes meanwhile sends a notification. Chats and drafts
 last until New chat or shell restart; preferences persist. Replies never load
 remote content: images appear as links and HTML as text. Copy gives the original
-Markdown. Native aliases can be created with `lemonade alias add NAME MODEL_ID`.
-Model search includes Hugging Face and ModelScope catalogs through Lemonade;
-enter at least three characters, then choose a repository and quantization to download.
-The assistant options can select an installed llama.cpp inference backend; a new
-choice takes effect on the next message and may reload the model.
+Markdown.
 Tool-capable models can inspect local files and system state, search Spaces, and
 recommend items using genre, years, ratings and other filters. They can present
 a chosen shortlist as cards with reasons, including in follow-up replies.
@@ -120,8 +121,8 @@ Web search uses DuckDuckGo; an optional SearXNG endpoint is described in
 Ask for “my library only” to use your collection or “offline” to search saved
 metadata. Playback starts when you choose a card's play action. Shell commands and
 file writes require approval in the conversation. Models without tool calling
-continue as ordinary chat models. An API key in `~/.config/lemonade/lemond.conf`
-is used automatically. Commands run noninteractively with a 30-second limit;
+continue as ordinary chat models. A port or API key set in
+`~/.config/llama/server/environment.conf` is used automatically. Commands run noninteractively with a 30-second limit;
 password prompts are unsupported. File replacement refuses symlinks.
 
 Attach images, text/code, PDF, DOCX or ODT through the paperclip, paste or drop.
@@ -172,20 +173,28 @@ Pip folds its leaves during a focus session and stretches at the break. Its
 playful reactions pause during Do Not Disturb, microphone use by other apps,
 or screen sharing. Use the desktop clock to manage running timers.
 
-**Load models at startup** prepares the selected chat model and any downloaded
-speech and transcription models when Pip starts. It can make the first
-conversation faster by using memory and compute at startup. With the toggle off,
-Pip loads models on first use. Pip uses the Assistant's downloaded chat model
-by default. Choose a model with tool calling for desktop actions and a vision
-model for screen questions. `lemonade pull kokoro-v1` adds its voice and
-`lemonade pull Whisper-Small` adds faster transcription. It can also transcribe
-with the local dictation model. Kokoro does not speak Bulgarian.
+**Load models at startup** prepares the selected chat model, Pip's voice and
+speech recognition when Pip starts. It can make the first conversation faster
+by using memory and compute at startup. With the toggle off, Pip loads models on
+first use. Pip uses the Assistant's downloaded chat model by default. Choose a
+model with tool calling for desktop actions and a vision model for screen
+questions. Models run on the [llama.cpp](../../ai/llama-cpp/README.md) server;
+Pip speaks once its `kokoro` voice is downloaded:
+
+```sh
+curl -X POST http://127.0.0.1:9931/models -d '{"model": "ggml-org/Kokoro-82M-GGUF"}'
+```
+
+Kokoro reads English only. Pip transcribes speech with the
+[Capture](#capture) dictation model. After each use, its speech recognition stays
+loaded for ten minutes (`desktop-transcriber.service`), so a changed model
+applies after that.
 
 `~/.config/quickshell/desktop/companion.json` also accepts `name`, `voice` (a
-Kokoro voice such as `af_heart` or `af_sky`), `speed`, `model`, `transcriber`,
-`language`, `speechModel`, `output` (pins a monitor), `follow: false` (stays on
-one monitor) and `birthdays` (`["MM-DD"]`, for party hats). See
-[companion details](ARCHITECTURE.md#companion).
+Kokoro voice such as `af_heart` or `bf_emma`), `speed`, `model`, `language`,
+`speechModel` (a Whisper model name such as `small`), `output` (pins a monitor),
+`follow: false` (stays on one monitor) and `birthdays` (`["MM-DD"]`, for party
+hats). See [companion details](ARCHITECTURE.md#companion).
 
 ## Devices and networking
 

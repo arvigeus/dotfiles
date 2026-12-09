@@ -34,34 +34,6 @@ DrawerPage {
             label: qsTr("Detailed")
         }
     ]
-    readonly property var backendChoices: {
-        const names = {
-            rocm: "ROCm",
-            vulkan: "Vulkan",
-            cuda: "CUDA",
-            cpu: "CPU",
-            metal: "Metal",
-            system: qsTr("System")
-        };
-        const choices = [
-            {
-                id: "auto",
-                label: qsTr("Automatic")
-            }
-        ];
-        for (const id of AssistantService.backends)
-            choices.push({
-                id,
-                label: names[id] || id
-            });
-        const selected = AssistantService.inferenceBackend;
-        if (selected !== "auto" && !AssistantService.backends.includes(selected))
-            choices.push({
-                id: selected,
-                label: qsTr("%1 (unavailable)").arg(names[selected] || selected)
-            });
-        return choices;
-    }
     readonly property var promptStarters: [
         {
             label: qsTr("Explain a topic"),
@@ -81,22 +53,20 @@ DrawerPage {
     readonly property string statusText: {
         const service = AssistantService;
         if (!service.checked)
-            return qsTr("Checking Lemonade…");
+            return qsTr("Checking llama.cpp…");
         if (service.changingServer)
-            return service.pendingOperation === "stop" ? qsTr("Stopping Lemonade…") : qsTr("Starting Lemonade…");
+            return service.pendingOperation === "stop" ? qsTr("Stopping llama.cpp…") : qsTr("Starting llama.cpp…");
         if (!service.online)
-            return qsTr("Lemonade is stopped · starts when needed");
+            return qsTr("llama.cpp is stopped · starts when needed");
         const job = service.selectedDownload;
         if (job?.running) {
             const fraction = modelPicker.progress(job);
             return fraction >= 0 ? qsTr("Downloading %1 · %2%").arg(service.selectedModel).arg(Math.floor(fraction * 100)) : qsTr("Downloading %1…").arg(service.selectedModel);
         }
-        if (job?.status === "paused")
-            return qsTr("Model download paused");
         if (job?.error)
             return job.error;
-        if (service.backendIssue)
-            return service.backendIssue;
+        if (service.selectedLoaded?.state === "loading")
+            return qsTr("Loading %1…").arg(service.selectedModel);
         if (service.selectedEntry && !service.modelAvailable)
             return service.generating ? qsTr("Downloading %1…").arg(service.selectedModel) : qsTr("%1 will download on first message").arg(service.selectedModel);
         return "";
@@ -135,9 +105,6 @@ DrawerPage {
     }
     Connections {
         target: AssistantService
-        function onAppOpened(): void {
-            root.closeRequested();
-        }
         function onPasted(cursor: int): void {
             Qt.callLater(() => {
                 if (root.active && !fileChooser.visible && !filePreview.visible) {
@@ -192,20 +159,12 @@ DrawerPage {
             onClicked: AssistantService.releaseModel()
         }
         IconButton {
-            objectName: "assistantOpenApp"
-            iconName: "citrus"
-            text: qsTr("Open Lemonade")
-            hint: qsTr("Open the full Lemonade app · starts the server if needed")
-            enabled: AssistantService.installed && (AssistantService.online || !AssistantService.busy)
-            onClicked: AssistantService.openApp()
-        }
-        IconButton {
             objectName: "assistantServer"
             iconName: "power"
             iconColor: AssistantService.online ? Theme.success : Theme.muted
-            text: AssistantService.online || AssistantService.serverState === "active" ? qsTr("Stop Lemonade") : qsTr("Start Lemonade")
-            hint: AssistantService.downloading || AssistantService.serverInUse ? qsTr("Lemonade is downloading or serving a request") : text + (AssistantService.scope === "system" ? "\n" + qsTr("System service · authentication may be required") : "")
-            enabled: AssistantService.checked && AssistantService.installed && !AssistantService.busy && !AssistantService.downloading && !AssistantService.serverInUse
+            text: AssistantService.online || AssistantService.serverState === "active" ? qsTr("Stop llama.cpp") : qsTr("Start llama.cpp")
+            hint: AssistantService.downloading || AssistantService.serverInUse ? qsTr("llama.cpp is downloading or serving a request") : !AssistantService.serviceAvailable ? qsTr("The llama-server user service is unavailable") : text + "\n" + qsTr("Idle models release their memory after 10 minutes")
+            enabled: AssistantService.checked && AssistantService.installed && AssistantService.serviceAvailable && !AssistantService.busy && !AssistantService.downloading && !AssistantService.serverInUse
             onClicked: AssistantService.setServer(!(AssistantService.online || AssistantService.serverState === "active"))
         }
     }
@@ -230,7 +189,7 @@ DrawerPage {
                     Layout.preferredWidth: 7
                     Layout.preferredHeight: 7
                     radius: width / 2
-                    color: AssistantService.changingServer || AssistantService.backendIssue ? Theme.warning : AssistantService.online ? Theme.success : Theme.muted
+                    color: AssistantService.changingServer ? Theme.warning : AssistantService.online ? Theme.success : Theme.muted
                 }
                 ShellText {
                     id: assistantStatus
@@ -238,8 +197,7 @@ DrawerPage {
                     Layout.fillWidth: true
                     text: root.statusText
                     color: Theme.muted
-                    elide: AssistantService.backendIssue ? Text.ElideNone : Text.ElideRight
-                    wrapMode: AssistantService.backendIssue ? Text.Wrap : Text.NoWrap
+                    elide: Text.ElideRight
                     font.pixelSize: Theme.smallFontSize
                 }
             }
@@ -572,7 +530,7 @@ DrawerPage {
                 }
                 ShellText {
                     Layout.fillWidth: true
-                    text: !AssistantService.installed ? qsTr("Install Lemonade to start a private conversation on this device.") : !AssistantService.selectedEntry ? qsTr("Choose a local model above. Your conversations stay on this device.") : qsTr("Start with a prompt, paste some code, or attach a file for context.")
+                    text: !AssistantService.installed ? qsTr("Install llama.cpp to start a private conversation on this device.") : !AssistantService.selectedEntry ? qsTr("Choose a local model above. Your conversations stay on this device.") : qsTr("Start with a prompt, paste some code, or attach a file for context.")
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
                     color: Theme.muted
@@ -762,8 +720,6 @@ DrawerPage {
                         hint: qsTr("Thinking: %1 · Reply: %2\nStyle and model memory").arg(AssistantService.thinkingMode).arg(AssistantService.responseLength)
                         onClicked: {
                             modelPicker.close();
-                            if (!options.visible)
-                                AssistantService.refreshBackends();
                             options.visible ? options.close() : options.open();
                         }
                     }
@@ -776,7 +732,7 @@ DrawerPage {
                         iconName: AssistantService.generating ? "square" : "arrow-up"
                         iconColor: AssistantService.generating ? Theme.danger : enabled ? Theme.accentText : Theme.muted
                         text: AssistantService.generating ? qsTr("Stop reply") : qsTr("Send message")
-                        hint: AssistantService.generating ? text : (!AssistantService.online ? qsTr("Start Lemonade and send message · Enter") : !AssistantService.modelAvailable && AssistantService.selectedEntry ? qsTr("Download %1 and send message · Enter").arg(AssistantService.selectedModel) : qsTr("Send message · Enter")) + "\n" + qsTr("Shift+Enter for a new line")
+                        hint: AssistantService.generating ? text : (!AssistantService.online ? qsTr("Start llama.cpp and send message · Enter") : !AssistantService.modelAvailable && AssistantService.selectedEntry ? qsTr("Download %1 and send message · Enter").arg(AssistantService.selectedModel) : qsTr("Send message · Enter")) + "\n" + qsTr("Shift+Enter for a new line")
                         enabled: AssistantService.generating ? !AssistantService.cancelling : AssistantService.canSend
                         contentItem: Icon {
                             name: sendButton.iconName
@@ -823,7 +779,7 @@ DrawerPage {
             onActivated: index => AssistantService.chooseLength(root.lengths[index].id)
             PassiveToolTip {
                 target: lengthChoice
-                text: qsTr("How concise the final answer should be · output limits follow Lemonade")
+                text: qsTr("How concise the final answer should be")
             }
         }
         ShellText {
@@ -843,7 +799,7 @@ DrawerPage {
             onActivated: index => AssistantService.chooseThinking(["auto", "on", "off"][index])
             PassiveToolTip {
                 target: thinkingChoice
-                text: qsTr("Off requests a direct answer · remembered for this model\nUses Lemonade’s thinking control; support depends on the model")
+                text: qsTr("Off requests a direct answer · remembered for this model\nUses the model's chat template switch; support depends on the model")
             }
         }
         ShellText {
@@ -862,27 +818,6 @@ DrawerPage {
             PassiveToolTip {
                 target: styleChoice
                 text: qsTr("Keep model defaults, or favor consistency or variety")
-            }
-        }
-        ShellText {
-            text: qsTr("Inference backend")
-            font.weight: Font.Medium
-            visible: !AssistantService.selectedEntry || AssistantService.selectedEntry.recipe === "llamacpp"
-        }
-        ShellChoice {
-            id: backendChoice
-            objectName: "assistantBackend"
-            Layout.fillWidth: true
-            visible: !AssistantService.selectedEntry || AssistantService.selectedEntry.recipe === "llamacpp"
-            model: root.backendChoices
-            textRole: "label"
-            currentIndex: root.backendChoices.findIndex(row => row.id === AssistantService.inferenceBackend)
-            enabled: !AssistantService.busy && AssistantService.backendsKnown && root.backendChoices.length > 1
-            Accessible.name: qsTr("Inference backend")
-            onActivated: index => AssistantService.chooseBackend(root.backendChoices[index].id)
-            PassiveToolTip {
-                target: backendChoice
-                text: !AssistantService.online ? qsTr("Start Lemonade to choose an inference backend.") : AssistantService.busy ? qsTr("Wait for the current operation to finish before changing the backend.") : !AssistantService.backendsKnown ? (AssistantService.checking ? qsTr("Checking installed inference backends…") : qsTr("Could not check the installed inference backends.")) : root.backendChoices.length <= 1 ? qsTr("No installed inference backends are available.") : qsTr("Applies to llama.cpp models on the next message. Changing backend may reload the model.")
             }
         }
     }

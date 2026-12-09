@@ -1,4 +1,4 @@
-"""On-demand Lemonade control and streaming chat; no conversation storage."""
+"""On-demand llama.cpp router control and streaming chat; no conversation storage."""
 
 import http.client
 import hashlib
@@ -26,9 +26,8 @@ import attachments as Files
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ui.space_filters import KINDS as SPACE_KINDS, schema as space_filter_schema
 
-UNIT = 'lemond.service'
-# Set by service(): which instance's optional API keys apply to requests.
-SCOPE = ''
+UNIT = 'llama-server.service'
+DEFAULT_PORT = 9931
 LENGTHS = {
     'brief': 'Keep the answer concise unless the request needs more detail.',
     'balanced': 'Use enough detail to make the answer useful.',
@@ -556,87 +555,59 @@ def run(args, timeout=5):
     )
 
 
-def unit_state(user):
-    args = [
-        'systemctl',
-        *(['--user'] if user else []),
-        'show',
-        UNIT,
-        '-p',
-        'LoadState',
-        '-p',
-        'ActiveState',
-    ]
-    result = run(args)
+def unit_state():
+    result = run(
+        ['systemctl', '--user', 'show', UNIT, '-p', 'LoadState', '-p', 'ActiveState']
+    )
     return dict(
         line.split('=', 1) for line in result.stdout.splitlines() if '=' in line
     )
 
 
-def service():
-    global SCOPE
-    user, system = unit_state(True), unit_state(False)
-    # An already-running system instance owns its models and port. Never start
-    # a competing user instance just because the user's unit is inactive.
-    if system.get('ActiveState') in ('active', 'activating', 'deactivating'):
-        SCOPE = 'system'
-        return 'system', system
-    SCOPE = 'user'
-    return ('user', user) if user.get('LoadState') == 'loaded' else ('', {})
-
-
-def config_dir(scope):
-    # lemond keeps its files under its own XDG config directory. The system
-    # unit runs as the lemonade user, whose home is its private state directory.
-    if scope == 'system':
-        return Path('/var/lib/lemonade/.config/lemonade')
-    return Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'lemonade'
-
-
-def server_url(scope):
-    # config.json holds only non-default values, and the system instance's is
-    # usually unreadable from the session: anything missing means the default.
+def settings():
+    """The user unit's optional EnvironmentFile, as systemd reads it."""
+    path = (
+        Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+        / 'llama/server/environment.conf'
+    )
     try:
-        port = json.loads((config_dir(scope) / 'config.json').read_text())['port']
-    except (OSError, ValueError, KeyError, TypeError):
-        port = 13305
-    if type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError('Invalid Lemonade port.')
-    # The drawer is a local client, even if Lemonade listens on all interfaces.
-    return f'http://localhost:{port}'
+        lines = path.read_text().splitlines()
+    except (OSError, ValueError):
+        return {}
+    values = {}
+    for line in lines:
+        name, separator, value = line.strip().partition('=')
+        if not separator or not re.fullmatch(r'[A-Za-z_]\w*', name.strip(), re.ASCII):
+            continue
+        value = value.strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        values[name.strip()] = value
+    return values
 
 
-def api_keys(scope):
-    """The shell's environment, then the user unit's optional EnvironmentFile."""
-    names = ('LEMONADE_API_KEY', 'LEMONADE_ADMIN_API_KEY')
-    keys = {name: os.environ[name] for name in names if os.environ.get(name)}
-    if scope == 'user':
-        try:
-            lines = (config_dir(scope) / 'lemond.conf').read_text().splitlines()
-        except (OSError, ValueError):
-            lines = []
-        for line in lines:
-            name, _, value = line.strip().partition('=')
-            if len(value) > 1 and value[0] == value[-1] and value[0] in '"\'':
-                value = value[1:-1]
-            if name in names and value:
-                keys.setdefault(name, value)
-    return keys
+def server_url():
+    port = settings().get('LLAMA_ARG_PORT') or str(DEFAULT_PORT)
+    if not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ValueError('Invalid llama.cpp port in environment.conf.')
+    # The router is a loopback service, whatever address it was told to use.
+    return f'http://127.0.0.1:{int(port)}'
 
 
-def request(url, payload=None, timeout=4):
+def api_key():
+    """The shell's environment, then the user unit's EnvironmentFile."""
+    return os.environ.get('LLAMA_API_KEY') or settings().get('LLAMA_API_KEY', '')
+
+
+def request(url, payload=None, timeout=4, method=None):
     headers = {'Content-Type': 'application/json'}
-    keys = api_keys(SCOPE)
-    # Internal routes want the admin key when one is set; it works elsewhere too.
-    key = keys.get('LEMONADE_API_KEY') or keys.get('LEMONADE_ADMIN_API_KEY')
-    if '/internal/' in url:
-        key = keys.get('LEMONADE_ADMIN_API_KEY') or key
-    if key:
+    if key := api_key():
         headers['Authorization'] = f'Bearer {key}'
     req = urllib.request.Request(
         url,
         data=None if payload is None else json.dumps(payload).encode(),
         headers=headers,
+        method=method,
     )
 
     # Local inference must not go through an HTTP proxy or follow redirects.
@@ -653,390 +624,281 @@ def get_json(url):
         return json.load(response)
 
 
-def model_aliases(url):
-    # Alias metadata only decorates the picker. The public models endpoint and
-    # inference remain usable when the administrative endpoint is unavailable.
-    try:
-        return {
-            row['alias']: row['target']
-            for row in get_json(url + '/internal/aliases').get('aliases', [])
-            if isinstance(row.get('alias'), str) and isinstance(row.get('target'), str)
-        }
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        return {}
-    except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
-        return {}
+def catalogue(url, reload=False):
+    """Every router entry. Listing never loads, wakes or downloads a model."""
+    data = get_json(url + '/models' + ('?reload=1' if reload else ''))
+    return [
+        row
+        for row in data.get('data', [])
+        if isinstance(row, dict)
+        and isinstance(row.get('id'), str)
+        and isinstance(row.get('status'), dict)
+    ]
 
 
-def chat_models(data, *, catalogue=False, aliases=None):
-    aliases = aliases or {}
-    identifiers = {row['id'] for row in data.get('data', []) if row.get('id')}
+def preset_option(row, *flags):
+    args = row['status'].get('args') or []
+    return next(
+        (
+            value
+            for flag, value in zip(args, args[1:])
+            if flag in flags and isinstance(value, str)
+        ),
+        '',
+    )
 
-    def target(identifier):
-        # Lemonade resolves aliases for inference. Resolve only their display
-        # metadata here, to match concrete download jobs and loaded-model state.
-        current, seen = identifier, set()
-        while current in aliases and current not in seen:
-            seen.add(current)
-            current = aliases[current]
-        if current not in identifiers and current.startswith(
-            ('builtin.', 'user.', 'extra.')
-        ):
-            bare = current.split('.', 1)[1]
-            if bare in identifiers:
-                current = bare
-        return current
 
-    return sorted(
-        [
+def repository(row):
+    """The Hugging Face `owner/name[:tag]` whose files an entry loads."""
+    if row.get('source') != 'preset':
+        return row['id']
+    return preset_option(row, '--hf-repo', '-hf', '-hfr')
+
+
+def same_files(wanted, cached):
+    """Whether a cache entry holds a repository reference's files. Without a
+    tag, the reference means the repository's default quantization."""
+    repo, _, tag = wanted.casefold().partition(':')
+    other, _, other_tag = cached.casefold().partition(':')
+    return bool(repo) and repo == other and (not tag or tag == other_tag)
+
+
+def context_size(row):
+    """The preset's configured window; the router fits one to memory otherwise."""
+    value = preset_option(row, '--ctx-size', '-c')
+    if value.isascii() and value.isdigit() and int(value) > 0:
+        return int(value)
+    size = ((row.get('memory') or {}).get('max') or {}).get('n_ctx')
+    return size if type(size) is int and size > 0 else None
+
+
+def weights(row):
+    """Measured weight size in GB: device and host parts of a downloaded model."""
+    devices = (((row.get('memory') or {}).get('min') or {}).get('devices')) or []
+    size = sum(
+        device['model']
+        for device in devices
+        if isinstance(device, dict) and type(device.get('model')) is int
+    )
+    return round(size / 1e9, 2)
+
+
+def chat_models(rows):
+    """The desktop's curated chat presets. The speech preset and other cached
+    models are for their own clients (Pip's voice, Pi's model picker)."""
+    models = []
+    for row in rows:
+        tags = [tag for tag in row.get('tags') or [] if isinstance(tag, str)]
+        if row.get('source') != 'preset' or 'chat' not in tags:
+            continue
+        models.append(
             dict(
                 id=row['id'],
                 label=row['id'],
-                suggested=bool(row.get('suggested')),
-                downloaded=row.get('downloaded') is True,
-                size=row.get('size', 0),
-                labels=row.get('labels', []),
-                recipe=row.get('recipe', ''),
-                supportsTools='tool-calling' in row.get('labels', []),
-                alias=row['id'] in aliases,
-                target=target(row['id']),
+                # GGUF metadata, read from complete local files only.
+                downloaded=type(row.get('context_length')) is int,
+                size=weights(row),
+                labels=tags,
+                supportsTools='tools' in tags,
+                target=row['id'],
+                repository=repository(row),
+                context=context_size(row),
             )
-            for row in data.get('data', [])
-            if row.get('id')
-            and (catalogue or row.get('downloaded') is True)
-            and 'chat' in row.get('labels', [])
-            and row.get('recipe') != 'cloud'
-            and not str(row.get('recipe', '')).startswith('collection.')
-        ],
+        )
+    # The preset tagged `default` comes first, so clients without a valid
+    # choice fall back to it rather than to the alphabetically first model.
+    return sorted(
+        models,
         key=lambda row: (
             not row['downloaded'],
-            not row['alias'],
-            not row['suggested'],
+            'default' not in row['labels'],
             row['id'].casefold(),
         ),
     )
 
 
-def llamacpp_backends(url):
-    info = get_json(url + '/v1/system-info')
-    backends = info.get('recipes', {}).get('llamacpp', {}).get('backends', {})
-    return {
-        name: details
-        for name, details in backends.items()
-        if isinstance(name, str)
-        and re.fullmatch(r'[a-z0-9_-]+', name)
-        and isinstance(details, dict)
-    }
-
-
-def backend_loadable(details):
-    # Lemonade installs required runtime updates as part of loading a model.
-    # Rejecting update_required here prevents that native repair path.
-    return details.get('state') in ('installed', 'update_available', 'update_required')
-
-
-def backend_issue(name, details):
-    message = (
-        details.get('message')
-        or 'The backend is not installed or available in Lemonade.'
+def activity(url, model):
+    """Requests in progress, from the instance's own metrics, without waking it."""
+    query = urllib.parse.urlencode(dict(model=model, autoload='false'))
+    try:
+        with request(url + '/metrics?' + query, timeout=2) as response:
+            text = response.read(256 * 1024).decode('utf-8', 'replace')
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return 0
+    except (OSError, ValueError, http.client.HTTPException):
+        return 0
+    return sum(
+        int(match)
+        for match in re.findall(
+            r'^llamacpp:requests_(?:processing|deferred) (\d+)', text, re.M
+        )
     )
-    action = details.get('action') or ''
-    return f'{name}: {message}' + (f' {action}' if action else '')
 
 
-def status(known_generation=None, known_aliases=None, need_backends=None):
-    if need_backends is None:
-        need_backends = known_generation is None
-    scope, state = service()
-    url = server_url(scope)
+def instances(url, rows):
+    """Running model processes. A sleeping one has released its memory and
+    reloads on its next request; a loading one is not answering yet."""
+    result = []
+    for row in rows:
+        state = row['status'].get('value')
+        if state not in ('loading', 'loaded', 'sleeping'):
+            continue
+        result.append(
+            dict(
+                id=row['id'],
+                state=state,
+                busy=state == 'loaded' and activity(url, row['id']) > 0,
+                pinned=False,
+            )
+        )
+    return result
+
+
+def download_progress(url, wanted, seconds=1.0):
+    """Latest byte counts per downloading entry. The router publishes them only
+    as events, several times a second while a download makes progress."""
+    progress = {}
+    deadline = time.monotonic() + seconds
+    try:
+        with request(url + '/models/sse', timeout=seconds) as response:
+            for data in events(response, deadline=deadline):
+                event = json.loads(data)
+                files = ((event.get('data') or {}).get('progress')) or {}
+                if event.get('event') != 'download_progress' or not isinstance(
+                    files, dict
+                ):
+                    continue
+                counts = [row for row in files.values() if isinstance(row, dict)]
+                progress[event.get('model')] = (
+                    sum(row.get('done', 0) for row in counts),
+                    sum(row.get('total', 0) for row in counts),
+                )
+                if wanted <= progress.keys():
+                    break
+    except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
+        pass
+    return progress
+
+
+def download_jobs(url, rows, models):
+    jobs = []
+    for row in rows:
+        state = row['status'].get('value')
+        if state not in ('downloading', 'incomplete'):
+            continue
+        # A preset's files download under their repository reference.
+        name = next(
+            (
+                model['id']
+                for model in models
+                if model['repository'] and same_files(model['repository'], row['id'])
+            ),
+            row['id'],
+        )
+        running = state == 'downloading'
+        jobs.append(
+            dict(
+                model_name=name,
+                repository=row['id'],
+                running=running,
+                status='downloading' if running else 'error',
+                error='' if running else 'The download did not finish.',
+            )
+        )
+    wanted = {job['repository'] for job in jobs if job['running']}
+    if wanted:
+        progress = download_progress(url, wanted)
+        for job in jobs:
+            done, total = progress.get(job['repository'], (0, 0))
+            if total > 0:
+                job.update(bytes_downloaded=done, bytes_total=total)
+    return jobs
+
+
+def status(reload=False):
+    state = unit_state()
+    url = server_url()
     result = dict(
         online=False,
-        installed=bool(shutil.which('lemond')),
-        scope=scope,
+        installed=bool(shutil.which('llama-server')),
+        service=state.get('LoadState') == 'loaded',
         state=state.get('ActiveState', 'inactive'),
         url=url,
+        models=[],
         loaded=[],
         downloads=[],
         error='',
     )
     try:
-        health = get_json(url + '/v1/health')
+        rows = catalogue(url, reload)
     except urllib.error.HTTPError as exc:
         exc.close()
         result.update(
             online=True,
-            error=f'Lemonade returned HTTP {exc.code}. Check its API key and settings.',
+            error=f'llama.cpp returned HTTP {exc.code}. Check its API key and settings.',
         )
-    except (ValueError, http.client.HTTPException):
+    except (ValueError, TypeError, AttributeError, http.client.HTTPException):
         result['error'] = (
-            f'Port {url.rsplit(":", 1)[1]} did not answer as Lemonade. '
+            f'Port {url.rsplit(":", 1)[1]} did not answer as llama.cpp. '
             'Check its port setting.'
         )
     except OSError:
         if result['state'] == 'active':
             result['error'] = (
-                'Lemonade is running but is not responding. Check its port and service logs.'
+                'llama.cpp is running but is not responding. Check its service logs.'
             )
         elif result['state'] == 'failed':
-            result['error'] = 'Lemonade failed to start. Check its service logs.'
+            result['error'] = 'llama.cpp failed to start. Check its service logs.'
     else:
         result['online'] = True
-        if need_backends:
-            try:
-                backends = llamacpp_backends(url)
-                result['backends'] = sorted(
-                    name
-                    for name, details in backends.items()
-                    if backend_loadable(details)
-                )
-                result['backendIssues'] = {
-                    name: backend_issue(name, details)
-                    for name, details in backends.items()
-                    if not backend_loadable(details)
-                }
-            except (
-                OSError,
-                ValueError,
-                TypeError,
-                AttributeError,
-                http.client.HTTPException,
-            ):
-                # Optional capability metadata must not prevent ordinary chat.
-                pass
-        result['loaded'] = [
-            dict(
-                id=row['model_name'],
-                busy=bool(row.get('is_busy') or row.get('is_streaming')),
-                pinned=bool(row.get('pinned')),
-            )
-            for row in health.get('all_models_loaded', [])
-            if row.get('model_name')
-        ]
-        try:
-            generation = health.get('models_generation')
-            aliases = model_aliases(url)
-            result['aliases'] = aliases
-            if (
-                generation is None
-                or generation != known_generation
-                or aliases != known_aliases
-            ):
-                result['models'] = chat_models(
-                    get_json(url + '/v1/models?show_all=true'),
-                    catalogue=True,
-                    aliases=aliases,
-                )
-            result['generation'] = generation
-            result['downloads'] = [
-                job
-                for job in get_json(url + '/v1/downloads')
-                if job.get('type') == 'model'
-            ]
-        except (
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            http.client.HTTPException,
-        ) as exc:
-            result['error'] = f'Could not refresh Lemonade: {exc}'
+        result['models'] = chat_models(rows)
+        result['loaded'] = instances(url, rows)
+        result['downloads'] = download_jobs(url, rows, result['models'])
     # A server answering on the configured port is usable wherever it came from.
     result['installed'] = result['installed'] or result['online']
     return result
 
 
-REGISTRIES = ('huggingface', 'modelscope')
+def wait_for(url, test, seconds, interval=0.3):
+    """Poll the router until `test(rows)` holds; False after the deadline."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if test(catalogue(url)):
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(interval)
 
 
-def registry_source(value):
-    source = value.get('source')
-    if source not in REGISTRIES:
-        raise ValueError('Choose Hugging Face or ModelScope.')
-    return source
+def entry_state(rows, identifier):
+    return next(
+        (row['status'].get('value') for row in rows if row['id'] == identifier), None
+    )
 
 
-def registry_repository(value):
-    repository = value.get('repository', '')
-    if (
-        not isinstance(repository, str)
-        or len(repository) > 256
-        or not re.fullmatch(r'[\w.-]+/[\w.-]+', repository, re.ASCII)
-        or any(part in ('.', '..') for part in repository.split('/'))
+def remove_files(url, identifier):
+    with request(
+        url + '/models?' + urllib.parse.urlencode(dict(model=identifier)),
+        timeout=60,
+        method='DELETE',
+    ) as response:
+        json.load(response)
+
+
+def start_download(url, model, rows):
+    if any(
+        row['status'].get('value') == 'downloading'
+        and same_files(model['repository'], row['id'])
+        for row in rows
     ):
-        raise ValueError('Invalid model repository.')
-    return repository
-
-
-def registry_get(url, route, **parameters):
-    try:
-        # Metadata may require an upstream request; keep the UI independently
-        # cancellable and bound even an upstream that dribbles its response.
-        with time_limit(35, 'The model registry request timed out.'):
-            with request(
-                url + '/v1/' + route + '?' + urllib.parse.urlencode(parameters),
-                timeout=30,
-            ) as response:
-                return json.load(response)
-    except urllib.error.HTTPError as exc:
-        if exc.code in (404, 405) and route == 'registry/search':
-            exc.close()
-            raise ValueError(
-                'This Lemonade version does not support registry search.'
-            ) from None
-        raise
-
-
-def registry_variants(url, value):
-    source = registry_source(value)
-    repository = registry_repository(value)
-    data = registry_get(url, 'pull/variants', checkpoint=repository, source=source)
-    labels = data.get('suggested_labels', [])
-    if (
-        data.get('recipe') != 'llamacpp'
-        or data.get('repo_kind') != 'gguf'
-        or 'chat' not in labels
-        or any(label in labels for label in ('embeddings', 'reranking'))
-    ):
-        raise ValueError('This repository is not a supported local GGUF chat model.')
-
-    def gguf_file(name):
-        return (
-            isinstance(name, str)
-            and len(name) <= 512
-            and name.lower().endswith('.gguf')
-            and not name.startswith('/')
-            and not any(part in ('', '.', '..') for part in name.split('/'))
-            and not any(char in name for char in ':\\\r\n')
-        )
-
-    variants = [
-        dict(
-            name=row['name'],
-            file=row['primary_file'],
-            size=row.get('size_bytes', 0),
-            draft=row.get('draft_file', ''),
-        )
-        for row in data.get('variants', [])
-        if isinstance(row.get('name'), str)
-        and row['name']
-        and gguf_file(row.get('primary_file'))
-        and (not row.get('draft_file') or gguf_file(row['draft_file']))
-    ]
-    mmproj = next(
-        (name for name in data.get('mmproj_files', []) if gguf_file(name)), ''
-    )
-    if not variants or ('vision' in labels and not mmproj):
-        raise ValueError('No supported model files were found in this repository.')
-    return dict(
-        source=source,
-        repository=repository,
-        labels=labels,
-        variants=variants,
-        mmproj=mmproj,
-    )
-
-
-def registry_control(op, value):
-    source = registry_source(value)
-    scope, _ = service()
-    url = server_url(scope)
-    if op == 'registry_search':
-        query = value.get('query', '')
-        if not isinstance(query, str) or not 3 <= len(query.strip()) <= 256:
-            raise ValueError('Enter between 3 and 256 characters to search online.')
-        data = registry_get(
-            url,
-            'registry/search',
-            source=source,
-            query=query.strip(),
-            format='gguf',
-            limit=12,
-        )
-        results = []
-        for row in data.get('results', [])[:12]:
-            try:
-                repository = registry_repository(
-                    dict(repository=row.get('repository_id'))
-                )
-            except ValueError:
-                continue
-            results.append(
-                dict(
-                    id=repository,
-                    downloads=row.get('downloads', 0),
-                    likes=row.get('likes', 0),
-                )
-            )
-        return dict(source=source, results=results)
-    details = registry_variants(url, value)
-    if op == 'registry_variants':
-        return details
-    variant = next(
-        (row for row in details['variants'] if row['name'] == value.get('variant')),
-        None,
-    )
-    if not variant:
-        raise ValueError(
-            'This quantization is no longer available. Open the repository again.'
-        )
-    if value.get('needs_vision') and 'vision' not in details['labels']:
-        raise ValueError('Choose a vision model for these images.')
-    repository = details['repository']
-    checkpoint = repository + ':' + variant['file']
-    catalogue = get_json(url + '/v1/models?show_all=true').get('data', [])
-    # Reuse an existing definition, preserving its recipe options and labels.
-    existing = next(
-        (
-            row
-            for row in catalogue
-            if row.get('checkpoint') in (checkpoint, repository + ':' + variant['name'])
-            and row.get('source', row.get('registry_source')) == source
-            and row.get('recipe') == 'llamacpp'
-            and 'chat' in row.get('labels', [])
-            and (not value.get('needs_vision') or 'vision' in row.get('labels', []))
-        ),
-        None,
-    )
-    digest = hashlib.sha256((source + ':' + checkpoint).encode()).hexdigest()[:12]
-    name = (
-        'user.'
-        + repository.split('/')[1]
-        + '-'
-        + re.sub(r'[^\w.-]', '-', variant['name'], flags=re.ASCII)
-        + '-'
-        + digest
-    )
-    if not existing and any(
-        row.get('id') in (name, name.removeprefix('user.')) for row in catalogue
-    ):
-        raise ValueError('A different model already uses this name in Lemonade.')
-    name = existing['id'] if existing else name
-    payload = dict(model_name=name, stream=True, subscribe=False)
-    if not existing:
-        checkpoints = dict(main=checkpoint)
-        if details['mmproj']:
-            checkpoints['mmproj'] = repository + ':' + details['mmproj']
-        if variant['draft']:
-            checkpoints['draft'] = repository + ':' + variant['draft']
-        payload.update(
-            recipe='llamacpp',
-            checkpoints=checkpoints,
-            source=source,
-            labels=details['labels'],
-        )
-    if not existing or not existing.get('downloaded'):
-        with request(url + '/v1/pull', payload, timeout=30) as response:
-            job = json.load(response)
-        if job.get('error'):
-            raise ValueError(str(job['error']))
-    snapshot = status()
-    # Lemonade normally exposes a user registration under its unprefixed ID;
-    # the canonical user.* name is still required when creating the definition.
-    identifiers = {row['id'] for row in snapshot.get('models', [])}
-    if name not in identifiers and name.removeprefix('user.') in identifiers:
-        name = name.removeprefix('user.')
-    return snapshot | dict(installed_model=name)
+        return
+    # An interrupted download stays `incomplete` with its partial files;
+    # requesting it again resumes from them.
+    with request(
+        url + '/models', dict(model=model['repository']), timeout=30
+    ) as response:
+        json.load(response)
 
 
 def control(op, value=None):
@@ -1045,84 +907,79 @@ def control(op, value=None):
         return Files.prepare(value.get('urls', []))
     if op == 'paste':
         return Files.clipboard()
-    if op in ('registry_search', 'registry_variants', 'registry_install'):
-        return registry_control(op, value)
     if op == 'status':
-        return status(
-            value.get('generation'),
-            value.get('aliases'),
-            value.get('need_backends', True),
-        )
+        return status(value.get('reload') is True)
     if op == 'connect':
         snapshot = status()
         if snapshot['online'] or not snapshot['installed']:
             return snapshot
         return control('start')
-    if op in ('download', 'pause', 'unload', 'delete'):
-        scope, _ = service()
-        url = server_url(scope)
-        model = value.get('model', '')
-        catalogue = chat_models(
-            get_json(url + '/v1/models?show_all=true'),
-            catalogue=True,
-            aliases=model_aliases(url),
+    if op in ('download', 'cancel', 'unload', 'delete'):
+        url = server_url()
+        rows = catalogue(url)
+        entry = next(
+            (row for row in chat_models(rows) if row['id'] == value.get('model')),
+            None,
         )
-        entry = next((row for row in catalogue if row['id'] == model), None)
         if not entry:
             raise ValueError('This local chat model is no longer available.')
-        model = entry['target']
+        model = entry['id']
         if op == 'download':
+            if not entry['repository']:
+                raise ValueError('This model has no download source.')
             if not entry['downloaded']:
-                with request(
-                    url + '/v1/pull',
-                    dict(model_name=model, stream=True, subscribe=False),
-                    timeout=30,
-                ) as response:
-                    job = json.load(response)
-                if job.get('error'):
-                    raise ValueError(str(job['error']))
-        elif op == 'pause':
-            with request(
-                url + '/v1/downloads/control', dict(id='model:' + model, action='pause')
-            ) as response:
-                json.load(response)
-        else:
-            health = get_json(url + '/v1/health')
-            loaded = next(
-                (
-                    row
-                    for row in health.get('all_models_loaded', [])
-                    if row.get('model_name') == model
-                ),
-                None,
-            )
-            if not loaded and op == 'unload':
-                return status()
-            if loaded and any(
-                loaded.get(flag) for flag in ('is_busy', 'is_streaming', 'pinned')
-            ):
-                raise ValueError('This model is in use or pinned in Lemonade.')
-            if op == 'delete':
-                if not entry['downloaded']:
-                    raise ValueError('This model is not downloaded.')
-                if any(
-                    job.get('model_name') == model and job.get('running')
-                    for job in get_json(url + '/v1/downloads')
+                start_download(url, entry, rows)
+            return status()
+        if op == 'cancel':
+            # Unloading a downloading entry cancels it and discards partial files.
+            for job in download_jobs(url, rows, [entry]):
+                if job['running']:
+                    with request(
+                        url + '/models/unload', dict(model=job['repository'])
+                    ) as response:
+                        json.load(response)
+                    wait_for(
+                        url,
+                        lambda rows, job=job: (
+                            entry_state(rows, job['repository']) != 'downloading'
+                        ),
+                        10,
+                    )
+            for row in catalogue(url):
+                if row['status'].get('value') == 'incomplete' and same_files(
+                    entry['repository'], row['id']
                 ):
-                    raise ValueError('Wait for this model to finish downloading.')
+                    remove_files(url, row['id'])
+            return status()
+        loaded = next((row for row in instances(url, rows) if row['id'] == model), None)
+        if loaded and (loaded['busy'] or loaded['state'] == 'loading'):
+            raise ValueError('This model is loading or answering a request.')
+        if op == 'delete':
+            if not entry['downloaded']:
+                raise ValueError('This model is not downloaded.')
+            if any(job['running'] for job in download_jobs(url, rows, [entry])):
+                raise ValueError('Wait for this model to finish downloading.')
+        if loaded:
             with request(
-                url + '/v1/' + op,
-                dict(model_name=model),
-                timeout=60 if op == 'delete' else 30,
+                url + '/models/unload', dict(model=model), timeout=30
             ) as response:
                 json.load(response)
+            if op == 'delete' and not wait_for(
+                url, lambda rows: entry_state(rows, model) == 'unloaded', 15
+            ):
+                raise ValueError('The model did not unload. Try again.')
+        if op == 'delete':
+            remove_files(url, entry['repository'])
+            # The router keeps describing a preset's deleted files until it
+            # rescans its sources.
+            return status(reload=True)
         return status()
     if op not in ('start', 'stop'):
         raise ValueError('Unknown assistant operation.')
-    scope, state = service()
-    if not scope:
+    state = unit_state()
+    if state.get('LoadState') != 'loaded':
         raise ValueError(
-            'The Lemonade user service is unavailable. Install lemonade-server.'
+            'The llama-server user service is unavailable. Install llama-cpp.'
         )
     if op == 'stop':
         snapshot = status()
@@ -1130,25 +987,19 @@ def control(op, value=None):
             job.get('running') for job in snapshot.get('downloads', [])
         ):
             raise ValueError(
-                'Lemonade is downloading or serving a request. Wait for it to finish before stopping.'
+                'llama.cpp is downloading or serving a request. Wait for it to finish before stopping.'
             )
-    if op == 'stop' and state.get('ActiveState') not in (
-        'active',
-        'activating',
-        'deactivating',
-    ):
-        snapshot = status()
-        if snapshot['online']:
-            raise ValueError(
-                'Lemonade was started outside systemd. Stop it in the app or terminal that started it.'
-            )
-        return snapshot
+        if state.get('ActiveState') not in ('active', 'activating', 'deactivating'):
+            if snapshot['online']:
+                raise ValueError(
+                    'llama.cpp was started outside systemd. Stop it in the terminal that started it.'
+                )
+            return snapshot
     # A unit that is already starting only needs its listener awaited.
     if op == 'stop' or state.get('ActiveState') not in ('active', 'activating'):
-        args = ['systemctl', *(['--user'] if scope == 'user' else []), op, UNIT]
-        result = run(args, timeout=45)
+        result = run(['systemctl', '--user', op, UNIT], timeout=45)
         if result.returncode:
-            raise ValueError(result.stderr.strip() or f'Could not {op} Lemonade.')
+            raise ValueError(result.stderr.strip() or f'Could not {op} llama.cpp.')
     # Type=simple reports started before its HTTP listener is ready.
     if op == 'start':
         deadline = time.monotonic() + 20
@@ -1166,9 +1017,9 @@ def events(response, *, deadline=None):
     size = 0
     while raw := response.readline(MAX_SSE_EVENT + 1):
         if deadline is not None and time.monotonic() > deadline:
-            raise ValueError('Lemonade exceeded the response time limit.')
+            raise ValueError('llama.cpp exceeded the response time limit.')
         if len(raw) > MAX_SSE_EVENT:
-            raise ValueError('Lemonade returned an oversized stream event.')
+            raise ValueError('llama.cpp returned an oversized stream event.')
         line = raw.decode('utf-8').rstrip('\r\n')
         if not line:
             if data:
@@ -1178,7 +1029,7 @@ def events(response, *, deadline=None):
         elif line.startswith('data:'):
             size += len(raw)
             if size > MAX_SSE_EVENT:
-                raise ValueError('Lemonade returned an oversized stream event.')
+                raise ValueError('llama.cpp returned an oversized stream event.')
             data.append(line[5:].lstrip(' '))
     if data:
         yield '\n'.join(data)
@@ -2425,44 +2276,27 @@ class PromptBudget:
         self.refresh()
 
     def refresh(self):
+        # The running instance's actual window; reading it never wakes a
+        # sleeping model. Before the first load, the preset's configured size.
+        query = urllib.parse.urlencode(dict(model=self.entry['id'], autoload='false'))
         try:
-            health = get_json(self.url + '/api/v1/health')
-            loaded = next(
-                (
-                    row
-                    for row in health.get('all_models_loaded', [])
-                    if row.get('model_name') in (self.entry['id'], self.entry['target'])
-                ),
-                None,
-            )
-            if not loaded:
-                identifier = urllib.parse.quote(self.entry['id'], safe='')
-                options = get_json(self.url + '/v1/models/' + identifier + '/options')
-                size = options.get('resolved_ctx_size')
-                if type(size) is int and size > 0:
-                    self.context = size
-                return
-            size = loaded.get('recipe_options', {}).get('ctx_size')
-            if type(size) is int and size > 0:
-                self.context = size
-            endpoint = urllib.parse.urlsplit(loaded.get('backend_url', ''))
-            if (
-                loaded.get('recipe') != 'llamacpp'
-                or endpoint.scheme != 'http'
-                or endpoint.hostname not in ('localhost', '127.0.0.1', '::1')
-                or endpoint.username
-                or endpoint.password
-            ):
-                return
-            native = urllib.parse.urlunsplit(
-                (endpoint.scheme, endpoint.netloc, '', '', '')
-            )
-            props = get_json(native + '/props')
+            props = get_json(self.url + '/props?' + query)
             size = props.get('default_generation_settings', {}).get('n_ctx')
             if type(size) is int and size > 0:
-                self.context, self.native = size, native
-        except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                self.context, self.native = size, True
+                return
+        except urllib.error.HTTPError as exc:
+            exc.close()
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            http.client.HTTPException,
+        ):
             pass
+        if self.entry.get('context'):
+            self.context = self.entry['context']
 
     def tokens(self, payload):
         images = 0
@@ -2485,12 +2319,13 @@ class PromptBudget:
         if self.native:
             try:
                 with request(
-                    self.native + '/apply-template',
+                    self.url + '/apply-template',
                     {key: value for key, value in payload.items() if key != 'stream'},
                 ) as response:
                     prompt = json.load(response)['prompt']
                 with request(
-                    self.native + '/tokenize', dict(content=prompt, add_special=True)
+                    self.url + '/tokenize',
+                    dict(model=payload['model'], content=prompt, add_special=True),
                 ) as response:
                     return len(json.load(response)['tokens']) + image_tokens
             except (
@@ -2563,7 +2398,7 @@ class PromptBudget:
                     }
                 continue
             raise AgentLimit(
-                'This request needs more context than the loaded model has available. Use a smaller attachment or a shorter request, or increase its context size in Lemonade.'
+                'This request needs more context than the loaded model has available. Use a smaller attachment or a shorter request, or choose a model with a larger context.'
             )
 
 
@@ -2597,7 +2432,7 @@ def stream_completion(url, payload, entry, counts):
 
     try:
         with (
-            time_limit(seconds, 'Lemonade exceeded the response time limit.'),
+            time_limit(seconds, 'llama.cpp exceeded the response time limit.'),
             request(url + '/v1/chat/completions', payload, timeout=seconds) as response,
         ):
             for event in events(response, deadline=deadline):
@@ -2618,7 +2453,9 @@ def stream_completion(url, payload, entry, counts):
                         continue
                     delta = choice.get('delta') or {}
                     if not isinstance(delta, dict):
-                        raise ValueError('Lemonade returned an invalid response delta.')
+                        raise ValueError(
+                            'llama.cpp returned an invalid response delta.'
+                        )
                     text, thought = delta.get('content'), delta.get('reasoning_content')
                     # Keep phase order when batching tokens. Combining both fields
                     # into one delta loses where thinking occurred in the timeline.
@@ -2642,10 +2479,12 @@ def stream_completion(url, payload, entry, counts):
                             )
                     fragments = delta.get('tool_calls') or []
                     if not isinstance(fragments, list):
-                        raise ValueError('Lemonade returned malformed tool calls.')
+                        raise ValueError('llama.cpp returned malformed tool calls.')
                     for part in fragments:
                         if not isinstance(part, dict):
-                            raise ValueError('Lemonade returned a malformed tool call.')
+                            raise ValueError(
+                                'llama.cpp returned a malformed tool call.'
+                            )
                         index = part.get('index')
                         if (
                             type(index) is not int
@@ -2653,7 +2492,7 @@ def stream_completion(url, payload, entry, counts):
                             or part.get('type', 'function') != 'function'
                         ):
                             raise ValueError(
-                                'Lemonade returned an invalid tool call index or type.'
+                                'llama.cpp returned an invalid tool call index or type.'
                             )
                         call = calls.setdefault(
                             index,
@@ -2666,7 +2505,7 @@ def stream_completion(url, payload, entry, counts):
                         function = part.get('function', {})
                         if not isinstance(function, dict):
                             raise ValueError(
-                                'Lemonade returned a malformed tool function.'
+                                'llama.cpp returned a malformed tool function.'
                             )
                         for source, target, key in (
                             (part, call, 'id'),
@@ -2678,14 +2517,14 @@ def stream_completion(url, payload, entry, counts):
                             fragment = source[key]
                             if not isinstance(fragment, str):
                                 raise ValueError(
-                                    'Lemonade returned a non-text tool argument fragment.'
+                                    'llama.cpp returned a non-text tool argument fragment.'
                                 )
                             target[key] += fragment
                             if len(target[key]) > (
                                 64 * 1024 if key == 'arguments' else 128
                             ):
                                 raise ValueError(
-                                    'Lemonade returned oversized tool arguments or identifiers.'
+                                    'llama.cpp returned oversized tool arguments or identifiers.'
                                 )
                     finish = choice.get('finish_reason') or finish
                 now = time.monotonic()
@@ -2694,13 +2533,13 @@ def stream_completion(url, payload, entry, counts):
                     last = now
     except (http.client.HTTPException, ConnectionError) as exc:
         raise ValueError(
-            'Lemonade disconnected before finishing. You can retry the reply.'
+            'llama.cpp disconnected before finishing. You can retry the reply.'
         ) from exc
     finally:
         flush()
     if not done and not finish:
         raise ValueError(
-            'Lemonade disconnected before finishing. You can retry the reply.'
+            'llama.cpp disconnected before finishing. You can retry the reply.'
         )
     if calls and (not done or finish != 'tool_calls'):
         # Never act on a truncated call, even when its partial JSON happens to parse.
@@ -2709,11 +2548,11 @@ def stream_completion(url, payload, entry, counts):
                 'The model hit its output limit while preparing tools; no calls from this response were run.'
             )
         raise ValueError(
-            'Lemonade did not finish its tool calls; no calls from this response were run.'
+            'llama.cpp did not finish its tool calls; no calls from this response were run.'
         )
     if finish == 'tool_calls' and not calls:
         raise ValueError(
-            'Lemonade finished a tool turn without returning any tool calls.'
+            'llama.cpp finished a tool turn without returning any tool calls.'
         )
     return finish, [calls[index] for index in sorted(calls)], all_text
 
@@ -2735,32 +2574,36 @@ def chat(
     collect approvals through `approve(id)` instead of stdin. With
     `downloaded_only`, inference requires an already downloaded model.
     """
-    scope, _ = service()
-    url = server_url(scope)
+    url = server_url()
     model = value.get('model', '')
-    # An explicit Send authorizes Lemonade's native download-and-load path for
-    # this selected catalogue model. Never route local chat through cloud models.
     entry = next(
-        (
-            row
-            for row in chat_models(
-                get_json(url + '/v1/models?show_all=true'),
-                catalogue=not downloaded_only,
-            )
-            if row['id'] == model
-        ),
-        None,
+        (row for row in chat_models(catalogue(url)) if row['id'] == model), None
     )
     if not entry:
-        raise ValueError(
-            'This local chat model is unavailable. Choose another model or open Lemonade.'
-        )
-    supports_tools = 'tool-calling' in entry['labels']
-    selected_backend = value.get('backend', 'auto')
-    if not isinstance(selected_backend, str) or not re.fullmatch(
-        r'[a-z0-9_-]+', selected_backend
-    ):
-        raise ValueError('Invalid inference backend.')
+        raise ValueError('This local chat model is unavailable. Choose another model.')
+    if not entry['downloaded']:
+        if downloaded_only:
+            raise ValueError('Download this model before using it.')
+        # An explicit Send authorizes downloading the selected preset. Presets
+        # load offline, so wait for the files before the first request.
+        start_download(url, entry, catalogue(url))
+
+        def finished(rows):
+            if any(
+                row['status'].get('value') == 'incomplete'
+                and same_files(entry['repository'], row['id'])
+                for row in rows
+            ):
+                raise ValueError('The model download failed. Try again.')
+            return any(
+                row['id'] == model and type(row.get('context_length')) is int
+                for row in rows
+            )
+
+        if not wait_for(url, finished, 3600, interval=1):
+            raise ValueError('The model download did not finish in time.')
+        entry = next(row for row in chat_models(catalogue(url)) if row['id'] == model)
+    supports_tools = entry['supportsTools']
     length = (
         instructions
         if instructions is not None
@@ -2855,10 +2698,10 @@ def chat(
     thinking = value.get('thinking', 'auto')
     if thinking not in ('auto', 'on', 'off'):
         raise ValueError('Invalid thinking option.')
-    # Catalogue labels are descriptive, not a reliable capability gate (some
-    # Qwen entries omit "reasoning"). Let Lemonade handle its native control.
+    # Tags are descriptive, not a capability gate: templates without a
+    # thinking switch ignore it.
     if thinking != 'auto':
-        payload['enable_thinking'] = thinking == 'on'
+        payload['chat_template_kwargs'] = dict(enable_thinking=thinking == 'on')
     style = value.get('style', 'default')
     if style not in ('default', 'precise', 'creative'):
         raise ValueError('Invalid response style.')
@@ -2866,52 +2709,6 @@ def chat(
         payload['temperature'] = 0.2 if style == 'precise' else 0.9
     if supports_tools:
         payload.update(tools=TOOLS if tools is None else tools, tool_choice='auto')
-    if entry['recipe'] == 'llamacpp' and (
-        selected_backend != 'auto' or value.get('reset_backend') is True
-    ):
-        if selected_backend != 'auto':
-            details = llamacpp_backends(url).get(selected_backend, {})
-            if not backend_loadable(details):
-                raise ValueError(backend_issue(selected_backend, details))
-        aliases = model_aliases(url)
-        target = model
-        seen = set()
-        while target in aliases and target not in seen:
-            seen.add(target)
-            target = aliases[target]
-        health = get_json(url + '/v1/health')
-        loaded = next(
-            (
-                row
-                for row in health.get('all_models_loaded', [])
-                if row.get('model_name') in (model, target)
-            ),
-            None,
-        )
-        current = (loaded or {}).get('recipe_options', {}).get('llamacpp_backend')
-        needs_load = not loaded or (
-            current not in (None, '', 'auto')
-            if selected_backend == 'auto'
-            else current != selected_backend
-        )
-        if (
-            loaded
-            and needs_load
-            and any(loaded.get(flag) for flag in ('is_busy', 'is_streaming', 'pinned'))
-        ):
-            raise ValueError(
-                'This model is in use or pinned in Lemonade; wait or unpin it before changing its backend.'
-            )
-        if needs_load:
-            options = {'model_name': model}
-            if selected_backend != 'auto':
-                options['llamacpp_backend'] = selected_backend
-            seconds = 3600 if not entry['downloaded'] else 600
-            with time_limit(seconds, 'Lemonade timed out while loading the model.'):
-                with request(url + '/v1/load', options, timeout=seconds) as response:
-                    result = json.load(response)
-            if result.get('error'):
-                raise ValueError(str(result['error']))
     budget = PromptBudget(url, entry)
     counts = {'text': 0, 'reasoning': 0}
     total_calls, turn_context_bytes = 0, 0
@@ -3105,7 +2902,9 @@ def main():
             )
         except (ValueError, OSError):
             message = ''
-        emit(dict(type='error', error=message or f'Lemonade returned HTTP {exc.code}.'))
+        emit(
+            dict(type='error', error=message or f'llama.cpp returned HTTP {exc.code}.')
+        )
     except (
         OSError,
         ValueError,

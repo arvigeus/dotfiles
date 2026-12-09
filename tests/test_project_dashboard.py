@@ -1,14 +1,296 @@
 """The actual project dashboard shows snapshots and launches only explicit actions."""
 
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
-LIB = REPO / 'modules/dev/tools/projects/files/usr/local/lib/project-tools'
+MODULE = REPO / 'modules/dev/tools/projects/files/usr/local'
+LIB = MODULE / 'lib/project-tools'
+
+
+def load(name, path):
+    """Import a helper without writing bytecode; the CLI imports project_ai by name."""
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(name, loader)
+    )
+    sys.modules[name] = module
+    disabled = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = disabled
+    return module
+
+
+project_ai = load('project_ai', LIB / 'project_ai.py')
+project_cli = load('project_tools_cli', MODULE / 'bin/project-tools')
+
+START = 'systemctl --user start --no-block llama-server.service'.split()
+LOAD_STATE = 'systemctl --user show -p LoadState --value llama-server.service'.split()
+
+
+def model(name, tags, status='unloaded', context_length=32768, source='preset'):
+    return dict(
+        id=name,
+        source=source,
+        tags=tags,
+        status=dict(value=status),
+        context_length=context_length,
+    )
+
+
+ROWS = [
+    model('Qwen3.5-4b', ['chat', 'tools', 'vision', 'reasoning'], 'loaded'),
+    model('gemma-4-12b', ['chat', 'tools', 'vision'], 'sleeping'),
+    model('mistral-small', ['chat']),
+    # Presets without downloaded files cannot serve Pi yet.
+    model('spark-x2.6-4b', ['chat', 'reasoning'], context_length=None),
+    model('fetching', ['chat'], 'downloading'),
+    model('partial', ['chat'], 'incomplete'),
+    model('kokoro', ['speech'], context_length=512),
+    model('owner/Other-GGUF:Q4_K_M', ['chat'], source='cache'),
+]
+CHAT = ['gemma-4-12b', 'mistral-small', 'Qwen3.5-4b']
+
+
+class RouterHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        server = self.server
+        server.requests.append((self.path, self.headers.get('Authorization')))
+        if server.replies:
+            status, body = server.replies.pop(0)
+        else:
+            status, body = 200, json.dumps(dict(object='list', data=server.rows))
+        data = body.encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
+class Router(ThreadingHTTPServer):
+    """A loopback router fixture that refuses connections until it listens."""
+
+    def __init__(self):
+        super().__init__(('127.0.0.1', 0), RouterHandler, bind_and_activate=False)
+        self.server_bind()
+        self.rows = ROWS
+        self.replies = []
+        self.requests = []
+        self.serving = False
+
+    def listen(self):
+        self.server_activate()
+        self.serving = True
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def close(self):
+        if self.serving:
+            self.shutdown()
+        self.server_close()
+
+
+class ProjectAITests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=folder))
+        os.environ.pop('LLAMA_API_KEY', None)
+        self.config = Path(folder) / 'llama/server/environment.conf'
+        self.config.parent.mkdir(parents=True)
+        self.project = Path(folder) / 'project'
+        self.project.mkdir()
+        self.router = Router()
+        self.addCleanup(self.router.close)
+        self.port = self.router.server_port
+
+    def configure(self, *lines):
+        self.config.write_text('\n'.join(lines) + '\n')
+
+    def commands(self, load_state='loaded', start_error='', on_start=None):
+        """Replace systemctl and Pi; return the recorded (argv, options) calls."""
+        calls = []
+
+        def run(args, **options):
+            calls.append((list(args), options))
+            if args == LOAD_STATE:
+                return subprocess.CompletedProcess(args, 0, load_state + '\n', '')
+            if args == START:
+                if start_error:
+                    return subprocess.CompletedProcess(args, 1, '', start_error)
+                if on_start:
+                    on_start()
+                return subprocess.CompletedProcess(args, 0, '', '')
+            if args == ['pi']:
+                return subprocess.CompletedProcess(args, 7)
+            raise AssertionError(f'Unexpected command: {args}')
+
+        self.enterContext(patch.object(project_ai.subprocess, 'run', run))
+        return calls
+
+    def test_environment_file_supplies_port_and_key(self):
+        calls = self.commands()
+        self.assertEqual(project_ai.connection(), (9931, ''))
+        self.configure(
+            '# LLAMA_ARG_PORT=1',
+            'not an assignment',
+            '=4000',
+            'BAD-NAME=1',
+            'LLAMA_ARG_PORT="8123"',
+            "LLAMA_API_KEY='file key'",
+            'LLAMA_API_KEY="unterminated',
+        )
+        self.assertEqual(project_ai.connection(), (8123, 'file key'))
+        os.environ['LLAMA_API_KEY'] = 'session key'
+        self.assertEqual(project_ai.connection(), (8123, 'session key'))
+        self.configure('LLAMA_ARG_PORT=99999')
+        status = project_ai.router_status()
+        self.assertIsNone(status['models'])
+        self.assertFalse(status['can_start'])
+        self.assertIn('LLAMA_ARG_PORT', status['message'])
+        self.assertEqual(calls, [])
+
+    def test_refresh_lists_downloaded_chat_presets_without_starting(self):
+        calls = self.commands()
+        self.configure(f'LLAMA_ARG_PORT={self.port}', 'LLAMA_API_KEY=secret')
+        self.router.listen()
+        self.assertEqual(
+            project_ai.router_status(),
+            dict(models=CHAT, can_start=False, message=''),
+        )
+        self.assertEqual(self.router.requests, [('/models', 'Bearer secret')])
+        self.router.rows = [row for row in ROWS if row['id'] not in CHAT]
+        self.assertEqual(
+            project_ai.router_status(),
+            dict(models=[], can_start=False, message=project_ai.NO_MODELS),
+        )
+        self.assertIn('Download one', project_ai.NO_MODELS)
+        self.assertEqual(calls, [])
+
+    def test_router_errors_are_reported_without_start(self):
+        calls = self.commands()
+        self.configure(f'LLAMA_ARG_PORT={self.port}')
+        self.router.listen()
+        missing_status = model('broken', ['chat'])
+        del missing_status['status']
+        self.router.replies = [
+            (401, '{}'),
+            (200, 'not json'),
+            (200, json.dumps(dict(data=[missing_status]))),
+        ]
+        messages = [project_ai.router_status() for _ in range(3)]
+        self.assertEqual({status['can_start'] for status in messages}, {False})
+        self.assertIn('rejected the API key', messages[0]['message'])
+        self.assertIn('Invalid response', messages[1]['message'])
+        self.assertIn('Invalid response', messages[2]['message'])
+        self.assertEqual(self.router.requests, [('/models', None)] * 3)
+        self.assertEqual(calls, [])
+
+    def test_refresh_offers_start_only_for_a_loaded_user_unit(self):
+        self.configure(f'LLAMA_ARG_PORT={self.port}')
+        calls = self.commands()
+        status = project_ai.router_status()
+        self.assertEqual(status['models'], None)
+        self.assertTrue(status['can_start'])
+        self.assertIn('offline', status['message'])
+        self.assertEqual([argv for argv, _ in calls], [LOAD_STATE])
+        self.commands(load_state='not-found')
+        status = project_ai.router_status()
+        self.assertFalse(status['can_start'])
+        self.assertIn('unavailable', status['message'])
+
+    def test_start_waits_until_the_router_answers(self):
+        self.configure(f'LLAMA_ARG_PORT={self.port}')
+        # The unit reports started before listening, then answers 503 once.
+        self.router.replies = [(503, '{}')]
+        calls = self.commands(
+            on_start=lambda: threading.Timer(0.5, self.router.listen).start()
+        )
+        self.assertEqual(
+            project_ai.router_status(start=True),
+            dict(models=CHAT, can_start=False, message=''),
+        )
+        self.assertEqual([argv for argv, _ in calls], [START])
+        self.assertEqual(self.router.requests, [('/models', None)] * 2)
+
+    def test_failed_start_keeps_start_available(self):
+        self.configure(f'LLAMA_ARG_PORT={self.port}')
+        self.commands(start_error='Unit llama-server.service not found.\n')
+        self.assertEqual(
+            project_ai.router_status(start=True),
+            dict(
+                models=None,
+                can_start=True,
+                message='Unit llama-server.service not found.',
+            ),
+        )
+        self.commands()
+        with patch.object(project_ai, 'START_TIMEOUT', 0.5):
+            status = project_ai.router_status(start=True)
+        self.assertTrue(status['can_start'])
+        self.assertIn('did not respond', status['message'])
+        self.assertIn('journalctl --user -u llama-server.service', status['message'])
+
+    def test_open_pi_starts_the_router_and_passes_its_url(self):
+        self.configure(f'LLAMA_ARG_PORT={self.port}', 'LLAMA_API_KEY="secret"')
+        calls = self.commands(on_start=self.router.listen)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(project_ai.open_pi(self.project), 7)
+        self.assertIn('Starting', output.getvalue())
+        self.assertEqual([argv for argv, _ in calls], [START, ['pi']])
+        options = calls[-1][1]
+        self.assertEqual(options['cwd'], self.project)
+        self.assertEqual(
+            options['env']['LLAMA_BASE_URL'], f'http://127.0.0.1:{self.port}'
+        )
+        self.assertEqual(options['env']['LLAMA_API_KEY'], 'secret')
+        self.assertEqual(
+            options['env']['XDG_CONFIG_HOME'], os.environ['XDG_CONFIG_HOME']
+        )
+
+    def test_open_pi_without_a_running_router_does_not_run_pi(self):
+        self.configure(f'LLAMA_ARG_PORT={self.port}')
+        calls = self.commands(start_error='Failed to start llama-server.service.')
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(ValueError, 'Failed to start'),
+        ):
+            project_ai.open_pi(self.project)
+        self.assertEqual([argv for argv, _ in calls], [START])
+
+    def test_cli_pi_action_runs_plain_pi_in_the_project(self):
+        self.configure(f'LLAMA_ARG_PORT={self.port}')
+        self.router.listen()
+        calls = self.commands()
+        arguments = ['project-tools', '--action', 'pi', str(self.project)]
+        with patch.object(sys, 'argv', arguments):
+            self.assertEqual(project_cli.main(), 7)
+        self.assertEqual([argv for argv, _ in calls], [['pi']])
+        options = calls[0][1]
+        self.assertEqual(options['cwd'], self.project.resolve())
+        self.assertNotIn('LLAMA_API_KEY', options['env'])
+        with patch.object(project_cli.subprocess, 'Popen') as popen:
+            project_cli.open_terminal('pi', self.project)
+        self.assertEqual(
+            popen.call_args.args[0][-3:], ['--action', 'pi', str(self.project)]
+        )
 
 
 class ProjectDashboardTests(unittest.TestCase):
@@ -41,13 +323,18 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QScrollArea
 from project_dashboard import ProjectDialog
 from unittest.mock import patch
-def lemonade_status(start):
+statuses=[]
+def router_status(start):
+ statuses.append(start)
  if start:
-  return dict(models=['local-model', 'second-model'], can_start=False, message='')
- return dict(models=None, can_start=True, message='Lemonade is offline.')
-patch('project_dashboard.lemonade_status', lemonade_status).start()
+  return dict(models=['gemma-4-12b', 'Qwen3.5-4b'], can_start=False, message='')
+ return dict(models=None, can_start=True, message='The llama.cpp model server is offline.')
+patch('project_dashboard.router_status', router_status).start()
+missing=set()
 def fake_ai_bins(name):
- return '/test/'+name if name in ('lemonade', 'pi', 'opencode') else which(name)
+ if name in missing:
+  return None
+ return '/test/'+name if name in ('llama-server', 'pi', 'opencode') else which(name)
 from shutil import which
 patch('project_dashboard.shutil.which', fake_ai_bins).start()
 root=Path(os.environ['PROJECT_TEST_ROOT'])
@@ -81,14 +368,35 @@ assert w.tool_list.height()>180
 assert abs(w.tool_list.height()-w.tabs.contentsRect().height())<50
 w.tabs.setCurrentIndex(0)
 
-wait_for(lambda:w.lemonade_start.isVisible())
+# Refresh only reads router status; Start is explicit. Pi chooses the model.
+wait_for(lambda:w.model_server_start.isVisible())
+assert w.findChild(QPushButton,'startModelServer') is w.model_server_start
+assert w.ai_status.objectName()=='modelServerStatus'
+assert w.ai_status.text()=='The llama.cpp model server is offline.'
 assert not w.pi_open.isEnabled()
-w.lemonade_start.click()
-wait_for(lambda:w.pi_models.count()==3)
-assert not w.lemonade_start.isVisible()
-w.pi_models.setCurrentIndex(1)
+w.model_server_start.click()
+wait_for(lambda:w.pi_open.isEnabled())
+assert statuses==[False,True],statuses
+assert not w.model_server_start.isVisible()
+assert w.ai_status.text()=='llama.cpp · 2 chat models · choose one in Pi with /model',w.ai_status.text()
+assert w.ai_status.toolTip().splitlines()[1:]==['gemma-4-12b','Qwen3.5-4b'],w.ai_status.toolTip()
 w.pi_open.click()
-assert calls.pop()==(('pi',root), {'model':'second-model'}),calls
+assert calls.pop()==('pi',root),calls
+w.show_model_server(dict(models=['gemma-4-12b'], can_start=False, message=''))
+assert w.pi_open.isEnabled() and w.ai_status.text().startswith('llama.cpp · 1 chat model ·')
+# Open Pi needs a usable chat model, Pi and llama.cpp.
+w.show_model_server(dict(models=[], can_start=False, message='No chat models are downloaded.'))
+assert not w.pi_open.isEnabled() and not w.ai_status.toolTip()
+assert w.ai_status.text()=='No chat models are downloaded.'
+missing.add('pi')
+w.show_model_server(dict(models=['gemma-4-12b'], can_start=False, message=''))
+assert not w.pi_open.isEnabled() and w.ai_status.text()=='Pi is unavailable.'
+missing.add('llama-server')
+w.probe_model_server()
+assert not w.model_server_worker and statuses==[False,True],statuses
+assert w.ai_status.text()=='llama.cpp is unavailable.'
+assert not w.pi_open.isEnabled() and not w.model_server_start.isVisible()
+missing.clear()
 assert w.findChild(QPushButton, 'openOpenCode').isEnabled()
 w.findChild(QPushButton, 'openOpenCode').click()
 assert calls.pop()==('opencode',root)

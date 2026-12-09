@@ -1,0 +1,10 @@
+[Unit]
+Description=Desktop companion speech recognition server
+StopWhenUnneeded=yes
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 "%E/quickshell/desktop/companion/transcriber.py" serve 9932
+# The proxy starts after this unit; it must not connect before the model loads.
+ExecStartPost=/usr/bin/python3 "%E/quickshell/desktop/companion/transcriber.py" wait 9932
+TimeoutStartSec=45s
