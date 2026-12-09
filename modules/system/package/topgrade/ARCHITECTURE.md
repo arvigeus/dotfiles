@@ -2,10 +2,15 @@
 
 The System drawer launches `system-update` through its terminal helper, falling
 back to `topgrade` if the launcher is unavailable. `system-update` invokes
-Topgrade. It adds no root wrapper or automatic-confirmation flags. The Topgrade
-module already declares the AUR package; it must be installed before
-using the button. User-owned main configuration retains Topgrade's normal
-precedence over the managed `topgrade.d/maintenance.toml` fragment.
+Topgrade without a root wrapper. The managed fragment passes `--noconfirm`
+through `linux.yay_arguments`, which Topgrade applies to the detected paru/yay
+Arch package upgrade command. The fragment disables Topgrade's built-in Flatpak
+step and replaces it with a custom command that updates user and system Flatpaks
+using `--assumeyes`. It does not set global `misc.assume_yes`, so the other custom
+commands do not receive Topgrade's `TOPGRADE_YES` opt-in. The Topgrade module
+already declares the AUR package; it must be installed before using the button.
+User-owned main configuration retains Topgrade's normal precedence over the
+managed `topgrade.d/maintenance.toml` fragment.
 
 The fragment enables Arch news (`show_arch_news`), leaves package-manager
 selection to Topgrade and disables cleanup. Topgrade updates native/AUR packages,

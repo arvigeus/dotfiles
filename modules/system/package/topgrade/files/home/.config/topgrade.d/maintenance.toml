@@ -3,10 +3,13 @@
 cleanup = false
 # Use pacdiff's sudoedit support so Meld runs as the desktop user.
 # Claude and Pi executables are updated by pacman/AUR.
-disable = ["config_update", "claude_code", "pi"]
+disable = ["config_update", "claude_code", "pi", "flatpak"]
 
 [commands]
+"Flatpak updates" = "if command -v flatpak >/dev/null 2>&1; then flatpak update --user --assumeyes && flatpak update --system --assumeyes; fi"
 "Pi extensions" = "if command -v pi >/dev/null 2>&1; then pi update --extensions; fi"
 
 [linux]
 show_arch_news = true
+# Don't prompt before installing Arch package upgrades.
+yay_arguments = "--noconfirm"

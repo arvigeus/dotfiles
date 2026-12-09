@@ -1,7 +1,8 @@
 # Updates
 
 Run `system-update`, or use **Update system** in the System drawer. Topgrade updates
-supported installed tools and shows Arch news through paru/yay. To review orphan packages,
+supported installed tools and shows Arch news through paru/yay. Arch package and
+Flatpak upgrades run without confirmation prompts. To review orphan packages,
 configuration changes, or services using replaced files, run
 `package-maintenance` separately. Updates do not start that interactive review. Login/session services are left for logout or
 reboot.
