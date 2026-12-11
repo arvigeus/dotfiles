@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 
 UNIT = 'llama-server.service'
+# Listens on the router's port and starts it on the first connection.
+SOCKET = 'llama-server-proxy.socket'
 HOST = '127.0.0.1'
 DEFAULT_PORT = 9931
 START_TIMEOUT = 20
@@ -31,6 +33,35 @@ def systemctl(*args):
         timeout=5,
         check=False,
     )
+
+
+def stopped_behind_socket():
+    """Whether the router is stopped while its socket listens: connecting
+    would start it."""
+    result = subprocess.run(
+        ['systemctl', '--user', 'is-active', UNIT, SOCKET],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    states = result.stdout.split()
+    return (
+        len(states) == 2
+        and states[0] not in ('active', 'activating', 'reloading')
+        and states[1] == 'active'
+    )
+
+
+def reachable_models(port, key):
+    """The router's chat models, or None when it is not answering. A router
+    stopped behind its socket is not contacted, so checking never starts it."""
+    if stopped_behind_socket():
+        return None
+    try:
+        return chat_models(port, key)
+    except (OSError, http.client.HTTPException):
+        return None
 
 
 def environment_file():
@@ -127,10 +158,9 @@ def router_status(start=False):
     """Report the router's chat models; only start=True starts the unit."""
     try:
         port, key = connection()
-        try:
-            return answered(chat_models(port, key))
-        except (OSError, http.client.HTTPException):
-            pass
+        models = reachable_models(port, key)
+        if models is not None:
+            return answered(models)
         if not start:
             loaded = systemctl('show', '-p', 'LoadState', '--value')
             can_start = loaded.stdout.strip() == 'loaded'
@@ -151,9 +181,7 @@ def router_status(start=False):
 def open_pi(path):
     """Run interactive Pi with the router as its built-in llama.cpp provider."""
     port, key = connection()
-    try:
-        chat_models(port, key)
-    except (OSError, http.client.HTTPException):
+    if reachable_models(port, key) is None:
         print('Starting the llama.cpp model server…', flush=True)
         start_router(port, key)
     env = dict(os.environ, LLAMA_BASE_URL=f'http://{HOST}:{port}')

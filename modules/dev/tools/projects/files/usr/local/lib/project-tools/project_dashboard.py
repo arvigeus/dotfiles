@@ -592,13 +592,17 @@ class ProjectDialog(QDialog):
         models = status['models']
         message = status['message']
         pi_available = shutil.which('pi') is not None
-        if models and not pi_available:
+        # A stopped router stays stopped until used; Open Pi starts it.
+        stopped = models is None and status['can_start']
+        if (models or stopped) and not pi_available:
             message = 'Pi is unavailable.'
         elif models:
             count = f'{len(models)} chat model' + ('s' if len(models) > 1 else '')
             message = f'llama.cpp · {count} · choose one in Pi with /model'
+        elif stopped:
+            message = 'llama.cpp is stopped · Open Pi starts it'
         # Pi selects the model itself; the card only reports what it can offer.
-        self.pi_open.setEnabled(bool(models) and pi_available)
+        self.pi_open.setEnabled(bool(models or stopped) and pi_available)
         self.model_server_start.setEnabled(status['can_start'])
         self.model_server_start.setVisible(status['can_start'])
         self.ai_status.setText(message)

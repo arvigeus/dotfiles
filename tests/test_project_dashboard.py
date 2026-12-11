@@ -41,6 +41,9 @@ project_cli = load('project_tools_cli', MODULE / 'bin/project-tools')
 
 START = 'systemctl --user start --no-block llama-server.service'.split()
 LOAD_STATE = 'systemctl --user show -p LoadState --value llama-server.service'.split()
+IS_ACTIVE = (
+    'systemctl --user is-active llama-server.service llama-server-proxy.socket'.split()
+)
 
 
 def model(name, tags, status='unloaded', context_length=32768, source='preset'):
@@ -124,11 +127,22 @@ class ProjectAITests(unittest.TestCase):
     def configure(self, *lines):
         self.config.write_text('\n'.join(lines) + '\n')
 
-    def commands(self, load_state='loaded', start_error='', on_start=None):
-        """Replace systemctl and Pi; return the recorded (argv, options) calls."""
+    def commands(
+        self, load_state='loaded', start_error='', on_start=None, units='inactive'
+    ):
+        """Replace systemctl and Pi; return the recorded (argv, options) calls.
+        Read-only unit checks go to self.checks; `units` is the router's and its
+        socket's state, one word for both or two."""
         calls = []
+        self.checks = []
+        states = units.split() * (2 if len(units.split()) == 1 else 1)
 
         def run(args, **options):
+            if args == IS_ACTIVE:
+                self.checks.append(list(args))
+                return subprocess.CompletedProcess(
+                    args, 3, '\n'.join(states) + '\n', ''
+                )
             calls.append((list(args), options))
             if args == LOAD_STATE:
                 return subprocess.CompletedProcess(args, 0, load_state + '\n', '')
@@ -215,6 +229,26 @@ class ProjectAITests(unittest.TestCase):
         status = project_ai.router_status()
         self.assertFalse(status['can_start'])
         self.assertIn('unavailable', status['message'])
+
+    def test_a_router_stopped_behind_its_socket_is_never_contacted(self):
+        self.configure(f'LLAMA_ARG_PORT={self.port}')
+        # Listening only to catch a connection: the socket would start the unit.
+        self.router.listen()
+        calls = self.commands(units='inactive active')
+        status = project_ai.router_status()
+        self.assertEqual(status['models'], None)
+        self.assertTrue(status['can_start'])
+        self.assertIn('offline', status['message'])
+        self.assertEqual(self.router.requests, [])
+        self.assertEqual(self.checks, [IS_ACTIVE])
+        self.assertEqual([argv for argv, _ in calls], [LOAD_STATE])
+        # Explicit starts go through the unit, then talk to the router.
+        calls = self.commands(units='inactive active')
+        self.assertEqual(
+            project_ai.router_status(start=True),
+            dict(models=CHAT, can_start=False, message=''),
+        )
+        self.assertEqual([argv for argv, _ in calls], [START])
 
     def test_start_waits_until_the_router_answers(self):
         self.configure(f'LLAMA_ARG_PORT={self.port}')
@@ -368,14 +402,14 @@ assert w.tool_list.height()>180
 assert abs(w.tool_list.height()-w.tabs.contentsRect().height())<50
 w.tabs.setCurrentIndex(0)
 
-# Refresh only reads router status; Start is explicit. Pi chooses the model.
+# Refresh only reads router status; Start and Open Pi start it. Pi chooses the model.
 wait_for(lambda:w.model_server_start.isVisible())
 assert w.findChild(QPushButton,'startModelServer') is w.model_server_start
 assert w.ai_status.objectName()=='modelServerStatus'
-assert w.ai_status.text()=='The llama.cpp model server is offline.'
-assert not w.pi_open.isEnabled()
+assert w.ai_status.text()=='llama.cpp is stopped · Open Pi starts it',w.ai_status.text()
+assert w.pi_open.isEnabled()
 w.model_server_start.click()
-wait_for(lambda:w.pi_open.isEnabled())
+wait_for(lambda:not w.model_server_start.isVisible())
 assert statuses==[False,True],statuses
 assert not w.model_server_start.isVisible()
 assert w.ai_status.text()=='llama.cpp · 2 chat models · choose one in Pi with /model',w.ai_status.text()

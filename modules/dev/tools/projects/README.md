@@ -16,6 +16,9 @@ Language percentages use the sizes of files recognized by Tokei.
 branches stay on Fetch; reconcile them in Zed. **Commit staged…** uses native
 `git commit`, including your editor, signing and hooks. Refresh after changes.
 
+**Open Pi** starts the local model server if needed. In Pi, use `/llama` to
+load a model and `/model` to select it.
+
 Cleanup preserves `.env`, `.direnv`, local settings, and nested repositories.
 **Reset and update from upstream…** fetches the configured upstream, previews
 changes, and requires typing the project name before discarding tracked changes,

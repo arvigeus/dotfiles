@@ -539,6 +539,7 @@ class HelperProcessTests(unittest.TestCase):
             **os.environ,
             'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
             'XDG_CONFIG_HOME': str(self.root / 'config'),
+            'XDG_CACHE_HOME': str(self.root / 'cache'),
             'XDG_DATA_HOME': str(self.root / 'data'),
             'XDG_RUNTIME_DIR': str(self.runtime),
             'STUB_LOG': str(self.log),
@@ -661,6 +662,12 @@ class HelperProcessTests(unittest.TestCase):
         self.assertFalse((self.log / 'whisper-cli').exists())
         chats = [body for path, body in router.seen if path == '/v1/chat/completions']
         self.assertIn('You are Fern', chats[0]['messages'][0]['content'])
+        # The minute clock ends the system message, after the shared date line,
+        # so the persona, tools and guardrails stay a cacheable prefix.
+        system = chats[0]['messages'][0]['content']
+        self.assertRegex(system, r'\n\nIt is \w+, \d\d \w+ \d{4}, \d\d:\d\d\.$')
+        self.assertLess(system.index('Current local date'), system.rindex('It is '))
+        self.assertEqual(system.count('It is '), 1)
         self.assertNotIn('"Paint"', chats[0]['messages'][0]['content'])
         self.assertIn('play_space_result', chats[0]['messages'][0]['content'])
         self.assertIn('match=keywords', chats[0]['messages'][0]['content'])

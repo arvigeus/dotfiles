@@ -297,24 +297,32 @@ by ID into wl-copy's stdin. Dismissal drops queued previews.
 
 `AssistantService` is created by the first drawer or external attachment request.
 It retains conversation/draft and a streaming process across dismissal; shell
-exit drops them. The model server is independent. Opening requests read-only
-Status; Send/Retry and model selection connect on demand. Status polls only
+exit drops them. The model server is independent. Opening the drawer or the
+model picker requests read-only Status; Send/Retry, Start, Download and Delete
+connect on demand. Status polls only
 while observed/online or awaiting a model download; generation and control work
 suspend redundant polling. A helper that cannot start, or exits unanswered,
 ends its request with an error; `Process` emits no `exited` for a failed start.
 
 The server is the llama.cpp router owned by the
 [llama.cpp module](../../ai/llama-cpp/ARCHITECTURE.md): the packaged user
-`llama-server.service`, never enabled. Start awaits the HTTP listener, also for
+`llama-server.service`, never enabled; its socket starts it on the first
+connection and an idle watcher stops it. Status therefore checks the unit first:
+while it is inactive and `llama-server-proxy.socket` listens, Status stays off
+the port and lists the presets the router last offered, cached without runtime
+state in `$XDG_CACHE_HOME/quickshell/desktop/assistant/catalogue.json`
+(rewritten only when a listing changes). Without the socket it probes the port,
+so a router started by hand works. Start awaits the HTTP listener, also for
 a unit that is already starting (`Type=simple` reports started before
-listening). The client always uses `127.0.0.1`; the port is `LLAMA_ARG_PORT`
+listening). Unload and cancel leave a stopped router alone; download and delete
+start it. The client always uses `127.0.0.1`; the port is `LLAMA_ARG_PORT`
 from the unit's optional EnvironmentFile,
 `$XDG_CONFIG_HOME/llama/server/environment.conf` (default 9931). An optional
 `LLAMA_API_KEY` comes from the shell's environment, then that file. HTTP
 bypasses proxies/redirects. Stop refuses known active requests and downloads.
-There is no server ownership lease or atomic idle shutdown: drawer visibility
-must never drive automatic server stop. Idle instances release their memory
-through the router's own sleep timer instead.
+Drawer visibility never stops the server: idle instances release their memory
+through the router's own sleep timer, and the router's idle watcher stops it
+once they have.
 
 Status reads `GET /models`, which never loads, wakes or downloads a model. The
 Assistant lists the router's curated presets tagged `chat`; cached models
@@ -719,9 +727,10 @@ use or screen sharing.
 `companion.py` runs once per request under `timeout 0 setpriv --pdeathsig TERM`,
 like Space workers, so shell exit and cancellation reach its children. It reads
 one request line; a router thread then reads `stop`, `hold`, approval and intent
-replies from stdin. Starting Pip leaves the model server alone by default. The
-boolean `prewarm` preference in `companion.json` opts into a startup `warm`
-request. It starts the [llama.cpp router](../../ai/llama-cpp/ARCHITECTURE.md),
+replies from stdin. Starting Pip, and opening its menu, leave the model server
+alone: the menu's `models` request reads Status without starting it and, while
+it is stopped, lists the Assistant's cached catalogue. The boolean `prewarm`
+preference in `companion.json` opts into a startup `warm` request. It starts the [llama.cpp router](../../ai/llama-cpp/ARCHITECTURE.md),
 asks it to load the selected chat model and, when downloaded, `kokoro`
 (`POST /models/load` answers at once), wakes the transcriber with half a second
 of silence, then polls `/models` until each load is `loaded` or reports
@@ -767,8 +776,11 @@ capabilities.
 Conversation runs the Assistant backend's `chat()` in-process. It accepts
 `instructions`, `tools`, `delegate` and `approve`, so the companion supplies the
 persona, its tool selection, its own desktop tools and approval replies without
-changing the drawer's behaviour. It also replaces `backend.emit` to observe the
-stream. Discovery, credentials, budget fitting, tool context, research, limits
+changing the drawer's behaviour. Its minute clock goes in `system_tail`, the
+end of the system message after the shared date line: anything that changes
+earlier makes the router reprocess the whole prompt
+([prompt reuse](../../ai/llama-cpp/ARCHITECTURE.md#prompt-reuse)). It also
+replaces `backend.emit` to observe the stream. Discovery, credentials, budget fitting, tool context, research, limits
 and approval semantics stay the Assistant's.
 
 The shared backend handles native desktop operations. Media, behaviour and

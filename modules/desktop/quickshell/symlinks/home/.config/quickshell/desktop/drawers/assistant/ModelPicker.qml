@@ -34,7 +34,8 @@ Popup {
     onActiveChanged: if (!active)
         close()
     onOpened: {
-        AssistantService.connect();
+        // Listing never starts llama.cpp; a stopped router shows its last list.
+        AssistantService.refresh();
         search.clear();
         search.forceActiveFocus(Qt.PopupFocusReason);
         Qt.callLater(revealSelected);
@@ -180,7 +181,7 @@ Popup {
                                 iconName: row.job?.running ? "x" : "download"
                                 iconColor: row.selected ? Theme.accent : Theme.muted
                                 text: row.job?.running ? qsTr("Cancel download") : row.stalled ? qsTr("Retry download") : qsTr("Download model")
-                                enabled: !AssistantService.busy && AssistantService.online
+                                enabled: !AssistantService.busy && (row.job?.running ? AssistantService.online : AssistantService.startable)
                                 onClicked: {
                                     if (row.job?.running)
                                         AssistantService.cancelDownload(row.modelData.id);

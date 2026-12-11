@@ -203,6 +203,19 @@
             "paru",
             "geekbench"
         ],
+        "user_services": [
+            "llama-server-proxy.socket",
+            "hyprpolkitagent.service",
+            "hypridle.service",
+            "desktop-shell.service",
+            "desktop-capture.socket",
+            "desktop-transcriber.socket",
+            "cliphist@text.service",
+            "cliphist@image.service",
+            "steam-controller-desktop.service",
+            "power-session.path",
+            "gnome-keyring-daemon.service"
+        ],
         "flatpak": {
             "packages": [
                 {
@@ -454,18 +467,6 @@
                 }
             }
         },
-        "user_services": [
-            "hyprpolkitagent.service",
-            "hypridle.service",
-            "desktop-shell.service",
-            "desktop-capture.socket",
-            "desktop-transcriber.socket",
-            "cliphist@text.service",
-            "cliphist@image.service",
-            "steam-controller-desktop.service",
-            "power-session.path",
-            "gnome-keyring-daemon.service"
-        ],
         "vscode": {
             "settings": {
                 "update.mode": "none",
@@ -703,8 +704,28 @@
                 "mode": "0644"
             },
             {
+                "source": "modules/ai/llama-cpp/files/etc/systemd/user/llama-server-idle.service",
+                "target": "/etc/systemd/user/llama-server-idle.service",
+                "mode": "0644"
+            },
+            {
+                "source": "modules/ai/llama-cpp/files/etc/systemd/user/llama-server-proxy.service",
+                "target": "/etc/systemd/user/llama-server-proxy.service",
+                "mode": "0644"
+            },
+            {
+                "source": "modules/ai/llama-cpp/files/etc/systemd/user/llama-server-proxy.socket",
+                "target": "/etc/systemd/user/llama-server-proxy.socket",
+                "mode": "0644"
+            },
+            {
                 "source": "modules/ai/llama-cpp/files/etc/systemd/user/llama-server.service.d/desktop.conf",
                 "target": "/etc/systemd/user/llama-server.service.d/desktop.conf",
+                "mode": "0644"
+            },
+            {
+                "source": "modules/ai/llama-cpp/files/usr/local/lib/llama-server/idle.py",
+                "target": "/usr/local/lib/llama-server/idle.py",
                 "mode": "0644"
             },
             {

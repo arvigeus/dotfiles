@@ -92,12 +92,14 @@ pause survives shell reloads until the next login and leaves existing history.
 
 ## Assistant
 
-Assistant chats with the desktop's local llama.cpp models and starts the model
-server on demand for sending or model selection. The model list shows the
+Assistant chats with the desktop's local llama.cpp models. Opening it starts
+nothing; sending a message, downloading or deleting a model starts the model
+server, which stops again once idle. The model list shows the
 [curated models](../../ai/llama-cpp/README.md): download one from the list or by
 sending a first message, cancel a download, or hold the trash button to delete
-its files. Idle models release their memory after ten minutes and reload on the
-next message; the header's memory button releases the selected one at once.
+its files. Idle models release their memory after ten minutes, when the server
+stops, and reload on the next message; the header's memory button releases the
+selected one at once.
 Closing the drawer keeps replies/downloads
 running; a reply that finishes meanwhile sends a notification. Chats and drafts
 last until New chat or shell restart; preferences persist. Replies never load
@@ -175,8 +177,8 @@ or screen sharing. Use the desktop clock to manage running timers.
 
 **Load models at startup** prepares the selected chat model, Pip's voice and
 speech recognition when Pip starts. It can make the first conversation faster
-by using memory and compute at startup. With the toggle off, Pip loads models on
-first use. Pip uses the Assistant's downloaded chat model by default. Choose a
+by using memory and compute at startup. With the toggle off, the default,
+nothing starts until you talk to Pip. Pip uses the Assistant's downloaded chat model by default. Choose a
 model with tool calling for desktop actions and a vision model for screen
 questions. Models run on the [llama.cpp](../../ai/llama-cpp/README.md) server;
 Pip speaks once its `kokoro` voice is downloaded:

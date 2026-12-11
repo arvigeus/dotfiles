@@ -27,6 +27,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ui.space_filters import KINDS as SPACE_KINDS, schema as space_filter_schema
 
 UNIT = 'llama-server.service'
+# Listens on DEFAULT_PORT and starts the router on the first connection, so
+# read-only checks must not connect while the router is stopped.
+SOCKET = 'llama-server-proxy.socket'
 DEFAULT_PORT = 9931
 LENGTHS = {
     'brief': 'Keep the answer concise unless the request needs more detail.',
@@ -564,6 +567,63 @@ def unit_state():
     )
 
 
+def socket_listening():
+    """Whether connecting to the router's port would start it."""
+    try:
+        result = run(['systemctl', '--user', 'is-active', SOCKET])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.stdout.strip() == 'active'
+
+
+def catalogue_cache():
+    return (
+        Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+        / 'quickshell/desktop/assistant/catalogue.json'
+    )
+
+
+def remember_catalogue(rows):
+    """Keep the router's last listing, without runtime state, for while it is
+    stopped. Written only when it changes."""
+    snapshot = [
+        dict(row, status=dict(args=row['status'].get('args') or []))
+        for row in rows
+        if row.get('source') == 'preset'
+    ]
+    text = json.dumps(snapshot, sort_keys=True)
+    path = catalogue_cache()
+    try:
+        if path.read_text() == text:
+            return
+    except (OSError, ValueError):
+        pass
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + '.tmp')
+        temporary.write_text(text)
+        temporary.replace(path)
+    except OSError:
+        pass
+
+
+def cached_catalogue():
+    """The presets the router last listed; nothing is loaded or downloading."""
+    try:
+        rows = json.loads(catalogue_cache().read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    return [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and isinstance(row.get('id'), str)
+        and isinstance(row.get('status'), dict)
+    ]
+
+
 def settings():
     """The user unit's optional EnvironmentFile, as systemd reads it."""
     path = (
@@ -627,13 +687,15 @@ def get_json(url):
 def catalogue(url, reload=False):
     """Every router entry. Listing never loads, wakes or downloads a model."""
     data = get_json(url + '/models' + ('?reload=1' if reload else ''))
-    return [
+    rows = [
         row
         for row in data.get('data', [])
         if isinstance(row, dict)
         and isinstance(row.get('id'), str)
         and isinstance(row.get('status'), dict)
     ]
+    remember_catalogue(rows)
+    return rows
 
 
 def preset_option(row, *flags):
@@ -830,6 +892,12 @@ def status(reload=False):
         downloads=[],
         error='',
     )
+    if result['state'] not in ('active', 'activating', 'reloading') and (
+        socket_listening()
+    ):
+        # Connecting would start the stopped router: list what it last offered.
+        result['models'] = chat_models(cached_catalogue())
+        return result
     try:
         rows = catalogue(url, reload)
     except urllib.error.HTTPError as exc:
@@ -915,6 +983,14 @@ def control(op, value=None):
             return snapshot
         return control('start')
     if op in ('download', 'cancel', 'unload', 'delete'):
+        if op in ('download', 'delete'):
+            # Explicit actions start a stopped router; it stops again when idle.
+            snapshot = control('connect')
+            if not snapshot['online']:
+                raise ValueError(snapshot['error'] or 'llama.cpp is not running.')
+        elif not status()['online']:
+            # A stopped router has nothing loaded or downloading.
+            return status()
         url = server_url()
         rows = catalogue(url)
         entry = next(
@@ -2565,6 +2641,7 @@ def chat(
     delegate=None,
     approve=None,
     downloaded_only=False,
+    system_tail=None,
 ):
     """Stream one assistant turn as events on stdout.
 
@@ -2573,6 +2650,8 @@ def chat(
     first through `delegate(call)` (a tool message, or None to run it here) and
     collect approvals through `approve(id)` instead of stdin. With
     `downloaded_only`, inference requires an already downloaded model.
+    `system_tail` ends the system message; put text that changes between turns
+    there, so the server can reuse the cached prompt before it.
     """
     url = server_url()
     model = value.get('model', '')
@@ -2684,6 +2763,8 @@ def chat(
             + time.strftime('%Y-%m-%d (%Z)')
             + '. Use it to resolve relative date and year requests.'
         )
+    if system_tail:
+        system_instruction += '\n\n' + system_tail
     conversation = [
         dict(role='system', content=system_instruction),
         *converted,

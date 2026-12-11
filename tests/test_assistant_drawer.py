@@ -23,6 +23,10 @@ sys.path.insert(0, str(support.DESKTOP / 'drawers/assistant'))
 backend = support.load(
     'desktop_assistant', support.DESKTOP / 'drawers/assistant/backend.py'
 )
+# Nothing in these tests, or in the modules importing this one, may write the
+# real catalogue cache; routed() gives each test its own as well.
+CATALOGUE_CACHE = tempfile.TemporaryDirectory()
+backend.catalogue_cache = lambda: Path(CATALOGUE_CACHE.name) / 'catalogue.json'
 
 # GGUF metadata, which the router reports once a model's files are complete.
 TRAINED_CONTEXT = 262144
@@ -428,9 +432,18 @@ class FakeSystemd:
     SHOW = ['-p', 'LoadState', '-p', 'ActiveState']
 
     def __init__(
-        self, router=None, *, load='loaded', active='active', delay=0, error=''
+        self,
+        router=None,
+        *,
+        load='loaded',
+        active='active',
+        delay=0,
+        error='',
+        socket='inactive',
     ):
         self.router, self.load, self.active = router, load, active
+        # llama-server-proxy.socket: when it listens, connecting starts the unit.
+        self.socket = socket
         self.delay, self.error = delay, error
         self.calls, self.timeouts = [], []
         self.pending = delay if active == 'activating' else None
@@ -438,6 +451,10 @@ class FakeSystemd:
     def __call__(self, args, timeout=5):
         self.calls.append(list(args))
         self.timeouts.append(timeout)
+        if args == ['systemctl', '--user', 'is-active', 'llama-server-proxy.socket']:
+            return subprocess.CompletedProcess(
+                args, 0 if self.socket == 'active' else 3, self.socket + '\n', ''
+            )
         if args[:2] != ['systemctl', '--user'] or args[3] != 'llama-server.service':
             raise AssertionError(f'unexpected command {args}')
         verb = args[2]
@@ -477,6 +494,10 @@ def routed(router, systemd=None, **settings):
     systemd = systemd or FakeSystemd(router)
     values = dict(LLAMA_ARG_PORT=str(router.port), **settings)
     with (
+        tempfile.TemporaryDirectory() as cache,
+        patch.object(
+            backend, 'catalogue_cache', return_value=Path(cache) / 'catalogue.json'
+        ),
         patch.dict(os.environ),
         patch.object(backend, 'settings', return_value=values),
         patch.object(backend, 'run', side_effect=systemd),
@@ -983,6 +1004,23 @@ class AssistantBackendTests(unittest.TestCase):
             sent[0]['messages'][0],
             dict(role='system', content=backend.LENGTHS['balanced']),
         )
+
+    def test_system_tail_ends_the_system_message(self):
+        for tags in (('chat', 'tools'), ('chat',)):
+            with (
+                serving(preset('local', tags), replies=[DONE]) as router,
+                patch.object(backend, 'emit'),
+            ):
+                backend.chat(
+                    dict(model='local', messages=[dict(role='user', content='hi')]),
+                    instructions='Be brief.',
+                    tools=[],
+                    system_tail='It is noon.',
+                )
+            system = router.completions[0]['messages'][0]['content']
+            self.assertTrue(system.startswith('Be brief.'))
+            self.assertTrue(system.endswith('\n\nIt is noon.'))
+            self.assertEqual('Current local date' in system, 'tools' in tags)
 
     def test_requests_bypass_proxies_and_never_follow_redirects(self):
         def respond(handler):
@@ -1518,13 +1556,15 @@ class RouterControlTests(unittest.TestCase):
         self.assertTrue(result['online'])
         self.assertEqual(result['state'], 'active')
         # Never enabled, never a system unit: started on demand for this session.
+        # A stopped unit's socket is checked before connecting to its port.
         self.assertEqual(
-            systemd.verbs(), ['show', 'show', 'show', 'start', 'show', 'show']
+            systemd.verbs(),
+            ['show', 'is-active', 'show', 'is-active', 'show', 'start', 'show', 'show'],
         )
         self.assertEqual(
-            systemd.calls[3], ['systemctl', '--user', 'start', 'llama-server.service']
+            systemd.calls[5], ['systemctl', '--user', 'start', 'llama-server.service']
         )
-        self.assertEqual(systemd.timeouts[3], 45)
+        self.assertEqual(systemd.timeouts[5], 45)
         self.assertEqual(sleep.call_count, 1)
 
     def test_start_waits_for_a_unit_that_is_already_starting(self):
@@ -1561,6 +1601,61 @@ class RouterControlTests(unittest.TestCase):
         with serving(preset()) as router:
             self.assertTrue(backend.control('connect')['online'])
         self.assertEqual(router.systemd.verbs(), ['show'])
+
+    def test_status_never_connects_to_a_router_stopped_behind_its_socket(self):
+        # Listening here only to catch a connection; the real socket would
+        # start the router instead.
+        router = FakeRouter(preset('local'))
+        systemd = FakeSystemd(router, active='inactive', socket='active')
+        with router, routed(router, systemd):
+            backend.remember_catalogue(
+                [preset('local', state='loaded'), cached('other/cached-GGUF:Q8_0')]
+            )
+            result = backend.status()
+            stored = json.loads(backend.catalogue_cache().read_text())
+        self.assertEqual(router.seen, [])
+        self.assertFalse(result['online'])
+        self.assertEqual(result['error'], '')
+        self.assertEqual([row['id'] for row in result['models']], ['local'])
+        self.assertTrue(result['models'][0]['downloaded'])
+        self.assertEqual((result['loaded'], result['downloads']), ([], []))
+        # Presets only, without runtime state: a stopped router holds nothing.
+        self.assertEqual([row['id'] for row in stored], ['local'])
+        self.assertEqual(set(stored[0]['status']), {'args'})
+
+    def test_status_remembers_what_a_running_router_lists(self):
+        with serving(preset('local', state='loaded')):
+            backend.status()
+            stored = json.loads(backend.catalogue_cache().read_text())
+            backend.status()
+        self.assertEqual([row['id'] for row in stored], ['local'])
+        self.assertNotIn('value', stored[0]['status'])
+
+    def test_downloads_and_deletes_start_a_router_stopped_behind_its_socket(self):
+        router = FakeRouter(preset('new', downloaded=False), listening=False)
+        systemd = FakeSystemd(router, active='inactive', socket='active')
+        with (
+            router,
+            routed(router, systemd),
+            patch.object(backend.shutil, 'which', return_value='/usr/bin/llama-server'),
+            patch.object(backend.time, 'sleep'),
+        ):
+            backend.control('download', dict(model='new'))
+        self.assertEqual(systemd.verbs().count('start'), 1)
+        self.assertEqual(
+            router.writes(),
+            [('POST', '/models', dict(model='fixture/new-GGUF:Q4_K_M'))],
+        )
+
+    def test_unload_and_cancel_leave_a_stopped_router_stopped(self):
+        router = FakeRouter(preset('local'), listening=False)
+        systemd = FakeSystemd(router, active='inactive', socket='active')
+        with router, routed(router, systemd):
+            for op in ('unload', 'cancel'):
+                with self.subTest(op=op):
+                    self.assertFalse(backend.control(op, dict(model='local'))['online'])
+        self.assertNotIn('start', systemd.verbs())
+        self.assertEqual(router.seen, [])
 
     def test_stop_uses_the_user_unit_unless_work_is_in_progress(self):
         reference = 'fixture/new-GGUF:Q4_K_M'
@@ -1847,7 +1942,7 @@ else:
     models.sort(key=lambda row:(not row['downloaded'],row['id']))
     loaded=state.get('instances',[dict(id='local',state='loaded',busy=False,pinned=False)] if state['loaded'] else [])
     online=state['online']
-    print(json.dumps(dict(online=online,installed=True,service=True,state='active' if online else 'inactive',url='http://127.0.0.1:9931',models=models if online else [],loaded=loaded if online else [],downloads=state['downloads'] if online else [],error='')),flush=True)
+    print(json.dumps(dict(online=online,installed=True,service=True,state='active' if online else 'inactive',url='http://127.0.0.1:9931',models=models if online or state.get('cached') else [],loaded=loaded if online else [],downloads=state['downloads'] if online else [],error='')),flush=True)
 """
 
 AGENT_FAKE_BACKEND = """import json,sys,os,pathlib
@@ -2034,6 +2129,8 @@ ShellRoot {
             {
                 '--user start llama-server.service',
                 '--user show llama-server.service -p LoadState -p ActiveState',
+                # Before connecting to a stopped unit: would its socket start it?
+                '--user is-active llama-server-proxy.socket',
             },
         )
 
@@ -2214,12 +2311,16 @@ ShellRoot {
             setup,
         )
 
-    def test_opening_drawer_is_passive_and_model_picker_starts_on_demand(self):
+    def test_opening_drawer_and_model_picker_never_start_the_router(self):
         def setup(root):
             (root / 'drawers/assistant/backend.py').write_text(FAKE_BACKEND)
             (root / 'state').mkdir()
             (root / 'state/fixture.json').write_text(
-                json.dumps(dict(online=False, loaded=False, new=False, downloads=[]))
+                json.dumps(
+                    dict(
+                        online=False, cached=True, loaded=False, new=False, downloads=[]
+                    )
+                )
             )
 
         self.run_qml(
@@ -2242,7 +2343,7 @@ ShellRoot {
   if(++tries>90)throw new Error("timeout "+stage+" "+AssistantService.error);
   if(stage===0){
    if(!AssistantService.checked||AssistantService.checking)return;
-   check(!AssistantService.online&&!AssistantService.models.length,"opening drawer started the engine");
+   check(!AssistantService.online&&AssistantService.models.length===3,"opening drawer started the engine or lost the last listing");
    check(find(drawer,"assistantModel").enabled,"cold model picker is disabled");
    drawer.optionsPopup.open();
    check(!find(drawer.optionsPopup.contentItem,"assistantBackend"),"options still offer an inference backend");
@@ -2256,16 +2357,17 @@ ShellRoot {
    check(operations.text().trim().split("\\n").every(op=>op==="status")&&!AssistantService.online,"reopening drawer starts the engine");
    find(drawer,"assistantModel").clicked();
   }else if(stage===3){
-   if(AssistantService.checking||!AssistantService.online)return;
-   check(drawer.modelPopup.visible&&drawer.modelPopup.rows.length===3,"picker did not start and fetch catalogue");
+   if(AssistantService.checking)return;
+   check(drawer.modelPopup.visible&&drawer.modelPopup.rows.length===3&&!AssistantService.online,"picker started the router or lost the last listing");
+   check(find(drawer.modelPopup.contentItem,"assistantModelAction:new").enabled,"a stopped router cannot be asked to download");
    find(drawer.modelPopup.contentItem,"assistantModelRow:code").clicked();
    check(AssistantService.selectedModel==="code"&&AssistantService.canSend,"cold picker cannot select a model");
    drawer.active=false;
   }else if(stage===4){
    operations.reload();operations.waitForJob();
    const log=operations.text().trim().split("\\n");
-   check(log.filter(op=>op==="connect").length===1&&!log.includes("stop"),"drawer made unsolicited lifecycle calls");
-   check(AssistantService.online&&AssistantService.draft==="keep this draft"&&!AssistantService.messages.count,"closing idle drawer stopped shared server or lost draft");
+   check(log.every(op=>op==="status"),"drawer made unsolicited lifecycle calls: "+log);
+   check(!AssistantService.online&&AssistantService.draft==="keep this draft"&&!AssistantService.messages.count,"closing idle drawer started the router or lost draft");
    console.log("DISPLAY_PASS");Qt.quit();
   }
   stage++;tries=0;

@@ -1274,12 +1274,17 @@ def desktop_tool(name, args, speaker, url, model, entry):
     return {'error': f'Unknown tool: {name}'}
 
 
+def clock():
+    """The minute clock. It ends the system prompt: anything after it would be
+    processed again each minute, and hybrid models such as Qwen3.5 reuse no
+    cached prompt at all past a change that precedes their last checkpoint."""
+    return f'It is {datetime.datetime.now():%A, %d %B %Y, %H:%M}.'
+
+
 def instructions(behavior):
     name = settings().get('name') or 'Pip'
     name = name.strip()[:24] if isinstance(name, str) and name.strip() else 'Pip'
-    now = datetime.datetime.now()
     text = behavior['persona'].format(name=name)
-    text += f'\n\nIt is {now:%A, %d %B %Y, %H:%M}.'
     text += (
         '\n\nUse search_spaces for questions about the media library. Keep the '
         "user's filters, and summarize recommendations in the reply. If asked "
@@ -1409,6 +1414,7 @@ def converse(url, behavior, question, attachments, request):
             delegate=delegate,
             approve=approve,
             downloaded_only=True,
+            system_tail=clock(),
         )
     finally:
         assistant.emit = original
@@ -1518,7 +1524,12 @@ def main():
         if op == 'warm':
             warm()
         elif op == 'models':
-            report_models(assistant.catalogue(connect(True)))
+            # Opening the menu never starts llama.cpp; a stopped router's
+            # last listing stands in.
+            url = connect(False)
+            report_models(
+                assistant.catalogue(url) if url else assistant.cached_catalogue()
+            )
         elif op == 'say':
             text = str(request.get('text', ''))[:6000]
             if not clean(text):

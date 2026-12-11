@@ -11,6 +11,8 @@ Singleton {
     property bool installed: true
     property bool checked: false
     property bool serviceAvailable: true
+    // Download and delete start a stopped router; it stops itself once idle.
+    readonly property bool startable: online || (installed && serviceAvailable)
     property string serverState: "inactive"
     property string url: "http://127.0.0.1:9931"
     property var models: []
@@ -180,12 +182,6 @@ Singleton {
                 reload: true
             });
     }
-    function connect(): void {
-        if (!busy)
-            request({
-                op: "connect"
-            });
-    }
     function request(value): bool {
         if (control.running) {
             if (value.op === "status" || queuedRequest)
@@ -211,7 +207,7 @@ Singleton {
         });
     }
     function downloadModel(value: string): void {
-        if (!online || busy || !models.some(row => row.id === value))
+        if (!startable || busy || !models.some(row => row.id === value))
             return;
         if (request({
             op: "download",
@@ -239,7 +235,7 @@ Singleton {
         const entry = models.find(row => row.id === value);
         const target = entry?.target || value;
         const model = loaded.find(row => row.id === target);
-        return online && !busy && !!entry?.downloaded && !model?.busy && model?.state !== "loading" && !downloads.some(job => job.model_name === target && job.running);
+        return startable && !busy && !!entry?.downloaded && !model?.busy && model?.state !== "loading" && !downloads.some(job => job.model_name === target && job.running);
     }
     function deleteModel(value: string): void {
         if (canDeleteModel(value))
