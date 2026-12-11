@@ -4,12 +4,16 @@ import contextlib
 import http.server
 import io
 import json
+import math
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
+from collections import namedtuple
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,10 +23,496 @@ sys.path.insert(0, str(support.DESKTOP / 'drawers/assistant'))
 backend = support.load(
     'desktop_assistant', support.DESKTOP / 'drawers/assistant/backend.py'
 )
+# Nothing in these tests, or in the modules importing this one, may write the
+# real catalogue cache; routed() gives each test its own as well.
+CATALOGUE_CACHE = tempfile.TemporaryDirectory()
+backend.catalogue_cache = lambda: Path(CATALOGUE_CACHE.name) / 'catalogue.json'
+
+# GGUF metadata, which the router reports once a model's files are complete.
+TRAINED_CONTEXT = 262144
 
 
-def model(name='local', **values):
-    return dict(id=name, downloaded=True, labels=['chat'], recipe='llamacpp', **values)
+def preset(
+    name='local',
+    tags=('chat',),
+    state='unloaded',
+    downloaded=True,
+    repository=None,
+    context=32768,
+):
+    """A router entry from the desktop's models.ini."""
+    if repository is None:
+        repository = f'fixture/{name}-GGUF:Q4_K_M'
+    args = ['/usr/bin/llama-server', '--host', '127.0.0.1', '--port', '41001']
+    args += ['--alias', name, '--offline', '--sleep-idle-seconds', '600']
+    if repository:
+        args += ['--hf-repo', repository]
+    if context:
+        args += ['--ctx-size', str(context)]
+    devices = [
+        dict(name='ROCm0', model=400_000_000, context=1_000_000, compute=0),
+        dict(name='CPU', model=100_000_000, context=0, compute=0),
+    ]
+    return dict(
+        id=name,
+        object='model',
+        owned_by='llamacpp',
+        created=1,
+        source='preset',
+        tags=list(tags),
+        status=dict(value=state, args=args, preset=f'[{name}]\nhf-repo = {repository}'),
+        context_length=TRAINED_CONTEXT if downloaded else None,
+        memory=dict(
+            min=dict(n_ctx=4096, devices=devices),
+            max=dict(n_ctx=65536, devices=devices),
+        )
+        if downloaded
+        else None,
+        can_remove=False,
+    )
+
+
+def cached(identifier, state='unloaded'):
+    """A Hugging Face cache entry, or a download listed under its reference."""
+    complete = state not in ('downloading', 'incomplete')
+    return dict(
+        id=identifier,
+        object='model',
+        owned_by='llamacpp',
+        created=1,
+        source='cache',
+        tags=[],
+        status=dict(value=state, args=['/usr/bin/llama-server', '-hf', identifier]),
+        context_length=TRAINED_CONTEXT if complete else None,
+        memory=None,
+        can_remove=True,
+    )
+
+
+def option(row, flag):
+    args = row['status'].get('args') or []
+    return next((args[i + 1] for i in range(len(args) - 1) if args[i] == flag), '')
+
+
+def same_reference(wanted, identifier):
+    """A reference without a tag names the repository's default files."""
+    repo, _, tag = wanted.casefold().partition(':')
+    other, _, other_tag = identifier.casefold().partition(':')
+    return repo == other and (not tag or tag == other_tag)
+
+
+Seen = namedtuple('Seen', 'method path query body authorization')
+
+
+class FakeRouter:
+    """A loopback llama.cpp router (1.1.1 routes) that records every request.
+
+    Downloads finish after `download_polls` listings (never when None), or end
+    incomplete when `failing`. A router built with listening=False has its port
+    bound but refuses connections until listen(), like a starting service.
+    """
+
+    def __init__(self, *rows, listening=True, key='', download_polls=None):
+        self.rows = json.loads(json.dumps(rows))
+        self.key = key
+        self.download_polls = download_polls
+        self.failing = False
+        self.seen = []
+        self.replies = []
+        self.completions = []
+        self.busy = {}
+        self.progress = {}
+        self.n_ctx = {}
+        self.woken = []
+        self.stale = set()
+        self.polls = {}
+        self.hold = 5.0
+        self.lock = threading.RLock()
+        self.closing = threading.Event()
+        router = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def answer(self):
+                router.answer(self)
+
+            do_GET = do_POST = do_DELETE = answer
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(
+            ('127.0.0.1', 0), Handler, bind_and_activate=False
+        )
+        self.server.server_bind()
+        self.port = self.server.server_address[1]
+        self.url = f'http://127.0.0.1:{self.port}'
+        self.thread = None
+        if listening:
+            self.listen()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def listen(self):
+        if self.thread:
+            return
+        self.server.server_activate()
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs=dict(poll_interval=0.05)
+        )
+        self.thread.daemon = True
+        self.thread.start()
+
+    def close(self):
+        self.closing.set()
+        if self.thread:
+            self.server.shutdown()
+            self.thread = None
+        self.server.server_close()
+
+    def row(self, identifier):
+        return next((row for row in self.rows if row['id'] == identifier), None)
+
+    def requests(self, method, path):
+        return [
+            seen for seen in self.seen if (seen.method, seen.path) == (method, path)
+        ]
+
+    def writes(self):
+        """State-changing requests in order, with their target."""
+        return [
+            (seen.method, seen.path, seen.body or seen.query)
+            for seen in self.seen
+            if seen.method != 'GET'
+        ]
+
+    @staticmethod
+    def send(handler, body, status=200, content_type='application/json'):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        handler.send_response(status)
+        handler.send_header('Content-Type', content_type)
+        handler.send_header('Content-Length', str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+
+    @staticmethod
+    def error(status, message, kind='invalid_request_error'):
+        return dict(
+            status=status,
+            body=dict(error=dict(code=status, message=message, type=kind)),
+        )
+
+    def finish(self, identifier):
+        row = self.row(identifier)
+        if self.failing:
+            row['status']['value'] = 'incomplete'
+            return
+        # The router lists finished files under the preset that names them.
+        self.rows.remove(row)
+        for other in self.rows:
+            if other['source'] == 'preset' and same_reference(
+                option(other, '--hf-repo'), identifier
+            ):
+                other.update(context_length=TRAINED_CONTEXT, memory=preset()['memory'])
+                self.stale.discard(other['id'])
+
+    def wake(self, row, query):
+        # Only autoload=false keeps the router from starting a stopped instance.
+        if query.get('autoload') != 'false' and row['status']['value'] in (
+            'unloaded',
+            'sleeping',
+        ):
+            row['status']['value'] = 'loading'
+            self.woken.append(row['id'])
+
+    def route(self, method, path, query, body):
+        if method == 'GET' and path == '/health':
+            return dict(body=dict(status='ok'))
+        if method == 'GET' and path == '/models':
+            if query.get('reload') == '1':
+                for row in self.rows:
+                    if row['id'] in self.stale:
+                        row.update(context_length=None, memory=None)
+                self.stale.clear()
+            for row in list(self.rows):
+                if row['status']['value'] != 'downloading':
+                    continue
+                self.polls[row['id']] = self.polls.get(row['id'], 0) + 1
+                if (
+                    self.download_polls is not None
+                    and self.polls[row['id']] >= self.download_polls
+                ):
+                    self.finish(row['id'])
+            return dict(body=dict(object='list', data=self.rows))
+        if method == 'POST' and path == '/models':
+            row = self.row(body['model'])
+            if row and row['status']['value'] == 'incomplete':
+                # An interrupted download resumes from its partial files.
+                row['status']['value'] = 'downloading'
+            elif row:
+                return self.error(400, 'model is already listed')
+            else:
+                self.rows.append(cached(body['model'], 'downloading'))
+            return dict(body=dict(success=True))
+        if method == 'POST' and path == '/models/unload':
+            row = self.row(body['model'])
+            if not row:
+                return self.error(404, 'model not found', 'not_found_error')
+            state = row['status']['value']
+            if state == 'downloading':
+                # Cancelling discards the partial files but keeps the entry.
+                row['status']['value'] = 'incomplete'
+            elif state in ('loading', 'loaded', 'sleeping'):
+                row['status']['value'] = 'unloaded'
+            else:
+                return self.error(400, 'model is not running')
+            return dict(body=dict(success=True))
+        if method == 'DELETE' and path == '/models':
+            identifier = query.get('model', '')
+            row = self.row(identifier)
+            if row and row['source'] == 'preset':
+                return self.error(400, 'model is not removable')
+            if row:
+                if row['status']['value'] == 'downloading':
+                    return self.error(400, 'model is downloading')
+                self.rows.remove(row)
+                return dict(body=dict(success=True))
+            owners = [
+                row
+                for row in self.rows
+                if row['source'] == 'preset'
+                and type(row['context_length']) is int
+                and row['id'] not in self.stale
+                and same_reference(option(row, '--hf-repo'), identifier)
+            ]
+            if not owners:
+                return self.error(404, 'model not found', 'not_found_error')
+            if any(
+                row['status']['value'] in ('loading', 'loaded', 'sleeping')
+                for row in owners
+            ):
+                return self.error(400, 'model is in use')
+            # Its presets keep describing the deleted files until a rescan.
+            self.stale.update(row['id'] for row in owners)
+            return dict(body=dict(success=True))
+        if method == 'GET' and path in ('/metrics', '/props'):
+            row = self.row(query.get('model', ''))
+            if not row:
+                return self.error(404, 'model not found', 'not_found_error')
+            self.wake(row, query)
+            if row['status']['value'] != 'loaded':
+                return self.error(400, 'model is not loaded')
+            if path == '/props':
+                size = self.n_ctx.get(row['id']) or int(
+                    option(row, '--ctx-size') or 4096
+                )
+                return dict(
+                    body=dict(
+                        default_generation_settings=dict(n_ctx=size, params={}),
+                        total_slots=1,
+                        model_alias=row['id'],
+                    )
+                )
+            processing, deferred = self.busy.get(row['id'], (0, 0))
+            text = (
+                '# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.\n'
+                '# TYPE llamacpp:prompt_tokens_total counter\n'
+                'llamacpp:prompt_tokens_total 120\n'
+                '# HELP llamacpp:requests_processing Number of requests processing.\n'
+                '# TYPE llamacpp:requests_processing gauge\n'
+                f'llamacpp:requests_processing {processing}\n'
+                '# HELP llamacpp:requests_deferred Number of requests deferred.\n'
+                '# TYPE llamacpp:requests_deferred gauge\n'
+                f'llamacpp:requests_deferred {deferred}\n'
+            )
+            return dict(body=text.encode(), content_type='text/plain; version=0.0.4')
+        if method == 'POST' and path == '/apply-template':
+            rendered = dict(messages=body['messages'], tools=body.get('tools'))
+            return dict(body=dict(prompt=json.dumps(rendered)))
+        if method == 'POST' and path == '/tokenize':
+            count = math.ceil(len(body['content']) / 4) + bool(body.get('add_special'))
+            return dict(body=dict(tokens=list(range(count))))
+        if method == 'POST' and path == '/v1/chat/completions':
+            self.completions.append(body)
+            row = self.row(body.get('model'))
+            if not row:
+                return self.error(400, 'model not found')
+            if type(row['context_length']) is not int or row['id'] in self.stale:
+                # Presets load offline: missing files fail instead of downloading.
+                return self.error(
+                    500, 'failed to load model: files are missing', 'server_error'
+                )
+            if not self.replies:
+                return self.error(500, 'no scripted reply', 'server_error')
+            return dict(reply=self.replies.pop(0))
+        return self.error(404, 'File Not Found', 'not_found_error')
+
+    def answer(self, handler):
+        raw = handler.rfile.read(int(handler.headers.get('Content-Length') or 0))
+        parts = urllib.parse.urlsplit(handler.path)
+        query = dict(urllib.parse.parse_qsl(parts.query))
+        body = json.loads(raw) if raw else None
+        authorization = handler.headers.get('Authorization')
+        with self.lock:
+            self.seen.append(
+                Seen(handler.command, parts.path, query, body, authorization)
+            )
+            if (
+                self.key
+                and parts.path != '/health'
+                and authorization != 'Bearer ' + self.key
+            ):
+                response = self.error(401, 'Invalid API Key', 'authentication_error')
+            elif (handler.command, parts.path) == ('GET', '/models/sse'):
+                response = dict(events=self.events())
+            else:
+                response = self.route(handler.command, parts.path, query, body)
+        if 'events' in response:
+            return self.stream(handler, response['events'])
+        reply = response.get('reply')
+        if callable(reply):
+            return reply(handler)
+        if isinstance(reply, bytes):
+            return self.send(handler, reply, content_type='text/event-stream')
+        if isinstance(reply, dict):
+            response = reply
+        self.send(
+            handler,
+            response['body'],
+            response.get('status', 200),
+            response.get('content_type', 'application/json'),
+        )
+
+    def events(self):
+        """Download progress, as the router streams it from /models/sse."""
+        events = [dict(model='other', event='status', data=dict(value='loaded'))]
+        for identifier, files in self.progress.items():
+            row = self.row(identifier)
+            if row and row['status']['value'] == 'downloading':
+                events.append(
+                    dict(
+                        model=identifier,
+                        event='download_progress',
+                        data=dict(
+                            progress={
+                                url: dict(done=done, total=total)
+                                for url, (done, total) in files.items()
+                            }
+                        ),
+                    )
+                )
+        return events
+
+    def stream(self, handler, events):
+        handler.send_response(200)
+        handler.send_header('Content-Type', 'text/event-stream')
+        handler.send_header('Cache-Control', 'no-cache')
+        handler.end_headers()
+        handler.close_connection = True
+        handler.wfile.write(b': connected\n\n')
+        for event in events:
+            handler.wfile.write(b'data: ' + json.dumps(event).encode() + b'\n\n')
+        handler.wfile.flush()
+        # Like the router, keep the stream open; clients decide when to stop.
+        self.closing.wait(self.hold)
+
+
+class FakeSystemd:
+    """Stands in for backend.run(): systemctl for the user's llama-server unit.
+
+    A started unit begins listening once `delay` more status checks have seen
+    it activating, as Type=simple reports started before its listener is ready.
+    """
+
+    SHOW = ['-p', 'LoadState', '-p', 'ActiveState']
+
+    def __init__(
+        self,
+        router=None,
+        *,
+        load='loaded',
+        active='active',
+        delay=0,
+        error='',
+        socket='inactive',
+    ):
+        self.router, self.load, self.active = router, load, active
+        # llama-server-proxy.socket: when it listens, connecting starts the unit.
+        self.socket = socket
+        self.delay, self.error = delay, error
+        self.calls, self.timeouts = [], []
+        self.pending = delay if active == 'activating' else None
+
+    def __call__(self, args, timeout=5):
+        self.calls.append(list(args))
+        self.timeouts.append(timeout)
+        if args == ['systemctl', '--user', 'is-active', 'llama-server-proxy.socket']:
+            return subprocess.CompletedProcess(
+                args, 0 if self.socket == 'active' else 3, self.socket + '\n', ''
+            )
+        if args[:2] != ['systemctl', '--user'] or args[3] != 'llama-server.service':
+            raise AssertionError(f'unexpected command {args}')
+        verb = args[2]
+        if verb == 'show' and args[4:] == self.SHOW:
+            if self.pending is not None:
+                self.pending -= 1
+                if self.pending <= 0:
+                    self.pending = None
+                    self.active = 'active'
+                    self.router.listen()
+            return subprocess.CompletedProcess(
+                args, 0, f'LoadState={self.load}\nActiveState={self.active}\n', ''
+            )
+        if verb == 'start' and len(args) == 4:
+            if self.error:
+                return subprocess.CompletedProcess(args, 1, '', self.error + '\n')
+            self.active = 'activating'
+            self.pending = self.delay
+            if not self.delay:
+                self.pending = None
+                self.active = 'active'
+                self.router.listen()
+            return subprocess.CompletedProcess(args, 0, '', '')
+        if verb == 'stop' and len(args) == 4:
+            self.active = 'inactive'
+            self.router.close()
+            return subprocess.CompletedProcess(args, 0, '', '')
+        raise AssertionError(f'unexpected command {args}')
+
+    def verbs(self):
+        return [args[2] for args in self.calls]
+
+
+@contextlib.contextmanager
+def routed(router, systemd=None, **settings):
+    """Point the backend at a fake router, with a fake systemctl for its unit."""
+    systemd = systemd or FakeSystemd(router)
+    values = dict(LLAMA_ARG_PORT=str(router.port), **settings)
+    with (
+        tempfile.TemporaryDirectory() as cache,
+        patch.object(
+            backend, 'catalogue_cache', return_value=Path(cache) / 'catalogue.json'
+        ),
+        patch.dict(os.environ),
+        patch.object(backend, 'settings', return_value=values),
+        patch.object(backend, 'run', side_effect=systemd),
+    ):
+        os.environ.pop('LLAMA_API_KEY', None)
+        yield systemd
+
+
+@contextlib.contextmanager
+def serving(*rows, replies=(), **options):
+    """A listening fake router that the backend is configured to use."""
+    with FakeRouter(*rows, **options) as router, routed(router) as systemd:
+        router.replies = list(replies)
+        router.systemd = systemd
+        yield router
 
 
 @contextlib.contextmanager
@@ -72,6 +562,15 @@ def event_stream(chunks):
     )
 
 
+def answer(text='Done.', finish='stop'):
+    return event_stream(
+        [{'choices': [{'delta': {'content': text}, 'finish_reason': finish}]}]
+    ).getvalue()
+
+
+DONE = b'data: [DONE]\n\n'
+
+
 class AssistantBackendTests(unittest.TestCase):
     def test_tool_call_deltas_are_reassembled_approved_executed_and_returned(self):
         first = event_stream(
@@ -112,39 +611,16 @@ class AssistantBackendTests(unittest.TestCase):
                     ]
                 },
             ]
-        )
-        final = event_stream(
-            [
-                {
-                    'choices': [
-                        {
-                            'delta': {'content': 'The command returned agent-ok.'},
-                            'finish_reason': 'stop',
-                        }
-                    ]
-                },
-            ]
-        )
-        replies, requests = [], []
-
-        def request(url, payload=None, **_kwargs):
-            requests.append(json.loads(json.dumps(payload)))
-            return first if len(requests) == 1 else final
-
+        ).getvalue()
+        replies = []
         decision = (
             json.dumps({'type': 'approval', 'id': 'call-1', 'approved': True}) + '\n'
         )
         with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(
-                backend,
-                'get_json',
-                return_value=dict(
-                    data=[model() | dict(labels=['chat', 'tool-calling'])]
-                ),
-            ),
-            patch.object(backend, 'request', side_effect=request),
+            serving(
+                preset(tags=('chat', 'tools')),
+                replies=[first, answer('The command returned agent-ok.')],
+            ) as router,
             patch.object(backend, 'emit', side_effect=replies.append),
             patch.object(
                 backend.uuid, 'uuid4', return_value=json.loads(decision)['id']
@@ -163,6 +639,7 @@ class AssistantBackendTests(unittest.TestCase):
                 )
             )
 
+        requests = router.completions
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[0]['tool_choice'], 'auto')
         self.assertTrue(
@@ -215,42 +692,17 @@ class AssistantBackendTests(unittest.TestCase):
                         ]
                     }
                 ]
-            )
-            final = event_stream(
-                [
-                    {
-                        'choices': [
-                            {
-                                'delta': {'content': 'I left the file unchanged.'},
-                                'finish_reason': 'stop',
-                            }
-                        ]
-                    }
-                ]
-            )
-            replies, requests = [], []
-
-            def request(url, payload=None, **_kwargs):
-                requests.append(json.loads(json.dumps(payload)))
-                return first if len(requests) == 1 else final
-
+            ).getvalue()
+            replies = []
             decision = (
                 json.dumps({'type': 'approval', 'id': 'write-1', 'approved': False})
                 + '\n'
             )
             with (
-                patch.object(backend, 'service', return_value=('user', {})),
-                patch.object(
-                    backend, 'server_url', return_value='http://localhost:13305'
-                ),
-                patch.object(
-                    backend,
-                    'get_json',
-                    return_value=dict(
-                        data=[model() | dict(labels=['chat', 'tool-calling'])]
-                    ),
-                ),
-                patch.object(backend, 'request', side_effect=request),
+                serving(
+                    preset(tags=('chat', 'tools')),
+                    replies=[first, answer('I left the file unchanged.')],
+                ) as router,
                 patch.object(backend, 'emit', side_effect=replies.append),
                 patch.object(
                     backend.uuid, 'uuid4', return_value=json.loads(decision)['id']
@@ -276,7 +728,7 @@ class AssistantBackendTests(unittest.TestCase):
                 if row.get('type') == 'tool' and row['activity']['state'] == 'rejected'
             ]
             self.assertEqual(len(rejected), 1)
-            self.assertIn('rejected', requests[1]['messages'][-1]['content'])
+            self.assertIn('rejected', router.completions[1]['messages'][-1]['content'])
 
     def test_invalid_tool_arguments_fail_visibly_without_running_a_command(self):
         first = event_stream(
@@ -302,36 +754,13 @@ class AssistantBackendTests(unittest.TestCase):
                     ]
                 }
             ]
-        )
-        final = event_stream(
-            [
-                {
-                    'choices': [
-                        {
-                            'delta': {'content': 'That call was malformed.'},
-                            'finish_reason': 'stop',
-                        }
-                    ]
-                }
-            ]
-        )
-        replies, requests = [], []
-
-        def request(url, payload=None, **_kwargs):
-            requests.append(json.loads(json.dumps(payload)))
-            return first if len(requests) == 1 else final
-
+        ).getvalue()
+        replies = []
         with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(
-                backend,
-                'get_json',
-                return_value=dict(
-                    data=[model() | dict(labels=['chat', 'tool-calling'])]
-                ),
-            ),
-            patch.object(backend, 'request', side_effect=request),
+            serving(
+                preset(tags=('chat', 'tools')),
+                replies=[first, answer('That call was malformed.')],
+            ) as router,
             patch.object(backend, 'emit', side_effect=replies.append),
             patch.object(backend, 'execute_tool') as execute,
         ):
@@ -346,7 +775,7 @@ class AssistantBackendTests(unittest.TestCase):
             [row['activity']['state'] for row in replies if row.get('type') == 'tool'],
             ['failed'],
         )
-        self.assertIn('error', requests[1]['messages'][-1]['content'])
+        self.assertIn('error', router.completions[1]['messages'][-1]['content'])
 
     def test_symlink_loop_in_a_tool_path_is_returned_as_a_tool_error(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -372,23 +801,9 @@ class AssistantBackendTests(unittest.TestCase):
             self.assertEqual(replies[-1]['activity']['state'], 'failed')
 
     def test_non_tool_model_keeps_ordinary_chat_without_tool_fields(self):
-        sent, replies = self.chat(
-            event_stream(
-                [
-                    {
-                        'choices': [
-                            {
-                                'delta': {'content': 'ordinary answer'},
-                                'finish_reason': 'stop',
-                            }
-                        ]
-                    }
-                ]
-            ).getvalue(),
-            _labels=['chat'],
-        )
-        self.assertNotIn('tools', sent[0][1])
-        self.assertNotIn('tool_choice', sent[0][1])
+        sent, replies = self.chat(answer('ordinary answer'), tags=('chat',))
+        self.assertNotIn('tools', sent[0])
+        self.assertNotIn('tool_choice', sent[0])
         self.assertEqual(replies[-1], {'type': 'done', 'limited': False})
 
     def test_follow_up_reuses_tool_context_only_for_a_compatible_model(self):
@@ -423,38 +838,10 @@ class AssistantBackendTests(unittest.TestCase):
             },
             {'role': 'user', 'content': 'Which device name did you see?'},
         ]
-        captured, replies = [], []
-
-        def request(url, payload=None, **_kwargs):
-            captured.append(json.loads(json.dumps(payload)))
-            return event_stream(
-                [
-                    {
-                        'choices': [
-                            {'delta': {'content': 'nvme0n1'}, 'finish_reason': 'stop'}
-                        ]
-                    }
-                ]
-            )
-
-        for labels in (['chat', 'tool-calling'], ['chat']):
-            captured.clear()
-            with (
-                patch.object(backend, 'service', return_value=('user', {})),
-                patch.object(
-                    backend, 'server_url', return_value='http://localhost:13305'
-                ),
-                patch.object(
-                    backend,
-                    'get_json',
-                    return_value=dict(data=[model() | dict(labels=labels)]),
-                ),
-                patch.object(backend, 'request', side_effect=request),
-                patch.object(backend, 'emit', side_effect=replies.append),
-            ):
-                backend.chat(dict(model='local', messages=messages))
-            sent_messages = captured[0]['messages']
-            if 'tool-calling' in labels:
+        for tags in (('chat', 'tools'), ('chat',)):
+            sent, _ = self.chat(answer('nvme0n1'), tags=tags, messages=messages)
+            sent_messages = sent[0]['messages']
+            if 'tools' in tags:
                 self.assertEqual(
                     [row['role'] for row in sent_messages[1:]],
                     ['user', 'assistant', 'tool', 'assistant', 'user'],
@@ -465,7 +852,7 @@ class AssistantBackendTests(unittest.TestCase):
                     [row['role'] for row in sent_messages[1:]],
                     ['user', 'assistant', 'user'],
                 )
-                self.assertNotIn('tools', captured[0])
+                self.assertNotIn('tools', sent[0])
 
     def test_cancellation_during_approval_marks_the_call_cancelled(self):
         first = event_stream(
@@ -491,19 +878,10 @@ class AssistantBackendTests(unittest.TestCase):
                     ]
                 }
             ]
-        )
+        ).getvalue()
         replies = []
         with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(
-                backend,
-                'get_json',
-                return_value=dict(
-                    data=[model() | dict(labels=['chat', 'tool-calling'])]
-                ),
-            ),
-            patch.object(backend, 'request', return_value=first),
+            serving(preset(tags=('chat', 'tools')), replies=[first]),
             patch.object(backend, 'emit', side_effect=replies.append),
             patch.object(backend, 'wait_for_approval', side_effect=backend.Cancelled()),
         ):
@@ -619,168 +997,37 @@ class AssistantBackendTests(unittest.TestCase):
                     backend.write_file(snapshot)
             self.assertEqual(target.read_text(), 'another process created this')
 
-    def test_plain_chat_and_alias_use_only_the_reply_length_instruction(self):
-        sent, _ = self.chat(b'data: [DONE]\n\n', _model='daily', length='balanced')
-        self.assertEqual(sent[0][1]['model'], 'daily')
+    def test_plain_chat_uses_only_the_reply_length_instruction(self):
+        sent, _ = self.chat(DONE, name='daily', length='balanced')
+        self.assertEqual(sent[0]['model'], 'daily')
         self.assertEqual(
-            sent[0][1]['messages'][0],
+            sent[0]['messages'][0],
             dict(role='system', content=backend.LENGTHS['balanced']),
         )
 
-    def test_alias_metadata_matches_concrete_models_and_excludes_cloud_targets(self):
-        rows = [
-            model(),
-            model('daily'),
-            model('chain'),
-            model('remote') | dict(recipe='cloud'),
-        ]
-        catalogue = backend.chat_models(
-            dict(data=rows),
-            aliases=dict(daily='builtin.local', chain='daily', remote='cloud.model'),
-        )
-        self.assertEqual([row['id'] for row in catalogue], ['chain', 'daily', 'local'])
-        self.assertEqual([row['target'] for row in catalogue], ['local'] * 3)
-        self.assertTrue(catalogue[0]['alias'])
-        self.assertFalse(catalogue[-1]['alias'])
-
-    def test_unavailable_alias_metadata_does_not_block_public_model_listing(self):
-        with patch.object(
-            backend,
-            'get_json',
-            side_effect=backend.urllib.error.HTTPError(
-                'local', 403, 'Forbidden', {}, None
-            ),
-        ):
-            self.assertEqual(backend.model_aliases('http://localhost:13305'), {})
-
-    def test_only_downloaded_local_chat_models_are_offered(self):
-        rows = [
-            model(),
-            model('code'),
-            model('cloud') | dict(recipe='cloud'),
-            model('router') | dict(recipe='collection.router'),
-            model('missing') | dict(downloaded=False),
-            model('embed') | dict(labels=['embeddings']),
-            model('audio') | dict(labels=['transcription']),
-        ]
-        self.assertEqual(
-            [row['id'] for row in backend.chat_models(dict(data=rows))],
-            ['code', 'local'],
-        )
-
-    def test_running_system_service_wins_over_disabled_user_service(self):
-        with patch.object(
-            backend,
-            'unit_state',
-            side_effect=[
-                dict(LoadState='loaded', ActiveState='inactive'),
-                dict(LoadState='loaded', ActiveState='active'),
-            ],
-        ):
-            self.assertEqual(backend.service()[0], 'system')
-
-    def test_explicit_start_uses_user_unit_without_enabling_it(self):
-        with (
-            patch.object(
-                backend, 'service', return_value=('user', dict(ActiveState='inactive'))
-            ),
-            patch.object(
-                backend, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')
-            ) as run,
-            patch.object(
-                backend, 'status', return_value=dict(online=True, state='active')
-            ),
-        ):
-            self.assertTrue(backend.control('start')['online'])
-        run.assert_called_once_with(
-            ['systemctl', '--user', 'start', 'lemond.service'], timeout=45
-        )
-
-    def test_stop_uses_the_running_service_scope(self):
-        with (
-            patch.object(
-                backend, 'service', return_value=('system', dict(ActiveState='active'))
-            ),
-            patch.object(
-                backend, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')
-            ) as run,
-            patch.object(backend, 'status', return_value=dict(online=False)),
-        ):
-            self.assertFalse(backend.control('stop')['online'])
-        run.assert_called_once_with(['systemctl', 'stop', 'lemond.service'], timeout=45)
-
-    def test_user_port_is_read_without_honoring_a_remote_host(self):
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.dict(os.environ, XDG_CONFIG_HOME=directory),
-        ):
-            config = Path(directory) / 'lemonade'
-            config.mkdir()
-            (config / 'config.json').write_text(
-                json.dumps(dict(port=12345, host='remote.example'))
-            )
-            self.assertEqual(backend.server_url('user'), 'http://localhost:12345')
-
-    def test_unreadable_or_damaged_server_settings_fall_back_to_the_default_port(self):
-        # The system instance keeps its settings in a directory private to its user.
-        with patch.object(Path, 'read_text', side_effect=PermissionError):
-            self.assertEqual(backend.server_url('system'), 'http://localhost:13305')
-        self.assertEqual(
-            backend.config_dir('system'), Path('/var/lib/lemonade/.config/lemonade')
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / 'config.json'
-            with patch.object(backend, 'config_dir', return_value=Path(directory)):
-                for content in ('{broken', '[]', '{}'):
-                    config.write_text(content)
-                    self.assertEqual(
-                        backend.server_url('user'), 'http://localhost:13305'
-                    )
-                for port in ('"80"', '70000', '0', 'true'):
-                    config.write_text('{"port": %s}' % port)
-                    with self.assertRaisesRegex(ValueError, 'port'):
-                        backend.server_url('user')
-
-    def test_api_keys_come_from_the_environment_then_the_user_unit_file(self):
-        def respond(handler):
-            reply(handler, {})
-
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.dict(os.environ, XDG_CONFIG_HOME=directory),
-            loopback(respond) as (url, seen),
-        ):
-            for name in ('LEMONADE_API_KEY', 'LEMONADE_ADMIN_API_KEY'):
-                os.environ.pop(name, None)
-            (Path(directory) / 'lemonade').mkdir()
-            (Path(directory) / 'lemonade/lemond.conf').write_text(
-                '# optional keys\nHF_TOKEN=unrelated\n'
-                'LEMONADE_API_KEY="file key"\nLEMONADE_ADMIN_API_KEY=admin\n'
-            )
-            with patch.object(backend, 'SCOPE', 'user'):
-                backend.get_json(url + '/v1/health')
-                backend.get_json(url + '/internal/aliases')
-                with patch.dict(os.environ, LEMONADE_API_KEY='shell'):
-                    backend.get_json(url + '/v1/models')
-            # /etc/default/lemond is root-only; never borrow the user's file.
-            with patch.object(backend, 'SCOPE', 'system'):
-                backend.get_json(url + '/v1/downloads')
-        self.assertEqual(
-            seen,
-            [
-                ('/v1/health', 'Bearer file key'),
-                ('/internal/aliases', 'Bearer admin'),
-                ('/v1/models', 'Bearer shell'),
-                ('/v1/downloads', None),
-            ],
-        )
+    def test_system_tail_ends_the_system_message(self):
+        for tags in (('chat', 'tools'), ('chat',)):
+            with (
+                serving(preset('local', tags), replies=[DONE]) as router,
+                patch.object(backend, 'emit'),
+            ):
+                backend.chat(
+                    dict(model='local', messages=[dict(role='user', content='hi')]),
+                    instructions='Be brief.',
+                    tools=[],
+                    system_tail='It is noon.',
+                )
+            system = router.completions[0]['messages'][0]['content']
+            self.assertTrue(system.startswith('Be brief.'))
+            self.assertTrue(system.endswith('\n\nIt is noon.'))
+            self.assertEqual('Current local date' in system, 'tools' in tags)
 
     def test_requests_bypass_proxies_and_never_follow_redirects(self):
         def respond(handler):
-            if handler.path == '/v1/health':
+            if handler.path == '/health':
                 reply(handler, dict(status='ok'))
             else:
-                reply(handler, {}, 302, Location='/v1/health')
+                reply(handler, {}, 302, Location='/health')
 
         with (
             loopback(respond) as (url, seen),
@@ -791,33 +1038,31 @@ class AssistantBackendTests(unittest.TestCase):
                 no_proxy='',
                 NO_PROXY='',
             ),
+            patch.object(backend, 'settings', return_value={}),
         ):
-            self.assertEqual(backend.get_json(url + '/v1/health'), dict(status='ok'))
+            os.environ.pop('LLAMA_API_KEY', None)
+            self.assertEqual(backend.get_json(url + '/health'), dict(status='ok'))
             with self.assertRaises(backend.urllib.error.HTTPError) as caught:
                 backend.get_json(url + '/moved')
             caught.exception.close()
-        self.assertEqual([path for path, _ in seen], ['/v1/health', '/moved'])
+        self.assertEqual([path for path, _ in seen], ['/health', '/moved'])
 
     def test_a_stream_cut_by_the_server_keeps_its_text_and_reports_a_disconnect(self):
         event = b'data: {"choices":[{"delta":{"content":"partial \xe2\x9c\x93"}}]}\n\n'
 
-        def respond(handler):
-            if handler.path.startswith('/v1/models'):
-                return reply(handler, dict(data=[model()]))
+        def cut(handler):
             handler.send_response(200)
             handler.send_header('Content-Type', 'text/event-stream')
             handler.send_header('Transfer-Encoding', 'chunked')
             handler.end_headers()
             handler.wfile.write(b'%x\r\n%s\r\n' % (len(event), event))
             handler.wfile.flush()
-            # No terminating chunk: the backend process died mid-reply.
+            # No terminating chunk: the model instance died mid-reply.
             handler.close_connection = True
 
         replies = []
         with (
-            loopback(respond) as (url, _),
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value=url),
+            serving(preset(), replies=[cut]),
             patch.object(backend, 'emit', side_effect=replies.append),
         ):
             with self.assertRaisesRegex(ValueError, 'disconnected'):
@@ -835,10 +1080,7 @@ class AssistantBackendTests(unittest.TestCase):
             b'data: {"error":"backend crashed"}\n\n'
         )
         with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(backend, 'get_json', return_value=dict(data=[model()])),
-            patch.object(backend, 'request', return_value=io.BytesIO(stream)),
+            serving(preset(), replies=[stream]),
             patch.object(backend, 'emit', side_effect=replies.append),
             patch.object(backend.time, 'monotonic', return_value=0),
         ):
@@ -851,7 +1093,7 @@ class AssistantBackendTests(unittest.TestCase):
     def test_user_turns_left_by_a_failed_reply_are_sent_as_one_turn(self):
         note = dict(name='notes.txt', kind='text', text='Reference')
         sent, _ = self.chat(
-            b'data: [DONE]\n\n',
+            DONE,
             messages=[
                 dict(role='user', content='first'),
                 dict(role='user', content='second', attachments=[note]),
@@ -859,7 +1101,7 @@ class AssistantBackendTests(unittest.TestCase):
                 dict(role='user', content='third'),
             ],
         )
-        messages = sent[0][1]['messages'][1:]
+        messages = sent[0]['messages'][1:]
         self.assertEqual(
             [row['role'] for row in messages], ['user', 'assistant', 'user']
         )
@@ -869,110 +1111,55 @@ class AssistantBackendTests(unittest.TestCase):
         )
         self.assertEqual(messages[2]['content'], 'third')
 
-    def test_start_waits_for_a_unit_that_is_already_starting(self):
+    def chat(
+        self, *replies, tags=('chat', 'reasoning', 'vision'), name='local', **values
+    ):
+        """One turn against a fake router; returns its chat requests and events."""
+        emitted = []
         with (
-            patch.object(
-                backend,
-                'service',
-                return_value=('user', dict(ActiveState='activating')),
-            ),
-            patch.object(backend, 'run') as run,
-            patch.object(backend.time, 'sleep'),
-            patch.object(
-                backend,
-                'status',
-                side_effect=[dict(online=False, state='activating'), dict(online=True)],
-            ) as status,
-        ):
-            self.assertTrue(backend.control('start')['online'])
-        run.assert_not_called()
-        self.assertEqual(status.call_count, 2)
-
-    def test_status_names_a_foreign_listener_and_accepts_any_running_server(self):
-        def health(url):
-            if url.endswith('/health'):
-                return dict(models_generation=1)
-            return dict(data=[]) if '/models' in url else []
-
-        for answer, online in ((ValueError('not JSON'), False), (health, True)):
-            with (
-                self.subTest(online=online),
-                patch.object(backend, 'service', return_value=('', {})),
-                patch.object(
-                    backend, 'server_url', return_value='http://localhost:13305'
-                ),
-                patch.object(backend.shutil, 'which', return_value=None),
-                patch.object(backend, 'get_json', side_effect=answer),
-            ):
-                result = backend.status()
-            self.assertEqual(result['online'], online)
-            self.assertEqual(result['installed'], online)
-            self.assertEqual('Port 13305' in result['error'], not online)
-
-    def chat(self, stream, **values):
-        sent, replies = [], []
-        labels = values.pop('_labels', ['chat', 'reasoning', 'vision'])
-        identifier = values.pop('_model', 'local')
-        downloaded = values.pop('_downloaded', True)
-
-        def request(url, payload=None, **kwargs):
-            sent.append((url, payload))
-            return io.BytesIO(stream)
-
-        with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(
-                backend,
-                'get_json',
-                return_value=dict(
-                    data=[
-                        model(identifier) | dict(labels=labels, downloaded=downloaded)
-                    ]
-                ),
-            ),
-            patch.object(backend, 'request', side_effect=request),
-            patch.object(backend, 'emit', side_effect=replies.append),
+            serving(preset(name, tags), replies=replies) as router,
+            patch.object(backend, 'emit', side_effect=emitted.append),
         ):
             backend.chat(
                 dict(
-                    model=identifier,
+                    model=name,
                     **dict(messages=[dict(role='user', content='hello')]) | values,
                 )
             )
-        return sent, replies
+        return router.completions, emitted
 
-    def test_thinking_style_and_multimodal_messages_reach_lemonade(self):
+    def test_thinking_style_and_multimodal_messages_reach_the_router(self):
         document = dict(name='notes.txt', kind='text', text='Frozen reference')
         image = dict(
             name='image.png', kind='image', data='data:image/png;base64,aGVsbG8='
         )
         sent, _ = self.chat(
-            b'data: [DONE]\n\n',
+            DONE,
             thinking='off',
             style='precise',
             messages=[dict(role='user', content='Look', attachments=[document, image])],
         )
-        request = sent[0][1]
-        self.assertIs(request['enable_thinking'], False)
+        request = sent[0]
+        # llama.cpp's switch is a chat template argument, not a request field.
+        self.assertEqual(request['chat_template_kwargs'], dict(enable_thinking=False))
+        self.assertNotIn('enable_thinking', request)
         self.assertEqual(request['temperature'], 0.2)
         self.assertEqual(request['messages'][1]['content'][2]['type'], 'image_url')
         self.assertIn('Frozen reference', request['messages'][1]['content'][1]['text'])
-        sent, _ = self.chat(b'data: [DONE]\n\n')
-        self.assertNotIn('enable_thinking', sent[0][1])
-        self.assertNotIn('temperature', sent[0][1])
+        sent, _ = self.chat(DONE)
+        self.assertNotIn('chat_template_kwargs', sent[0])
+        self.assertNotIn('enable_thinking', sent[0])
+        self.assertNotIn('temperature', sent[0])
 
-    def test_thinking_override_does_not_require_a_reasoning_catalogue_label(self):
-        sent, _ = self.chat(
-            b'data: [DONE]\n\n', thinking='off', _labels=['chat', 'vision']
-        )
-        self.assertIs(sent[0][1]['enable_thinking'], False)
-        sent, _ = self.chat(b'data: [DONE]\n\n', thinking='on', _labels=['chat'])
-        self.assertIs(sent[0][1]['enable_thinking'], True)
+    def test_thinking_override_does_not_require_a_reasoning_tag(self):
+        sent, _ = self.chat(DONE, thinking='off', tags=('chat', 'vision'))
+        self.assertEqual(sent[0]['chat_template_kwargs'], dict(enable_thinking=False))
+        sent, _ = self.chat(DONE, thinking='on', tags=('chat',))
+        self.assertEqual(sent[0]['chat_template_kwargs'], dict(enable_thinking=True))
         with self.assertRaisesRegex(ValueError, 'vision'):
             self.chat(
-                b'data: [DONE]\n\n',
-                _labels=['chat'],
+                DONE,
+                tags=('chat',),
                 messages=[
                     dict(
                         role='user',
@@ -1009,176 +1196,19 @@ class AssistantBackendTests(unittest.TestCase):
         self.assertEqual(
             ''.join(row.get('reasoning', '') for row in replies), 'private thought'
         )
-        self.assertEqual(sent[0][1]['messages'][-1], dict(role='user', content='hello'))
-        self.assertEqual(sent[0][1]['messages'][0]['content'], backend.LENGTHS['brief'])
+        self.assertEqual(sent[0]['messages'][-1], dict(role='user', content='hello'))
+        self.assertEqual(sent[0]['messages'][0]['content'], backend.LENGTHS['brief'])
 
     def test_reply_verbosity_does_not_cap_the_combined_thinking_and_answer(self):
         for length in backend.LENGTHS:
             with self.subTest(length=length):
-                sent, _ = self.chat(b'data: [DONE]\n\n', length=length)
-                payload = sent[0][1]
+                sent, _ = self.chat(DONE, length=length)
+                payload = sent[0]
                 self.assertNotIn('max_tokens', payload)
                 self.assertNotIn('max_completion_tokens', payload)
                 self.assertEqual(
                     payload['messages'][0]['content'], backend.LENGTHS[length]
                 )
-
-    def test_first_message_uses_lemonade_native_download_and_load(self):
-        sent, _ = self.chat(b'data: [DONE]\n\n', _model='new', _downloaded=False)
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0][0], 'http://localhost:13305/v1/chat/completions')
-        self.assertEqual(sent[0][1]['model'], 'new')
-
-    def test_backend_choice_loads_or_reuses_the_model_and_respects_busy_state(self):
-        def exercise(
-            choice,
-            loaded=None,
-            reset=False,
-            installed=True,
-            recipe='llamacpp',
-            backend_state=None,
-        ):
-            calls = []
-
-            def get(url):
-                if '/models?' in url:
-                    return {'data': [model() | {'recipe': recipe}]}
-                if url.endswith('/system-info'):
-                    return {
-                        'recipes': {
-                            'llamacpp': {
-                                'backends': {
-                                    'rocm': {
-                                        'state': backend_state
-                                        or (
-                                            'installed' if installed else 'installable'
-                                        ),
-                                        'message': 'Backend update is required before use.'
-                                        if backend_state == 'update_required'
-                                        else '',
-                                        'action': 'lemonade backends install llamacpp:rocm',
-                                    },
-                                    'vulkan': {'state': 'installed'},
-                                }
-                            }
-                        }
-                    }
-                if url.endswith('/internal/aliases'):
-                    return {'aliases': []}
-                if url.endswith('/health'):
-                    return {'all_models_loaded': [loaded] if loaded else []}
-                raise AssertionError(url)
-
-            def request(url, payload=None, **kwargs):
-                calls.append((url, payload))
-                return io.BytesIO(
-                    b'{}' if url.endswith('/load') else b'data: [DONE]\n\n'
-                )
-
-            with (
-                patch.object(backend, 'service', return_value=('user', {})),
-                patch.object(
-                    backend, 'server_url', return_value='http://localhost:13305'
-                ),
-                patch.object(backend, 'get_json', side_effect=get),
-                patch.object(backend, 'request', side_effect=request),
-                patch.object(backend, 'emit'),
-                patch.object(backend.PromptBudget, 'refresh'),
-            ):
-                backend.chat(
-                    dict(
-                        model='local',
-                        backend=choice,
-                        reset_backend=reset,
-                        messages=[dict(role='user', content='hello')],
-                    )
-                )
-            return calls
-
-        loaded_vulkan = {
-            'model_name': 'local',
-            'recipe_options': {'llamacpp_backend': 'vulkan'},
-        }
-        calls = exercise('rocm', loaded_vulkan)
-        self.assertEqual(
-            calls[0][1], {'model_name': 'local', 'llamacpp_backend': 'rocm'}
-        )
-        self.assertTrue(calls[1][0].endswith('/chat/completions'))
-        loaded_rocm = {
-            'model_name': 'local',
-            'recipe_options': {'llamacpp_backend': 'rocm'},
-        }
-        self.assertEqual(len(exercise('rocm', loaded_rocm)), 1)
-        for state in ('update_available', 'update_required'):
-            with self.subTest(state=state):
-                calls = exercise('rocm', backend_state=state)
-                self.assertTrue(calls[0][0].endswith('/load'))
-                self.assertEqual(
-                    calls[0][1],
-                    {'model_name': 'local', 'llamacpp_backend': 'rocm'},
-                )
-                self.assertTrue(calls[1][0].endswith('/chat/completions'))
-        self.assertEqual(
-            exercise('auto', loaded_rocm, reset=True)[0][1], {'model_name': 'local'}
-        )
-        self.assertEqual(
-            len(exercise('auto', {'model_name': 'local', 'pinned': True}, reset=True)),
-            1,
-        )
-        self.assertEqual(len(exercise('auto')), 1)
-        self.assertEqual(len(exercise('rocm', recipe='flm')), 1)
-        with self.assertRaisesRegex(ValueError, 'not installed'):
-            exercise('rocm', installed=False)
-        with self.assertRaisesRegex(ValueError, 'in use or pinned'):
-            exercise('rocm', loaded_vulkan | {'pinned': True})
-
-    def test_backend_status_keeps_updatable_backends_and_explains_setup_failures(self):
-        info = {
-            'recipes': {
-                'llamacpp': {
-                    'backends': {
-                        'vulkan': {'state': 'installed'},
-                        'rocm': {'state': 'update_available'},
-                        'cuda': {'state': 'unsupported'},
-                        'cpu': {'state': 'installable'},
-                        'metal': {
-                            'state': 'update_required',
-                            'message': 'Backend update is required before use.',
-                            'action': 'lemonade backends install llamacpp:metal',
-                        },
-                        'halobox': {
-                            'state': 'action_required',
-                            'message': 'Container runtime unavailable.',
-                            'action': 'Install Podman.',
-                        },
-                    }
-                }
-            }
-        }
-
-        def get(url):
-            if url.endswith('/system-info'):
-                return info
-            if url.endswith('/health'):
-                return dict(models_generation=1)
-            if url.endswith('/internal/aliases'):
-                return dict(aliases=[])
-            if url.endswith('/downloads'):
-                return []
-            raise AssertionError(url)
-
-        with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost'),
-            patch.object(backend, 'get_json', side_effect=get),
-        ):
-            result = backend.status(1, {}, need_backends=True)
-        self.assertEqual(result['backends'], ['metal', 'rocm', 'vulkan'])
-        self.assertNotIn('metal', result['backendIssues'])
-        self.assertEqual(
-            result['backendIssues']['halobox'],
-            'halobox: Container runtime unavailable. Install Podman.',
-        )
 
     def test_incomplete_stream_and_server_errors_remain_failures(self):
         with self.assertRaisesRegex(ValueError, 'disconnected'):
@@ -1186,255 +1216,666 @@ class AssistantBackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'out of memory'):
             self.chat(b'data: {"error":{"message":"out of memory"}}\n\n')
 
-    def test_send_rejects_models_missing_from_the_catalogue_before_native_load(self):
-        with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(backend, 'get_json', return_value=dict(data=[])),
-            patch.object(backend, 'request') as request,
-        ):
-            with self.assertRaisesRegex(ValueError, 'unavailable'):
-                backend.chat(dict(model='missing'))
-        request.assert_not_called()
-
-    def test_catalogue_keeps_download_sizes_and_omits_cloud_models(self):
+    def test_send_refuses_entries_that_are_not_chat_presets(self):
         rows = [
-            model(),
-            model('missing', size=2.5) | dict(downloaded=False),
-            model('cloud') | dict(recipe='cloud'),
+            preset('kokoro', ('speech',), repository='ggml-org/Kokoro-82M-GGUF'),
+            cached('other/cached-GGUF:Q8_0'),
         ]
-        catalogue = backend.chat_models(dict(data=rows), catalogue=True)
-        self.assertEqual([row['id'] for row in catalogue], ['local', 'missing'])
-        self.assertEqual(catalogue[1]['size'], 2.5)
-        self.assertFalse(catalogue[1]['downloaded'])
-
-    def test_unchanged_catalogue_polls_health_aliases_and_downloads(self):
-        calls = []
-
-        def get(url):
-            calls.append(url)
-            if url.endswith('/health'):
-                return dict(
-                    models_generation=4,
-                    all_models_loaded=[
-                        dict(model_name='local', is_busy=True, pinned=False)
-                    ],
-                )
-            if url.endswith('/internal/aliases'):
-                return dict(aliases=[])
-            if url.endswith('/downloads'):
-                return [dict(type='model', model_name='local', status='paused')]
-            raise AssertionError(url)
-
-        with (
-            patch.object(
-                backend, 'service', return_value=('user', dict(ActiveState='active'))
-            ),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(backend, 'get_json', side_effect=get),
-        ):
-            result = backend.status(4, {})
-        self.assertNotIn('models', result)
-        self.assertTrue(result['loaded'][0]['busy'])
-        self.assertEqual(result['downloads'][0]['status'], 'paused')
-        self.assertEqual(len(calls), 3)
-
-    def test_alias_retarget_refreshes_catalogue_without_model_generation_change(self):
-        def get(url):
-            if url.endswith('/health'):
-                return dict(models_generation=4)
-            if url.endswith('/internal/aliases'):
-                return dict(aliases=[dict(alias='daily', target='code')])
-            if '/models?' in url:
-                return dict(data=[model('code'), model('daily')])
-            if url.endswith('/downloads'):
-                return []
-            raise AssertionError(url)
-
-        with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(backend, 'get_json', side_effect=get),
-        ):
-            result = backend.status(4, dict(daily='local'))
-        self.assertEqual(result['aliases'], dict(daily='code'))
-        self.assertEqual(result['models'][0]['id'], 'daily')
-        self.assertEqual(result['models'][0]['target'], 'code')
-
-    def test_connect_reuses_a_running_server(self):
-        with (
-            patch.object(
-                backend, 'status', return_value=dict(online=True, installed=True)
-            ),
-            patch.object(backend, 'run') as run,
-        ):
-            self.assertTrue(backend.control('connect')['online'])
-        run.assert_not_called()
-
-    def test_download_creates_a_server_owned_job_and_pause_uses_its_id(self):
-        with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(
-                backend,
-                'get_json',
-                return_value=dict(data=[model() | dict(downloaded=False)]),
-            ),
-            patch.object(
-                backend, 'request', side_effect=lambda *a, **kw: io.BytesIO(b'{}')
-            ) as request,
-            patch.object(backend, 'status', return_value=dict(online=True)),
-        ):
-            backend.control('download', dict(model='local'))
-            backend.control('pause', dict(model='local'))
-        self.assertEqual(
-            request.call_args_list[0].args,
-            (
-                'http://localhost:13305/v1/pull',
-                dict(model_name='local', stream=True, subscribe=False),
-            ),
-        )
-        self.assertEqual(
-            request.call_args_list[1].args,
-            (
-                'http://localhost:13305/v1/downloads/control',
-                dict(id='model:local', action='pause'),
-            ),
-        )
-
-    def test_unload_is_scoped_and_refuses_busy_or_pinned_models(self):
-        for flags in ({}, dict(is_busy=True), dict(pinned=True)):
+        for model in ('missing', 'kokoro', 'other/cached-GGUF:Q8_0'):
             with (
-                self.subTest(flags=flags),
-                patch.object(backend, 'service', return_value=('user', {})),
-                patch.object(
-                    backend, 'server_url', return_value='http://localhost:13305'
-                ),
-                patch.object(
-                    backend,
-                    'get_json',
-                    side_effect=[
-                        dict(data=[model()]),
-                        dict(aliases=[]),
-                        dict(all_models_loaded=[dict(model_name='local', **flags)]),
-                    ],
-                ),
-                patch.object(
-                    backend, 'request', return_value=io.BytesIO(b'{}')
-                ) as request,
-                patch.object(backend, 'status', return_value=dict(online=True)),
+                self.subTest(model=model),
+                serving(*rows) as router,
+                self.assertRaisesRegex(ValueError, 'unavailable'),
             ):
-                if flags:
-                    with self.assertRaisesRegex(ValueError, 'in use or pinned'):
-                        backend.control('unload', dict(model='local'))
-                    request.assert_not_called()
-                else:
-                    backend.control('unload', dict(model='local'))
-                    request.assert_called_once_with(
-                        'http://localhost:13305/v1/unload',
-                        dict(model_name='local'),
-                        timeout=30,
-                    )
-
-    def test_alias_controls_use_the_concrete_download_and_loaded_model(self):
-        for operation, downloaded in [
-            ('download', False),
-            ('pause', False),
-            ('unload', True),
-            ('delete', True),
-        ]:
-
-            def get(url):
-                if url.endswith('/internal/aliases'):
-                    return dict(aliases=[dict(alias='daily', target='builtin.local')])
-                if '/models?' in url:
-                    return dict(
-                        data=[
-                            model() | dict(downloaded=downloaded),
-                            model('daily') | dict(downloaded=downloaded),
-                        ]
-                    )
-                if url.endswith('/health'):
-                    return dict(all_models_loaded=[dict(model_name='local')])
-                if url.endswith('/downloads'):
-                    return []
-                raise AssertionError(url)
-
-            with (
-                self.subTest(operation=operation),
-                patch.object(backend, 'service', return_value=('user', {})),
-                patch.object(
-                    backend, 'server_url', return_value='http://localhost:13305'
-                ),
-                patch.object(backend, 'get_json', side_effect=get),
-                patch.object(
-                    backend, 'request', return_value=io.BytesIO(b'{}')
-                ) as request,
-                patch.object(backend, 'status', return_value=dict(online=True)),
-            ):
-                backend.control(operation, dict(model='daily'))
-            sent = request.call_args.args[1]
+                backend.chat(dict(model=model))
             self.assertEqual(
-                sent.get('model_name', sent.get('id')),
-                'model:local' if operation == 'pause' else 'local',
+                [(seen.method, seen.path) for seen in router.seen], [('GET', '/models')]
             )
 
-    def test_delete_rechecks_model_use_and_downloads_before_native_removal(self):
-        cases = [
-            ({}, [], True, ''),
-            (None, [], True, ''),
-            (dict(is_busy=True), [], True, 'in use or pinned'),
-            (dict(is_streaming=True), [], True, 'in use or pinned'),
-            (dict(pinned=True), [], True, 'in use or pinned'),
-            ({}, [dict(model_name='local', running=True)], True, 'downloading'),
-            ({}, [], False, 'not downloaded'),
+
+class RouterControlTests(unittest.TestCase):
+    """The backend's control of the llama.cpp router and its user unit."""
+
+    def test_chat_models_are_the_curated_presets(self):
+        rows = [
+            preset('Zeta'),
+            preset('local', ('chat', 'tools', 'vision', 'reasoning')),
+            preset('new', ('chat', 'tools'), downloaded=False),
+            preset('fitted', context=None),
+            preset('kokoro', ('speech',), repository='ggml-org/Kokoro-82M-GGUF'),
+            preset('embed', ('embedding',)),
+            cached('other/cached-GGUF:Q8_0') | dict(tags=['chat']),
         ]
-        for flags, downloads, downloaded, error in cases:
+        with serving(*rows):
+            models = backend.status()['models']
+        self.assertEqual(
+            [row['id'] for row in models], ['fitted', 'local', 'Zeta', 'new']
+        )
+        self.assertEqual(
+            models[1],
+            dict(
+                id='local',
+                label='local',
+                downloaded=True,
+                size=0.5,
+                labels=['chat', 'tools', 'vision', 'reasoning'],
+                supportsTools=True,
+                target='local',
+                repository='fixture/local-GGUF:Q4_K_M',
+                context=32768,
+            ),
+        )
+        new = models[-1]
+        # Listed before download, which happens on request or the first message.
+        self.assertFalse(new['downloaded'])
+        self.assertEqual(new['size'], 0)
+        self.assertEqual(new['repository'], 'fixture/new-GGUF:Q4_K_M')
+        self.assertEqual(new['context'], 32768)
+        # Without a configured size, the router fits a window to memory.
+        self.assertEqual(models[0]['context'], 65536)
+        self.assertFalse(models[2]['supportsTools'])
 
-            def get(url):
-                if '/models?' in url:
-                    return dict(data=[model() | dict(downloaded=downloaded)])
-                if url.endswith('/internal/aliases'):
-                    return dict(aliases=[])
-                if url.endswith('/health'):
-                    return dict(
-                        all_models_loaded=[]
-                        if flags is None
-                        else [dict(model_name='local', **flags)]
-                    )
-                if url.endswith('/downloads'):
-                    return downloads
-                raise AssertionError(url)
+    def test_status_reports_instances_without_waking_them(self):
+        rows = [
+            preset('busy', state='loaded'),
+            preset('queued', state='loaded'),
+            preset('idle', state='loaded'),
+            preset('sleepy', state='sleeping'),
+            preset('warming', state='loading'),
+            preset('cold'),
+        ]
+        with serving(*rows) as router:
+            router.busy.update(busy=(1, 0), queued=(0, 2))
+            result = backend.status()
+        self.assertTrue(result['online'])
+        self.assertEqual(
+            result['loaded'],
+            [
+                dict(id='busy', state='loaded', busy=True, pinned=False),
+                dict(id='queued', state='loaded', busy=True, pinned=False),
+                dict(id='idle', state='loaded', busy=False, pinned=False),
+                dict(id='sleepy', state='sleeping', busy=False, pinned=False),
+                dict(id='warming', state='loading', busy=False, pinned=False),
+            ],
+        )
+        # Status only reads: no inference, no loading and no sleeping model woken.
+        self.assertEqual(router.woken, [])
+        self.assertEqual({seen.method for seen in router.seen}, {'GET'})
+        self.assertFalse([seen for seen in router.seen if seen.path.startswith('/v1/')])
+        self.assertTrue(
+            all(
+                seen.query.get('autoload') == 'false'
+                for seen in router.seen
+                if 'model' in seen.query
+            )
+        )
+        self.assertEqual(
+            sorted(seen.query['model'] for seen in router.requests('GET', '/metrics')),
+            ['busy', 'idle', 'queued'],
+        )
+        self.assertEqual(
+            [row['status']['value'] for row in router.rows],
+            ['loaded', 'loaded', 'loaded', 'sleeping', 'loading', 'unloaded'],
+        )
 
-            with (
-                self.subTest(flags=flags, downloads=downloads, downloaded=downloaded),
-                patch.object(backend, 'service', return_value=('user', {})),
-                patch.object(
-                    backend, 'server_url', return_value='http://localhost:13305'
+    def test_download_progress_comes_from_router_events(self):
+        rows = [
+            preset('new', downloaded=False),
+            preset(
+                'vision',
+                ('chat', 'vision'),
+                downloaded=False,
+                repository='fixture/Vision-GGUF',
+            ),
+            preset('broken', downloaded=False),
+            cached('fixture/new-GGUF:Q4_K_M', 'downloading'),
+            cached('FIXTURE/vision-gguf:Q8_0', 'downloading'),
+            cached('fixture/broken-GGUF:Q4_K_M', 'incomplete'),
+            cached('someone/else-GGUF:Q4_K_M', 'downloading'),
+        ]
+        files = 'https://huggingface.co/fixture/new-GGUF/resolve/main/'
+        with serving(*rows) as router:
+            router.progress['fixture/new-GGUF:Q4_K_M'] = {
+                files + 'model.gguf': (300, 1000),
+                files + 'mmproj.gguf': (100, 200),
+            }
+            router.progress['FIXTURE/vision-gguf:Q8_0'] = {files + 'v.gguf': (5, 10)}
+            router.progress['someone/else-GGUF:Q4_K_M'] = {files + 'e.gguf': (1, 4)}
+            downloads = backend.status()['downloads']
+        self.assertEqual(
+            downloads,
+            [
+                dict(
+                    model_name='new',
+                    repository='fixture/new-GGUF:Q4_K_M',
+                    running=True,
+                    status='downloading',
+                    error='',
+                    bytes_downloaded=400,
+                    bytes_total=1200,
                 ),
-                patch.object(backend, 'get_json', side_effect=get),
-                patch.object(
-                    backend, 'request', return_value=io.BytesIO(b'{}')
-                ) as request,
-                patch.object(
-                    backend, 'status', return_value=dict(online=True)
-                ) as status,
+                dict(
+                    model_name='vision',
+                    repository='FIXTURE/vision-gguf:Q8_0',
+                    running=True,
+                    status='downloading',
+                    error='',
+                    bytes_downloaded=5,
+                    bytes_total=10,
+                ),
+                dict(
+                    model_name='broken',
+                    repository='fixture/broken-GGUF:Q4_K_M',
+                    running=False,
+                    status='error',
+                    error='The download did not finish.',
+                ),
+                # Another client's download (Pi, for example) is shown as-is.
+                dict(
+                    model_name='someone/else-GGUF:Q4_K_M',
+                    repository='someone/else-GGUF:Q4_K_M',
+                    running=True,
+                    status='downloading',
+                    error='',
+                    bytes_downloaded=1,
+                    bytes_total=4,
+                ),
+            ],
+        )
+
+    def test_status_does_not_wait_for_progress_a_download_has_not_reported(self):
+        rows = [
+            preset('new', downloaded=False),
+            cached('fixture/new-GGUF:Q4_K_M', 'downloading'),
+        ]
+        with serving(*rows):
+            started = time.monotonic()
+            downloads = backend.status()['downloads']
+            elapsed = time.monotonic() - started
+        self.assertEqual(downloads[0]['model_name'], 'new')
+        self.assertTrue(downloads[0]['running'])
+        self.assertNotIn('bytes_total', downloads[0])
+        # The router keeps its event stream open; status reads it briefly.
+        self.assertLess(elapsed, 3)
+
+    def test_download_requests_the_presets_files_once(self):
+        reference = 'fixture/new-GGUF:Q4_K_M'
+        with serving(preset(), preset('new', downloaded=False)) as router:
+            router.progress[reference] = {'https://example.invalid/model.gguf': (1, 4)}
+            result = backend.control('download', dict(model='new'))
+            self.assertEqual(result['downloads'][0]['model_name'], 'new')
+            self.assertTrue(result['downloads'][0]['running'])
+            backend.control('download', dict(model='new'))
+            backend.control('download', dict(model='local'))
+        self.assertEqual(router.writes(), [('POST', '/models', dict(model=reference))])
+        # An interrupted download keeps its partial files; requesting it resumes.
+        rows = [preset('new', downloaded=False), cached(reference, 'incomplete')]
+        with serving(*rows) as router:
+            router.progress[reference] = {'https://example.invalid/model.gguf': (3, 4)}
+            result = backend.control('download', dict(model='new'))
+        self.assertEqual(router.writes(), [('POST', '/models', dict(model=reference))])
+        self.assertEqual(result['downloads'][0]['bytes_downloaded'], 3)
+        self.assertEqual(router.row(reference)['status']['value'], 'downloading')
+        for row, message in [
+            (preset('new', downloaded=False, repository=''), 'no download source'),
+            (preset('kokoro', ('speech',), downloaded=False), 'no longer available'),
+        ]:
+            with (
+                self.subTest(model=row['id']),
+                serving(row) as router,
+                self.assertRaisesRegex(ValueError, message),
             ):
-                if error:
-                    with self.assertRaisesRegex(ValueError, error):
-                        backend.control('delete', dict(model='local'))
-                    request.assert_not_called()
-                    status.assert_not_called()
-                else:
-                    self.assertTrue(backend.control('delete', dict(model='local')))
-                    request.assert_called_once_with(
-                        'http://localhost:13305/v1/delete',
-                        dict(model_name='local'),
-                        timeout=60,
-                    )
-                    status.assert_called_once_with()
+                backend.control('download', dict(model=row['id']))
+            self.assertEqual(router.writes(), [])
+
+    def test_cancel_stops_the_download_and_discards_its_files(self):
+        reference = 'fixture/new-GGUF:Q4_K_M'
+        with serving(
+            preset('new', downloaded=False), cached(reference, 'downloading')
+        ) as router:
+            router.progress[reference] = {'https://example.invalid/model.gguf': (1, 2)}
+            result = backend.control('cancel', dict(model='new'))
+        self.assertEqual(
+            router.writes(),
+            [
+                ('POST', '/models/unload', dict(model=reference)),
+                ('DELETE', '/models', dict(model=reference)),
+            ],
+        )
+        self.assertEqual(result['downloads'], [])
+        self.assertFalse(result['models'][0]['downloaded'])
+        self.assertEqual([row['id'] for row in router.rows], ['new'])
+        # Cancelling also discards an interrupted download's partial files.
+        with serving(
+            preset('new', downloaded=False), cached(reference, 'incomplete')
+        ) as router:
+            self.assertEqual(
+                backend.control('cancel', dict(model='new'))['downloads'], []
+            )
+        self.assertEqual(
+            router.writes(), [('DELETE', '/models', dict(model=reference))]
+        )
+        with serving(preset('new', downloaded=False)) as router:
+            backend.control('cancel', dict(model='new'))
+        self.assertEqual(router.writes(), [])
+
+    def test_unload_releases_only_an_idle_running_instance(self):
+        for state, expected in [
+            ('loaded', [('POST', '/models/unload', dict(model='local'))]),
+            ('sleeping', [('POST', '/models/unload', dict(model='local'))]),
+            ('unloaded', []),
+        ]:
+            with self.subTest(state=state), serving(preset(state=state)) as router:
+                result = backend.control('unload', dict(model='local'))
+            self.assertEqual(router.writes(), expected)
+            self.assertEqual(result['loaded'], [])
+            self.assertEqual(router.woken, [])
+
+    def test_unload_and_delete_refuse_a_model_that_is_loading_or_answering(self):
+        for operation in ('unload', 'delete'):
+            for state, busy in [
+                ('loaded', (1, 0)),
+                ('loaded', (0, 1)),
+                ('loading', (0, 0)),
+            ]:
+                with (
+                    self.subTest(operation=operation, state=state, busy=busy),
+                    serving(preset(state=state)) as router,
+                ):
+                    router.busy['local'] = busy
+                    with self.assertRaisesRegex(ValueError, 'loading or answering'):
+                        backend.control(operation, dict(model='local'))
+                self.assertEqual(router.writes(), [])
+
+    def test_delete_unloads_removes_files_by_reference_and_rescans(self):
+        reference = 'fixture/local-GGUF:Q4_K_M'
+        for state, unload in [
+            ('loaded', True),
+            ('sleeping', True),
+            ('unloaded', False),
+        ]:
+            with (
+                self.subTest(state=state),
+                serving(preset(state=state), preset('code')) as router,
+            ):
+                result = backend.control('delete', dict(model='local'))
+            self.assertEqual(
+                router.writes(),
+                [('POST', '/models/unload', dict(model='local'))] * unload
+                + [('DELETE', '/models', dict(model=reference))],
+            )
+            # The router describes deleted preset files until it rescans.
+            removed = router.seen.index(router.requests('DELETE', '/models')[0])
+            self.assertIn(
+                dict(reload='1'),
+                [
+                    seen.query
+                    for seen in router.seen[removed:]
+                    if seen.path == '/models'
+                ],
+            )
+            entry = next(row for row in result['models'] if row['id'] == 'local')
+            self.assertFalse(entry['downloaded'])
+            self.assertTrue(
+                next(row for row in result['models'] if row['id'] == 'code')[
+                    'downloaded'
+                ]
+            )
+            self.assertEqual(result['loaded'], [])
+
+    def test_delete_refuses_models_without_complete_files(self):
+        reference = 'fixture/new-GGUF:Q4_K_M'
+        for rows in [
+            [preset('new', downloaded=False)],
+            [preset('new', downloaded=False), cached(reference, 'downloading')],
+        ]:
+            with (
+                self.subTest(rows=len(rows)),
+                serving(*rows) as router,
+                self.assertRaisesRegex(ValueError, 'not downloaded|finish downloading'),
+            ):
+                router.progress[reference] = {
+                    'https://example.invalid/model.gguf': (1, 2)
+                }
+                backend.control('delete', dict(model='new'))
+            self.assertEqual(router.writes(), [])
+
+    def test_explicit_start_uses_the_user_unit_and_waits_for_its_listener(self):
+        router = FakeRouter(preset(), listening=False)
+        systemd = FakeSystemd(router, active='inactive', delay=2)
+        with (
+            router,
+            routed(router, systemd),
+            patch.object(backend.shutil, 'which', return_value='/usr/bin/llama-server'),
+            patch.object(backend.time, 'sleep') as sleep,
+        ):
+            offline = backend.status()
+            result = backend.control('connect')
+        self.assertFalse(offline['online'])
+        self.assertEqual(offline['error'], '')
+        self.assertTrue(result['online'])
+        self.assertEqual(result['state'], 'active')
+        # Never enabled, never a system unit: started on demand for this session.
+        # A stopped unit's socket is checked before connecting to its port.
+        self.assertEqual(
+            systemd.verbs(),
+            ['show', 'is-active', 'show', 'is-active', 'show', 'start', 'show', 'show'],
+        )
+        self.assertEqual(
+            systemd.calls[5], ['systemctl', '--user', 'start', 'llama-server.service']
+        )
+        self.assertEqual(systemd.timeouts[5], 45)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_start_waits_for_a_unit_that_is_already_starting(self):
+        router = FakeRouter(preset(), listening=False)
+        systemd = FakeSystemd(router, active='activating', delay=3)
+        with router, routed(router, systemd), patch.object(backend.time, 'sleep'):
+            self.assertTrue(backend.control('start')['online'])
+        self.assertNotIn('start', systemd.verbs())
+
+    def test_start_reports_a_missing_or_failing_unit(self):
+        for systemd, message, verbs in [
+            (
+                FakeSystemd(load='not-found', active='inactive'),
+                'Install llama-cpp',
+                ['show'],
+            ),
+            (
+                FakeSystemd(active='inactive', error='Job failed.'),
+                'Job failed.',
+                ['show', 'start'],
+            ),
+        ]:
+            with (
+                self.subTest(message=message),
+                FakeRouter(listening=False) as router,
+                routed(router, systemd),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                systemd.router = router
+                backend.control('start')
+            self.assertEqual(systemd.verbs(), verbs)
+
+    def test_connect_reuses_a_running_server(self):
+        with serving(preset()) as router:
+            self.assertTrue(backend.control('connect')['online'])
+        self.assertEqual(router.systemd.verbs(), ['show'])
+
+    def test_status_never_connects_to_a_router_stopped_behind_its_socket(self):
+        # Listening here only to catch a connection; the real socket would
+        # start the router instead.
+        router = FakeRouter(preset('local'))
+        systemd = FakeSystemd(router, active='inactive', socket='active')
+        with router, routed(router, systemd):
+            backend.remember_catalogue(
+                [preset('local', state='loaded'), cached('other/cached-GGUF:Q8_0')]
+            )
+            result = backend.status()
+            stored = json.loads(backend.catalogue_cache().read_text())
+        self.assertEqual(router.seen, [])
+        self.assertFalse(result['online'])
+        self.assertEqual(result['error'], '')
+        self.assertEqual([row['id'] for row in result['models']], ['local'])
+        self.assertTrue(result['models'][0]['downloaded'])
+        self.assertEqual((result['loaded'], result['downloads']), ([], []))
+        # Presets only, without runtime state: a stopped router holds nothing.
+        self.assertEqual([row['id'] for row in stored], ['local'])
+        self.assertEqual(set(stored[0]['status']), {'args'})
+
+    def test_status_remembers_what_a_running_router_lists(self):
+        with serving(preset('local', state='loaded')):
+            backend.status()
+            stored = json.loads(backend.catalogue_cache().read_text())
+            backend.status()
+        self.assertEqual([row['id'] for row in stored], ['local'])
+        self.assertNotIn('value', stored[0]['status'])
+
+    def test_downloads_and_deletes_start_a_router_stopped_behind_its_socket(self):
+        router = FakeRouter(preset('new', downloaded=False), listening=False)
+        systemd = FakeSystemd(router, active='inactive', socket='active')
+        with (
+            router,
+            routed(router, systemd),
+            patch.object(backend.shutil, 'which', return_value='/usr/bin/llama-server'),
+            patch.object(backend.time, 'sleep'),
+        ):
+            backend.control('download', dict(model='new'))
+        self.assertEqual(systemd.verbs().count('start'), 1)
+        self.assertEqual(
+            router.writes(),
+            [('POST', '/models', dict(model='fixture/new-GGUF:Q4_K_M'))],
+        )
+
+    def test_unload_and_cancel_leave_a_stopped_router_stopped(self):
+        router = FakeRouter(preset('local'), listening=False)
+        systemd = FakeSystemd(router, active='inactive', socket='active')
+        with router, routed(router, systemd):
+            for op in ('unload', 'cancel'):
+                with self.subTest(op=op):
+                    self.assertFalse(backend.control(op, dict(model='local'))['online'])
+        self.assertNotIn('start', systemd.verbs())
+        self.assertEqual(router.seen, [])
+
+    def test_stop_uses_the_user_unit_unless_work_is_in_progress(self):
+        reference = 'fixture/new-GGUF:Q4_K_M'
+        for rows, busy in [
+            ([preset(state='loaded')], (1, 0)),
+            ([preset('new', downloaded=False), cached(reference, 'downloading')], None),
+        ]:
+            with (
+                self.subTest(busy=busy),
+                serving(*rows) as router,
+                self.assertRaisesRegex(ValueError, 'downloading or serving'),
+            ):
+                router.busy['local'] = busy or (0, 0)
+                router.progress[reference] = {
+                    'https://example.invalid/model.gguf': (1, 2)
+                }
+                backend.control('stop')
+            self.assertNotIn('stop', router.systemd.verbs())
+        with serving(preset(state='loaded')) as router:
+            self.assertFalse(backend.control('stop')['online'])
+        self.assertIn(
+            ['systemctl', '--user', 'stop', 'llama-server.service'],
+            router.systemd.calls,
+        )
+
+    def test_stop_leaves_a_server_started_outside_systemd_alone(self):
+        router = FakeRouter(preset())
+        systemd = FakeSystemd(router, active='inactive')
+        with (
+            router,
+            routed(router, systemd),
+            self.assertRaisesRegex(ValueError, 'outside systemd'),
+        ):
+            backend.control('stop')
+        self.assertNotIn('stop', systemd.verbs())
+
+    def test_status_names_a_foreign_listener_and_accepts_any_running_server(self):
+        def respond(handler):
+            reply(handler, b'<html>Another app</html>')
+
+        with (
+            loopback(respond) as (url, _),
+            patch.dict(os.environ),
+            patch.object(
+                backend,
+                'settings',
+                return_value=dict(LLAMA_ARG_PORT=url.rsplit(':', 1)[1]),
+            ),
+            patch.object(backend, 'run', side_effect=FakeSystemd(active='inactive')),
+            patch.object(backend.shutil, 'which', return_value=None),
+        ):
+            os.environ.pop('LLAMA_API_KEY', None)
+            result = backend.status()
+        self.assertFalse(result['online'])
+        self.assertFalse(result['installed'])
+        self.assertIn('Port ' + url.rsplit(':', 1)[1], result['error'])
+        self.assertIn('did not answer as llama.cpp', result['error'])
+        router = FakeRouter(preset())
+        with (
+            router,
+            routed(router, FakeSystemd(router, load='not-found', active='inactive')),
+            patch.object(backend.shutil, 'which', return_value=None),
+        ):
+            result = backend.status()
+        self.assertTrue(result['online'])
+        self.assertTrue(result['installed'])
+        self.assertFalse(result['service'])
+        self.assertEqual(result['url'], router.url)
+
+    def test_running_or_failed_unit_without_a_listener_is_explained(self):
+        for active, message in [
+            ('active', 'not responding'),
+            ('failed', 'failed to start'),
+            ('inactive', ''),
+        ]:
+            router = FakeRouter(listening=False)
+            with (
+                self.subTest(active=active),
+                router,
+                routed(router, FakeSystemd(router, active=active)),
+            ):
+                result = backend.status()
+            self.assertFalse(result['online'])
+            self.assertEqual(result['state'], active)
+            if message:
+                self.assertIn(message, result['error'])
+            else:
+                self.assertEqual(result['error'], '')
+
+    def test_port_comes_from_the_unit_environment_file_and_the_host_stays_loopback(
+        self,
+    ):
+        default = 'http://127.0.0.1:9931'
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, XDG_CONFIG_HOME=directory),
+        ):
+            settings = Path(directory) / 'llama/server/environment.conf'
+            self.assertEqual(backend.server_url(), default)
+            settings.parent.mkdir(parents=True)
+            for text, url in [
+                (
+                    'LLAMA_ARG_HOST=0.0.0.0\nLLAMA_ARG_PORT=12345\n',
+                    'http://127.0.0.1:12345',
+                ),
+                (
+                    '# LLAMA_ARG_PORT=1\nLLAMA_ARG_PORT="8080"\n',
+                    'http://127.0.0.1:8080',
+                ),
+                ("  LLAMA_ARG_PORT='8081'  \n", 'http://127.0.0.1:8081'),
+                ('HF_TOKEN=unrelated\nexport LLAMA_ARG_PORT=1\n', default),
+                ('LLAMA_ARG_PORT=\n', default),
+                ('', default),
+            ]:
+                with self.subTest(text=text):
+                    settings.write_text(text)
+                    self.assertEqual(backend.server_url(), url)
+            for port in ('0', '70000', '80a', '٣٣', '-1', '1e3'):
+                with self.subTest(port=port):
+                    settings.write_text(f'LLAMA_ARG_PORT={port}\n')
+                    with self.assertRaisesRegex(ValueError, 'port'):
+                        backend.server_url()
+            settings.write_text('LLAMA_ARG_PORT=12345\n')
+            with patch.object(Path, 'read_text', side_effect=PermissionError):
+                self.assertEqual(backend.server_url(), default)
+
+    def test_api_key_comes_from_the_environment_then_the_unit_environment_file(self):
+        router = FakeRouter(preset(), key='file key')
+        with (
+            router,
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, XDG_CONFIG_HOME=directory),
+            patch.object(backend, 'run', side_effect=FakeSystemd(router)),
+        ):
+            os.environ.pop('LLAMA_API_KEY', None)
+            settings = Path(directory) / 'llama/server/environment.conf'
+            settings.parent.mkdir(parents=True)
+            settings.write_text(
+                f'# Router settings\nLLAMA_ARG_PORT={router.port}\n'
+                'HF_TOKEN=unrelated\nLLAMA_API_KEY="file key"\n'
+            )
+            accepted = backend.status()
+            with patch.dict(os.environ, LLAMA_API_KEY='shell key'):
+                rejected = backend.status()
+                router.key = 'shell key'
+                self.assertTrue(backend.status()['models'])
+        self.assertTrue(accepted['online'])
+        self.assertEqual(accepted['error'], '')
+        self.assertTrue(rejected['online'])
+        self.assertEqual(
+            rejected['error'],
+            'llama.cpp returned HTTP 401. Check its API key and settings.',
+        )
+        self.assertEqual(
+            [seen.authorization for seen in router.seen],
+            ['Bearer file key', 'Bearer shell key', 'Bearer shell key'],
+        )
+
+    def test_first_send_downloads_the_preset_then_chats(self):
+        reference = 'fixture/new-GGUF:Q4_K_M'
+        # An earlier interrupted download is resumed rather than discarded.
+        rows = [preset('new', downloaded=False), cached(reference, 'incomplete')]
+        emitted = []
+        with (
+            serving(*rows, replies=[answer('Ready.')], download_polls=2) as router,
+            patch.object(backend, 'emit', side_effect=emitted.append),
+            patch.object(backend.time, 'sleep'),
+        ):
+            backend.chat(
+                dict(model='new', messages=[dict(role='user', content='hello')])
+            )
+        self.assertEqual(router.writes()[0], ('POST', '/models', dict(model=reference)))
+        self.assertEqual(
+            [path for _, path, _ in router.writes()[1:]], ['/v1/chat/completions']
+        )
+        # The request followed complete files; a preset never downloads on load.
+        self.assertEqual(len(router.completions), 1)
+        self.assertEqual(router.completions[0]['model'], 'new')
+        self.assertEqual(''.join(row.get('text', '') for row in emitted), 'Ready.')
+        self.assertEqual(emitted[-1]['type'], 'done')
+
+    def test_first_send_reuses_a_running_download(self):
+        reference = 'fixture/new-GGUF:Q4_K_M'
+        rows = [preset('new', downloaded=False), cached(reference, 'downloading')]
+        with (
+            serving(*rows, replies=[DONE], download_polls=3) as router,
+            patch.object(backend, 'emit'),
+            patch.object(backend.time, 'sleep'),
+        ):
+            backend.chat(
+                dict(model='new', messages=[dict(role='user', content='hello')])
+            )
+        self.assertEqual(
+            [path for _, path, _ in router.writes()], ['/v1/chat/completions']
+        )
+
+    def test_first_send_reports_a_failed_download_without_chatting(self):
+        with (
+            serving(preset('new', downloaded=False), download_polls=1) as router,
+            patch.object(backend, 'emit'),
+            patch.object(backend.time, 'sleep'),
+        ):
+            router.failing = True
+            with self.assertRaisesRegex(ValueError, 'download failed'):
+                backend.chat(
+                    dict(model='new', messages=[dict(role='user', content='hello')])
+                )
+        self.assertEqual(router.completions, [])
+
+    def test_downloaded_only_callers_never_start_a_download(self):
+        with serving(preset('new', downloaded=False)) as router:
+            with self.assertRaisesRegex(ValueError, 'Download this model'):
+                backend.chat(
+                    dict(model='new', messages=[dict(role='user', content='hello')]),
+                    downloaded_only=True,
+                )
+        self.assertEqual(router.writes(), [])
 
 
+# Stands in for backend.py in the QML fixtures, speaking its status contract.
 FAKE_BACKEND = """import json,sys,time,os,pathlib
 value=json.loads(sys.stdin.readline())
 if value['op'] in ('attach','paste'):
@@ -1445,19 +1886,22 @@ if value['op'] in ('attach','paste'):
         path=pathlib.Path(os.environ['XDG_STATE_HOME'])/'clipboard.json'
         print(path.read_text(),flush=True)
     sys.exit(0)
+def job(**values):
+    return dict(model_name='new',repository='fixture/new-GGUF:Q4_K_M',running=True,status='downloading',error='',bytes_downloaded=25,bytes_total=100)|values
+def save(path,state):
+    path.parent.mkdir(parents=True,exist_ok=True);temporary=path.with_suffix('.'+value['op']);temporary.write_text(json.dumps(state));temporary.replace(path)
 if value['op']=='chat':
     log=pathlib.Path(os.environ['XDG_STATE_HOME'])/'request.json'
     log.parent.mkdir(parents=True,exist_ok=True);log.write_text(json.dumps(value))
     path=log.with_name('fixture.json');state=json.loads(path.read_text())
-    target=state.get('aliases',{}).get(value['model'],value['model'])
-    if target=='new' and not state['new']:
-        # Native auto-load fetches directly; it does not publish a /downloads job.
-        if not state.get('nativeDownloading'):
-            state['nativeDownloading']=True
-            temporary=path.with_suffix('.chat');temporary.write_text(json.dumps(state));temporary.replace(path)
+    if value['model']=='new' and not state['new']:
+        # A first message downloads the preset through the router, which lists
+        # the job, then waits for the files. A running download is reused.
+        if not any(row['running'] for row in state['downloads']):
+            state['downloads']=[job()];state['chatDownloads']=state.get('chatDownloads',0)+1;save(path,state)
         deadline=time.monotonic()+12
         while not json.loads(path.read_text())['new']:
-            if time.monotonic()>deadline:raise RuntimeError('Native download fixture timed out')
+            if time.monotonic()>deadline:raise RuntimeError('Download fixture timed out')
             time.sleep(.05)
     print(json.dumps(dict(type='delta',text='',reasoning='A short model thought.',thinking=True)),flush=True)
     limited=value['messages'][-1]['content']=='reasoning only' and value.get('thinking')!='off'
@@ -1472,7 +1916,7 @@ else:
     state=json.loads(path.read_text()) if path.exists() else dict(online=True,loaded=True,new=False,downloads=[])
     op=value['op']
     path.parent.mkdir(parents=True,exist_ok=True)
-    with path.with_name('operations.log').open('a') as log:log.write(op+'\\n')
+    with path.with_name('operations.log').open('a') as log:log.write(op+(' reload' if value.get('reload') is True else '')+'\\n')
     if op=='status':
         with path.with_name('polls.log').open('a') as log:log.write('status\\n')
     if op in ('connect','start'):
@@ -1480,39 +1924,31 @@ else:
             print(json.dumps(dict(type='error',error=state['connectError'])),flush=True);sys.exit(0)
         state['online']=not state.get('connectOffline')
     if op=='stop':state['online']=False
-    if op=='unload':state['loaded']=False
+    if op=='unload':state['loaded']=False;state.pop('instances',None)
     if op=='delete':
         if state.get('deleteError'):
             print(json.dumps(dict(type='error',error=state['deleteError'])),flush=True);sys.exit(0)
-        target=state.get('aliases',{}).get(value['model'],value['model'])
-        state['deleted']=state.get('deleted',[])+[target]
-        if target=='local':state['loaded']=False
-    if op=='pause':state['downloads'][0].update(status='paused',running=False)
+        state['deleted']=state.get('deleted',[])+[value['model']]
+        if value['model']=='local':state['loaded']=False
+    if op=='cancel':state['cancelled']=state.get('cancelled',0)+1;state['downloads']=[]
     if op=='download':
         state['manualDownloads']=state.get('manualDownloads',0)+1
-        if state['downloads']:
-            state['new']=True;state['downloads']=[]
-        else:
-            state['downloads']=[dict(id='model:new',type='model',model_name='new',status='downloading',running=True,total_download_size=100,cumulative_bytes_downloaded=25)]
-    if op!='status' or not path.exists():
-        path.parent.mkdir(parents=True,exist_ok=True);temporary=path.with_suffix('.control');temporary.write_text(json.dumps(state));temporary.replace(path)
-    models=[dict(id='local',label='Local model',downloaded=True,size=0.5,labels=['chat','vision','reasoning']),dict(id='code',label='Code model',downloaded=True,size=2,labels=['chat']),dict(id='new',label='New model',downloaded=state['new'],size=2.5,labels=['chat'],suggested=True)]
+        state['downloads']=[job()]
+    if op!='status' or not path.exists():save(path,state)
+    models=[dict(id='local',downloaded=True,size=0.5,labels=['chat','vision','reasoning']),dict(id='code',downloaded=True,size=2,labels=['chat']),dict(id='new',downloaded=state['new'],size=2.5 if state['new'] else 0,labels=['chat'])]
     for row in models:
-        if row['id'] in state.get('deleted',[]):row['downloaded']=False
-    for row in models:row.update(alias=False,target=row['id'])
-    for alias,target in state.get('aliases',{}).items():
-        base=next((row for row in models if row['id']==target),None)
-        if base:models.append(dict(base,id=alias,label=alias,alias=True,target=target))
-    models.sort(key=lambda row:(not row['downloaded'],not row['alias'],row['id']))
-    result=dict(online=state['online'],installed=True,scope='user',state='active' if state['online'] else 'inactive',loaded=[dict(id='local',busy=False,pinned=False)] if state['loaded'] and state['online'] else [],downloads=state['downloads'] if state['online'] else [],error='')
-    if state['online']:result.update(models=models,generation=2 if state['new'] else 1,aliases=state.get('aliases',{}))
-    print(json.dumps(result),flush=True)
+        row.update(label=row['id'],supportsTools='tools' in row['labels'],target=row['id'],repository='fixture/'+row['id']+'-GGUF:Q4_K_M',context=32768)
+        if row['id'] in state.get('deleted',[]):row.update(downloaded=False,size=0)
+    models.sort(key=lambda row:(not row['downloaded'],row['id']))
+    loaded=state.get('instances',[dict(id='local',state='loaded',busy=False,pinned=False)] if state['loaded'] else [])
+    online=state['online']
+    print(json.dumps(dict(online=online,installed=True,service=True,state='active' if online else 'inactive',url='http://127.0.0.1:9931',models=models if online or state.get('cached') else [],loaded=loaded if online else [],downloads=state['downloads'] if online else [],error='')),flush=True)
 """
 
 AGENT_FAKE_BACKEND = """import json,sys,os,pathlib
 value=json.loads(sys.stdin.readline())
 if value['op']=='status':
-    print(json.dumps(dict(online=True,installed=True,scope='user',state='active',loaded=[dict(id='local',busy=False,pinned=False)],downloads=[],error='',generation=1,aliases={},models=[dict(id='local',label='Tool model',downloaded=True,size=1,labels=['chat','tool-calling'],supportsTools=True,alias=False,target='local')])),flush=True)
+    print(json.dumps(dict(online=True,installed=True,service=True,state='active',url='http://127.0.0.1:9931',loaded=[dict(id='local',state='loaded',busy=False,pinned=False)],downloads=[],error='',models=[dict(id='local',label='local',downloaded=True,size=1,labels=['chat','tools'],supportsTools=True,target='local',repository='fixture/local-GGUF:Q4_K_M',context=32768)])),flush=True)
     sys.exit(0)
 if value['op']!='chat':
     print(json.dumps(dict(type='error',error='unexpected operation')),flush=True)
@@ -1546,69 +1982,156 @@ class AssistantDrawerTests(unittest.TestCase):
         # A reply that outlives its page notifies; never on the session bus.
         return support.run_qml(self, body, setup, **{'isolate_bus': True, **options})
 
-    def test_backend_selector_saves_the_choice_and_sends_reset_for_auto(self):
-        def setup(root):
-            fixture = FAKE_BACKEND.replace(
-                "for row in models:row.update(alias=False,target=row['id'])",
-                "for row in models:row.update(alias=False,target=row['id'],recipe='llamacpp')",
-            ).replace(
-                "if state['online']:result.update(models=models,generation=2 if state['new'] else 1,aliases=state.get('aliases',{}))",
-                "if state['online']:result.update(models=models,generation=2 if state['new'] else 1,aliases=state.get('aliases',{}),backends=['rocm','vulkan'])",
+    def test_header_and_picker_controls_drive_the_router_through_the_backend(self):
+        reference = 'fixture/new-GGUF:Q4_K_M'
+        router = FakeRouter(
+            preset('answering', state='loaded'),
+            preset('local', ('chat', 'tools', 'vision', 'reasoning'), state='loaded'),
+            preset('sleepy', state='sleeping'),
+            preset('warming', state='loading'),
+            preset('new', downloaded=False),
+            preset('kokoro', ('speech',), repository='ggml-org/Kokoro-82M-GGUF'),
+            cached('other/cached-GGUF:Q8_0'),
+            listening=False,
+        )
+        router.busy['answering'] = (1, 0)
+        router.progress[reference] = {
+            'https://huggingface.co/fixture/new-GGUF/resolve/main/model.gguf': (
+                250,
+                1000,
             )
-            (root / 'drawers/assistant/backend.py').write_text(fixture)
+        }
 
-        self.run_qml(
-            """import QtQuick
+        def setup(root):
+            folder = root / 'config/llama/server'
+            folder.mkdir(parents=True)
+            (folder / 'environment.conf').write_text(f'LLAMA_ARG_PORT={router.port}\n')
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            router,
+            patch.dict(os.environ),
+        ):
+            tools = Path(directory)
+            calls, started = tools / 'systemctl.log', tools / 'started'
+            # The user unit starts on request; its router listens soon after.
+            (tools / 'systemctl').write_text(
+                '#!/usr/bin/env python3\n'
+                'import pathlib, sys\n'
+                f'log, started = pathlib.Path({str(calls)!r}), pathlib.Path({str(started)!r})\n'
+                "with log.open('a') as file:\n"
+                "    file.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1:3] == ['--user', 'show']:\n"
+                "    print('LoadState=loaded')\n"
+                "    print('ActiveState=' + ('active' if started.exists() else 'inactive'))\n"
+                "elif sys.argv[1:3] == ['--user', 'start']:\n"
+                '    started.touch()\n'
+                'else:\n'
+                '    sys.exit(1)\n'
+            )
+            (tools / 'llama-server').write_text('#!/bin/sh\nexit 1\n')
+            for name in ('systemctl', 'llama-server'):
+                (tools / name).chmod(0o755)
+            os.environ['PATH'] = directory + os.pathsep + os.environ['PATH']
+            os.environ.pop('LLAMA_API_KEY', None)
+            stop = threading.Event()
+
+            def unit():
+                while not stop.wait(0.02):
+                    if started.exists():
+                        router.listen()
+                        return
+
+            threading.Thread(target=unit, daemon=True).start()
+            try:
+                log = self.run_qml(
+                    """import QtQuick
 import Quickshell
-import Quickshell.Io
 import "ui"
 import "drawers"
 import "drawers/assistant"
 ShellRoot {
  property int stage:0
  property int tries:0
- FloatingWindow {implicitWidth:420;implicitHeight:580;visible:true
-  AssistantDrawer {id:drawer;anchors.fill:parent;active:true}
+ FloatingWindow {id:window;implicitWidth:480;implicitHeight:760;visible:true;color:Theme.background
+  Loader {id:header;x:16;y:0;sourceComponent:drawer.headerActions}
+  AssistantDrawer {id:drawer;x:16;y:40;width:448;height:704;active:true}
  }
- FileView {id:request;path:Quickshell.env("XDG_STATE_HOME")+"/request.json";blockLoading:true;printErrors:false}
- FileView {id:prefs;path:Quickshell.env("XDG_CONFIG_HOME")+"/quickshell/desktop/assistant.json";blockLoading:true;printErrors:false}
- function check(ok,message){if(!ok)throw new Error(message);}
+ function check(value,message){if(!value)throw new Error(message);}
  function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
+ function row(name){return find(drawer.modelPopup.contentItem,"assistantModelRow:"+name);}
+ function action(name){return find(drawer.modelPopup.contentItem,"assistantModelAction:"+name);}
+ function remove(name){return find(drawer.modelPopup.contentItem,"assistantModelDelete:"+name);}
  Timer {interval:100;repeat:true;running:true;onTriggered:{try{
   if(++tries>100)throw new Error("timeout "+stage+" "+AssistantService.error);
+  if(!header.item)return;
+  const server=find(header.item,"assistantServer");
   if(stage===0){
-   if(!AssistantService.online||AssistantService.checking||!AssistantService.backendsKnown)return;
-   drawer.optionsPopup.open();
-   const choice=find(drawer.optionsPopup.contentItem,"assistantBackend");
-   check(choice.visible&&choice.enabled&&choice.model.length===3,"backend choices unavailable");
-   choice.activated(choice.model.findIndex(row=>row.id==="rocm"));
-   check(AssistantService.inferenceBackend==="rocm","choice not applied");
-   AssistantService.draft="hello";check(AssistantService.send(),"send refused");
+   if(!AssistantService.checked||AssistantService.checking)return;
+   check(!AssistantService.online&&!AssistantService.error&&server.text==="Start llama.cpp"&&server.enabled,"stopped router has no start control: "+server.text+" "+AssistantService.error);
+   check(!find(header.item,"assistantOpenApp"),"the header still opens another app");
+   server.clicked();
   }else if(stage===1){
-   if(AssistantService.generating)return;
-   request.reload();request.waitForJob();check(JSON.parse(request.text()).backend==="rocm","backend not sent");
-   prefs.reload();prefs.waitForJob();check(JSON.parse(prefs.text()).backend==="rocm","choice not saved");
-   AssistantService.chooseBackend("auto");AssistantService.draft="again";check(AssistantService.send(),"auto send refused");
+   if(AssistantService.checking||!AssistantService.online)return;
+   check(server.text==="Stop llama.cpp"&&!AssistantService.error,"started router has no stop control: "+AssistantService.error);
+   drawer.modelPopup.open();
   }else if(stage===2){
-   if(AssistantService.generating)return;
-   request.reload();request.waitForJob();const sent=JSON.parse(request.text());
-   check(sent.backend==="auto"&&sent.reset_backend,"auto did not request default reload");
-   prefs.reload();prefs.waitForJob();const saved=JSON.parse(prefs.text());
-   check(saved.backend==="auto"&&saved.backend_reset,"auto reset was not persisted");
-   AssistantService.backendIssues={rocm:"ROCm update required. The installed inference backend must be updated before use. lemonade backends install llamacpp:rocm"};
-   AssistantService.inferenceBackend="rocm";
-   check(drawer.statusText.includes("lemonade backends install llamacpp:rocm"),"backend repair action is hidden");
-  }else{
-   const status=find(drawer,"assistantStatus");
-   check(status.visible&&status.lineCount>1&&!status.truncated,"backend repair action is clipped");
-   AssistantService.chooseBackend("auto");
-   check(!AssistantService.backendIssue&&!drawer.statusText.includes("update required"),"automatic retains stale backend issue");
+   if(AssistantService.checking||!row("new"))return;
+   const rows=drawer.modelPopup.rows.map(entry=>entry.id).join(",");
+   check(rows==="answering,local,sleepy,warming,new","picker lists more than the chat presets: "+rows);
+   const states=["answering","local","sleepy","warming","new"].map(name=>row(name).parent.instanceState).join(",");
+   check(states==="Answering,Loaded,Sleeping,Loading…,","instance states are not distinct: "+states);
+   check(remove("local").enabled&&remove("sleepy").enabled&&!remove("answering").enabled&&!remove("warming").enabled,"deletion ignores running work");
+   check(action("new").visible&&action("new").text==="Download model"&&action("new").iconName==="download","undownloaded preset has no download action");
+   find(drawer.modelPopup.contentItem,"assistantModelsRefresh").clicked();
+  }else if(stage===3){
+   if(AssistantService.checking)return;
+   action("new").clicked();
+  }else if(stage===4){
+   if(AssistantService.checking)return;
+   const job=AssistantService.selectedDownload;
+   check(AssistantService.selectedModel==="new"&&job?.running&&drawer.modelPopup.progress(job)===0.25,"router progress missing: "+JSON.stringify(job));
+   check(find(drawer,"assistantStatus").text==="Downloading new · 25%","download status missing: "+find(drawer,"assistantStatus").text);
+   check(action("new").text==="Cancel download"&&action("new").iconName==="x","a running download cannot be cancelled");
+   action("new").clicked();
+  }else if(stage===5){
+   if(AssistantService.checking)return;
+   check(!AssistantService.downloading&&!AssistantService.selectedDownload&&action("new").text==="Download model","the cancelled download is still listed");
    console.log("DISPLAY_PASS");Qt.quit();
   }
   stage++;tries=0;
  }catch(e){console.error("DISPLAY_FAIL",stage,e);Qt.quit();}}}
 }""",
-            setup,
+                    setup,
+                )
+            finally:
+                stop.set()
+            calls = calls.read_text().splitlines()
+        # Handlers for signals the service no longer has are dead code.
+        self.assertNotIn('Detected function', log)
+        self.assertEqual(
+            router.writes(),
+            [
+                ('POST', '/models', dict(model=reference)),
+                ('POST', '/models/unload', dict(model=reference)),
+                ('DELETE', '/models', dict(model=reference)),
+            ],
+        )
+        # Refresh rescans; nothing the drawer polls loads or wakes a model.
+        self.assertIn(
+            dict(reload='1'), [seen.query for seen in router.requests('GET', '/models')]
+        )
+        self.assertEqual(router.woken, [])
+        self.assertFalse([seen for seen in router.seen if seen.path.startswith('/v1/')])
+        self.assertEqual(calls.count('--user start llama-server.service'), 1)
+        self.assertEqual(
+            set(calls),
+            {
+                '--user start llama-server.service',
+                '--user show llama-server.service -p LoadState -p ActiveState',
+                # Before connecting to a stopped unit: would its socket start it?
+                '--user is-active llama-server-proxy.socket',
+            },
         )
 
     def test_tool_activity_shows_exact_preview_and_rejection_continues_chat(self):
@@ -1788,12 +2311,16 @@ ShellRoot {
             setup,
         )
 
-    def test_opening_drawer_is_passive_and_model_picker_starts_on_demand(self):
+    def test_opening_drawer_and_model_picker_never_start_the_router(self):
         def setup(root):
             (root / 'drawers/assistant/backend.py').write_text(FAKE_BACKEND)
             (root / 'state').mkdir()
             (root / 'state/fixture.json').write_text(
-                json.dumps(dict(online=False, loaded=False, new=False, downloads=[]))
+                json.dumps(
+                    dict(
+                        online=False, cached=True, loaded=False, new=False, downloads=[]
+                    )
+                )
             )
 
         self.run_qml(
@@ -1816,13 +2343,10 @@ ShellRoot {
   if(++tries>90)throw new Error("timeout "+stage+" "+AssistantService.error);
   if(stage===0){
    if(!AssistantService.checked||AssistantService.checking)return;
-   check(!AssistantService.online&&!AssistantService.models.length,"opening drawer started the engine");
+   check(!AssistantService.online&&AssistantService.models.length===3,"opening drawer started the engine or lost the last listing");
    check(find(drawer,"assistantModel").enabled,"cold model picker is disabled");
    drawer.optionsPopup.open();
-   const backendChoice=find(drawer.optionsPopup.contentItem,"assistantBackend");
-   const backendTip=backendChoice.data.find(item=>item.target===backendChoice);
-   check(!backendChoice.enabled&&backendChoice.opacity<0.6,"unavailable backend choice is not visibly disabled");
-   check(backendTip&&backendTip.text.includes("Start Lemonade"),"disabled backend choice does not explain how to enable it");
+   check(!find(drawer.optionsPopup.contentItem,"assistantBackend"),"options still offer an inference backend");
    drawer.optionsPopup.close();
    AssistantService.draft="keep this draft";drawer.active=false;
   }else if(stage===1){
@@ -1833,16 +2357,17 @@ ShellRoot {
    check(operations.text().trim().split("\\n").every(op=>op==="status")&&!AssistantService.online,"reopening drawer starts the engine");
    find(drawer,"assistantModel").clicked();
   }else if(stage===3){
-   if(AssistantService.checking||!AssistantService.online)return;
-   check(drawer.modelPopup.visible&&drawer.modelPopup.rows.length===3,"picker did not start and fetch catalogue");
+   if(AssistantService.checking)return;
+   check(drawer.modelPopup.visible&&drawer.modelPopup.rows.length===3&&!AssistantService.online,"picker started the router or lost the last listing");
+   check(find(drawer.modelPopup.contentItem,"assistantModelAction:new").enabled,"a stopped router cannot be asked to download");
    find(drawer.modelPopup.contentItem,"assistantModelRow:code").clicked();
    check(AssistantService.selectedModel==="code"&&AssistantService.canSend,"cold picker cannot select a model");
    drawer.active=false;
   }else if(stage===4){
    operations.reload();operations.waitForJob();
    const log=operations.text().trim().split("\\n");
-   check(log.filter(op=>op==="connect").length===1&&!log.includes("stop"),"drawer made unsolicited lifecycle calls");
-   check(AssistantService.online&&AssistantService.draft==="keep this draft"&&!AssistantService.messages.count,"closing idle drawer stopped shared server or lost draft");
+   check(log.every(op=>op==="status"),"drawer made unsolicited lifecycle calls: "+log);
+   check(!AssistantService.online&&AssistantService.draft==="keep this draft"&&!AssistantService.messages.count,"closing idle drawer started the router or lost draft");
    console.log("DISPLAY_PASS");Qt.quit();
   }
   stage++;tries=0;
@@ -1857,7 +2382,7 @@ ShellRoot {
         for saved, start_error in [
             ('local', ''),
             ('missing', ''),
-            ('local', 'Cannot start Lemonade'),
+            ('local', 'Cannot start llama.cpp'),
         ]:
             with self.subTest(saved=saved, start_error=start_error):
 
@@ -1905,7 +2430,7 @@ ShellRoot {
    AssistantService.draft="hello";AssistantService.attachUrls([Qt.resolvedUrl("context.txt")]);
   }else if(stage===1){
    if(AssistantService.preparing)return;
-   check(AssistantService.canSend&&AssistantService.send(),"cold Send cannot start Lemonade");
+   check(AssistantService.canSend&&AssistantService.send(),"cold Send cannot start llama.cpp");
    if(!fails)AssistantService.draft="next draft";
    drawer.active=false;
   }else if(stage===2){
@@ -1994,16 +2519,18 @@ ShellRoot {
    check(AssistantService.selectedModel==="code"&&!drawer.modelPopup.visible,"row padding cannot select model");
    drawer.modelPopup.open();
   }else if(stage===4){
-   check(tip("local")?.target===model("local")&&tip("local").text.includes("500 MB"),"metadata tooltip is not attached to whole row: "+tip("local")?.text);
+   check(tip("local")?.target===model("local")&&tip("local").text.includes("500 MB")&&tip("local").text.includes("fixture/local-GGUF:Q4_K_M")&&tip("local").text.includes("token context"),"metadata tooltip is not attached to whole row: "+tip("local")?.text);
    input.mouseMove(model("local"),2,model("local").height-2);
   }else if(stage===5){
    if(!tip("local").requested)return;
    const idle=AssistantService.loaded;
-   for(const flags of [{busy:true},{pinned:true}]){
-    AssistantService.loaded=[Object.assign({id:"local",busy:false,pinned:false},flags)];
-    check(!AssistantService.canDeleteModel("local")&&!remove("local").enabled,"busy or pinned model is deletable");
+   for(const instance of [{state:"loaded",busy:true},{state:"loading",busy:false}]){
+    AssistantService.loaded=[Object.assign({id:"local",pinned:false},instance)];
+    check(!AssistantService.canDeleteModel("local")&&!remove("local").enabled,"an answering or loading model is deletable");
     AssistantService.deleteModel("local");check(!AssistantService.working,"guard sent unsafe deletion");
    }
+   AssistantService.loaded=[{id:"local",state:"sleeping",busy:false,pinned:false}];
+   check(AssistantService.canDeleteModel("local")&&remove("local").enabled,"a sleeping model cannot be deleted");
    AssistantService.loaded=idle;
    input.mouseClick(remove("local"));
    check(!AssistantService.working&&drawer.modelPopup.visible&&AssistantService.selectedModel==="code","a click without holding deleted or selected a model");
@@ -2040,7 +2567,7 @@ ShellRoot {
             setup,
         )
 
-    def test_first_send_downloads_natively_with_context_and_survives_stop_retry(self):
+    def test_first_send_downloads_through_the_router_and_survives_stop_retry(self):
         def setup(root):
             (root / 'drawers/assistant/backend.py').write_text(FAKE_BACKEND)
             (root / 'reference.txt').write_text('Frozen first-use context')
@@ -2062,7 +2589,7 @@ ShellRoot {
  FileView {id:fixture;path:Quickshell.env("XDG_STATE_HOME")+"/fixture.json";blockLoading:true;printErrors:false}
  FileView {id:polls;path:Quickshell.env("XDG_STATE_HOME")+"/polls.log";blockLoading:true;printErrors:false}
  Process {id:completeDownload
-  command:["python3","-c","import pathlib,json,sys;p=pathlib.Path(sys.argv[1]);v=json.loads(p.read_text());v.update(new=True,nativeDownloading=False);t=p.with_suffix('.complete');t.write_text(json.dumps(v));t.replace(p)",Quickshell.env("XDG_STATE_HOME")+"/fixture.json"]
+  command:["python3","-c","import pathlib,json,sys;p=pathlib.Path(sys.argv[1]);v=json.loads(p.read_text());v.update(new=True,downloads=[]);t=p.with_suffix('.complete');t.write_text(json.dumps(v));t.replace(p)",Quickshell.env("XDG_STATE_HOME")+"/fixture.json"]
  }
  function check(value,message){if(!value)throw new Error(message);}
  function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
@@ -2086,18 +2613,18 @@ ShellRoot {
    AssistantService.draft="next draft";drawer.active=false;
   }else if(stage===3){
    fixture.reload();fixture.waitForJob();polls.reload();polls.waitForJob();
-   if(!JSON.parse(fixture.text()).nativeDownloading||polls.text().trim().split("\\n").length<2||AssistantService.checking)return;
+   if(!JSON.parse(fixture.text()).chatDownloads||polls.text().trim().split("\\n").length<2||AssistantService.checking||!AssistantService.selectedDownload)return;
    check(AssistantService.generating&&!AssistantService.observed&&!AssistantService.modelAvailable,"download request did not survive closing drawer");
    payload.reload();payload.waitForJob();const sent=JSON.parse(payload.text());
-   check(sent.model==="new"&&sent.thinking==="off"&&sent.messages.length===1,"native first-use request lost settings or context");
+   check(sent.model==="new"&&sent.thinking==="off"&&sent.messages.length===1,"first-use request lost settings or context");
    check(sent.messages[0].content==="first request"&&sent.messages[0].attachments[0].text==="Frozen first-use context","request lost frozen draft or attachment");
-   check(!AssistantService.selectedDownload&&find(drawer,"assistantStatus").text.includes("Downloading"),"native wait invents a managed job or has no status");
+   check(AssistantService.selectedDownload.running&&find(drawer,"assistantStatus").text==="Downloading new · 25%","the router's download has no status: "+find(drawer,"assistantStatus").text);
    AssistantService.cancel();
   }else if(stage===4){
    if(AssistantService.generating||AssistantService.checking)return;
    check(AssistantService.messages.get(1).state==="stopped"&&!AssistantService.error,"download wait could not be stopped");
    fixture.reload();fixture.waitForJob();
-   check(JSON.parse(fixture.text()).nativeDownloading&&!AssistantService.modelAvailable,"client interfered with Lemonade's download");
+   check(JSON.parse(fixture.text()).downloads[0].running&&!JSON.parse(fixture.text()).cancelled&&!AssistantService.modelAvailable,"stopping the reply interfered with the router's download");
    AssistantService.retry();check(AssistantService.messages.get(1).state==="streaming","undownloaded model cannot retry");
   }else if(stage===5){
    if(!AssistantService.generating)return;
@@ -2107,10 +2634,11 @@ ShellRoot {
    drawer.active=true;
   }else if(stage===7){
    if(AssistantService.checking||!AssistantService.modelAvailable)return;
-   check(!AssistantService.error&&!AssistantService.downloading,"native download did not become ready");
+   check(!AssistantService.error&&!AssistantService.downloading,"the download did not become ready");
    check(AssistantService.messages.count===2&&AssistantService.messages.get(1).state==="done"&&AssistantService.messages.get(1).body.includes("answer"),"first message did not answer exactly once");
    check(AssistantService.draft==="next draft"&&!AssistantService.attachments.length,"download lost new typing or retained submitted attachments");
-   fixture.reload();fixture.waitForJob();check(!JSON.parse(fixture.text()).manualDownloads,"client issued a separate Pull transaction");
+   fixture.reload();fixture.waitForJob();const state=JSON.parse(fixture.text());
+   check(state.chatDownloads===1&&!state.manualDownloads,"the retry started another download or the drawer issued its own");
    console.log("DISPLAY_PASS");Qt.quit();
   }
   stage++;tries=0;
@@ -2170,23 +2698,11 @@ ShellRoot {
             setup,
         )
 
-    def test_native_alias_picker_preferences_retargeting_and_download_state(self):
+    def test_saved_choice_and_picker_search_by_repository_and_capability(self):
         def setup(root):
             (root / 'drawers/assistant/backend.py').write_text(FAKE_BACKEND)
-            (root / 'state').mkdir()
-            (root / 'state/fixture.json').write_text(
-                json.dumps(
-                    dict(
-                        online=True,
-                        loaded=True,
-                        new=False,
-                        downloads=[],
-                        aliases={'daily': 'local', 'download-alias': 'new'},
-                    )
-                )
-            )
             (root / 'config/quickshell/desktop/assistant.json').write_text(
-                json.dumps(dict(model='daily', length='balanced'))
+                json.dumps(dict(model='code', length='balanced'))
             )
 
         self.run_qml(
@@ -2203,60 +2719,34 @@ ShellRoot {
   AssistantDrawer {id:drawer;x:16;y:16;width:448;height:728;active:true}
  }
  FileView {id:payload;path:Quickshell.env("XDG_STATE_HOME")+"/request.json";blockLoading:true;printErrors:false}
- FileView {id:preferences;path:Quickshell.env("XDG_CONFIG_HOME")+"/quickshell/desktop/assistant.json";blockLoading:true;printErrors:false}
- Process {id:writer
-  command:["python3","-c","import pathlib,json,sys;p=pathlib.Path(sys.argv[1]);v=json.loads(p.read_text());v['aliases']['daily']='code';p.write_text(json.dumps(v))",Quickshell.env("XDG_STATE_HOME")+"/fixture.json"]
-  onExited:AssistantService.refresh()
- }
  function check(value,message){if(!value)throw new Error(message);}
  function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
+ function search(text){find(drawer.modelPopup.contentItem,"assistantModelSearch").text=text;return drawer.modelPopup.rows.map(row=>row.id).join(",");}
  Timer {interval:100;repeat:true;running:true;onTriggered:{try{
   if(++tries>90)throw new Error("timeout "+stage+" "+AssistantService.error);
   if(stage===0){
    if(!AssistantService.online||AssistantService.checking)return;
-   check(AssistantService.selectedModel==="daily"&&AssistantService.responseLength==="balanced","saved native choice missing");
-   check(AssistantService.selectedLoaded.id==="local"&&AssistantService.canRelease,"alias does not share concrete loaded state");
-   check(!find(drawer,"assistantTask"),"task selector remains");
+   check(AssistantService.selectedModel==="code"&&AssistantService.responseLength==="balanced","saved choice missing");
+   check(!AssistantService.selectedLoaded&&!AssistantService.canRelease,"an idle preset shares another model's instance");
    drawer.modelPopup.open();
   }else if(stage===1){
-   check(drawer.modelPopup.rows.length===5&&drawer.modelPopup.rows.map(row=>row.id).join(",")==="daily,code,local,download-alias,new","downloaded models and aliases are not ordered first");
-   const separator=find(drawer.modelPopup.contentItem,"assistantModelSeparator");
-   check(separator&&separator.visible&&separator.width>100,"alias/model separator missing");
-   find(drawer.modelPopup.contentItem,"assistantModelSearch").text="local";
-   check(drawer.modelPopup.rows.length===2&&drawer.modelPopup.rows[0].id==="daily","search does not include alias target");
-   find(drawer.modelPopup.contentItem,"assistantModelRow:daily").clicked();
-   AssistantService.draft="hello";check(AssistantService.send(),"alias send refused");
+   if(AssistantService.checking)return;
+   check(search("")==="code,local,new","downloaded presets are not listed first");
+   check(search("local-gguf")==="local","search ignores the Hugging Face repository");
+   check(search("vision")==="local","search ignores capability tags");
+   check(search("fixture/")==="code,local,new"&&search("missing")==="","search matches the wrong presets");
+   check(find(drawer.modelPopup.contentItem,"assistantModelResults").footerItem.children[0].text==="No matching local models","empty search has no explanation");
+   search("local");find(drawer.modelPopup.contentItem,"assistantModelRow:local").clicked();
+   check(AssistantService.selectedModel==="local"&&!drawer.modelPopup.visible,"search result cannot be selected");
+   AssistantService.draft="hello";check(AssistantService.send(),"send refused");
   }else if(stage===2){
    if(AssistantService.generating)return;
    payload.reload();payload.waitForJob();const sent=JSON.parse(payload.text());
-   check(sent.model==="daily"&&!("task" in sent)&&!("systemPrompt" in sent),"client task behavior remains or alias was resolved before inference");
-   AssistantService.draft="keep my draft";writer.running=true;
+   check(sent.model==="local"&&sent.length==="balanced"&&!("backend" in sent)&&!("reset_backend" in sent),"request carries the wrong model or retired backend fields");
+   drawer.width=308;drawer.height=408;drawer.modelPopup.open();
   }else if(stage===3){
-   if(writer.running||AssistantService.checking||AssistantService.selectedEntry.target!=="code")return;
-   check(AssistantService.catalogueGeneration===1&&AssistantService.selectedModel==="daily","alias retarget lost selection");
-   check(!AssistantService.supportsVision&&!AssistantService.selectedLoaded,"retarget retained stale capabilities or loaded state");
-   check(AssistantService.messages.count===2&&AssistantService.draft==="keep my draft","refresh lost conversation or draft");
-   AssistantService.chooseModel("code");drawer.width=308;drawer.height=408;drawer.modelPopup.open();
-   find(drawer.modelPopup.contentItem,"assistantModelSearch").text="code";
-  }else if(stage===4){
-   preferences.reload();preferences.waitForJob();const saved=JSON.parse(preferences.text());
-   check(saved.model==="code"&&!("task" in saved)&&!("models" in saved),"task preferences remain: "+JSON.stringify({saved,selected:AssistantService.selectedModel,preferred:AssistantService.preferredModel,error:AssistantService.saveError,ready:AssistantService.preferencesReady}));
-   check(drawer.modelPopup.rows.length===2&&drawer.modelPopup.rows[0].id==="daily","retargeted alias search failed");
-   check(drawer.modelPopup.width<=drawer.width,"narrow alias picker overflow");
-   find(drawer.modelPopup.contentItem,"assistantModelSearch").text="new";
-   AssistantService.downloadModel("download-alias");
-  }else if(stage===5){
-   if(AssistantService.checking)return;
-   check(AssistantService.selectedModel==="download-alias"&&!AssistantService.modelAvailable,"alias download selection missing");
-   check(AssistantService.selectedDownload.model_name==="new"&&drawer.modelPopup.progress(AssistantService.selectedDownload)===0.25,"alias download progress does not match target");
-   const action=find(drawer.modelPopup.contentItem,"assistantModelAction:download-alias");
-   if(!action)return;
-   check(action.iconName==="pause","alias download cannot pause");action.clicked();
-  }else if(stage===6){
-   if(AssistantService.checking)return;
-   check(AssistantService.selectedDownload.status==="paused"&&!AssistantService.downloading,"alias pause state missing");
-   check(AssistantService.draft==="keep my draft","alias controls lost draft");
-   drawer.active=false;check(!drawer.modelPopup.visible,"dismissal retained alias picker");
+   check(drawer.modelPopup.width<=drawer.width,"narrow picker overflow");
+   drawer.active=false;check(!drawer.modelPopup.visible,"dismissal retained the picker");
    console.log("DISPLAY_PASS");Qt.quit();
   }
   stage++;tries=0;
@@ -2446,47 +2936,7 @@ ShellRoot {
             isolate_bus=True,
         )
 
-    def test_open_app_connects_then_launches_independently_of_a_drawer(self):
-        def setup(root):
-            (root / 'drawers/assistant/backend.py').write_text(FAKE_BACKEND)
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            log = root / 'launched.json'
-            launcher = root / 'uwsm'
-            launcher.write_text(
-                '#!/usr/bin/env python3\nimport json,sys,pathlib\n'
-                f'pathlib.Path({str(log)!r}).write_text(json.dumps(sys.argv[1:]))\n'
-            )
-            launcher.chmod(0o755)
-            with patch.dict(
-                os.environ, PATH=directory + os.pathsep + os.environ['PATH']
-            ):
-                self.run_qml(
-                    """import QtQuick
-import Quickshell
-import "drawers/assistant"
-ShellRoot {
- property int opened:0
- property int ticks:0
- Connections {target:AssistantService;function onAppOpened(){opened++;}}
- Component.onCompleted: AssistantService.openApp()
- Timer {interval:100;repeat:true;running:true;onTriggered:{
-  if(opened&&++ticks>=3){
-   if(!AssistantService.online||opened!==1)console.error("DISPLAY_FAIL open before connection or duplicate launch");
-   else console.log("DISPLAY_PASS");Qt.quit();
-  }
- }}
- Timer {interval:4000;running:true;onTriggered:{console.error("DISPLAY_FAIL app timeout",AssistantService.error);Qt.quit();}}
-}""",
-                    setup,
-                )
-            self.assertEqual(
-                json.loads(log.read_text()),
-                ['app', '-t', 'service', '--', 'lemonade-web-app'],
-            )
-
-    def test_catalogue_download_pause_resume_and_scoped_memory_release(self):
+    def test_catalogue_download_cancel_retry_and_scoped_memory_release(self):
         def setup(root):
             (root / 'drawers/assistant/backend.py').write_text(FAKE_BACKEND)
 
@@ -2494,6 +2944,7 @@ ShellRoot {
             """import QtQuick
 import QtTest
 import Quickshell
+import Quickshell.Io
 import "ui"
 import "drawers"
 import "drawers/assistant"
@@ -2505,6 +2956,11 @@ ShellRoot {
   AssistantDrawer {id:drawer;x:16;y:40;width:448;height:704;active:true}
  }
  TestCase {id:input;name:"Catalogue download";when:false;parent:window.contentItem}
+ FileView {id:fixture;path:Quickshell.env("XDG_STATE_HOME")+"/fixture.json";blockLoading:true;printErrors:false}
+ Process {id:completeDownload
+  command:["python3","-c","import pathlib,json,sys;p=pathlib.Path(sys.argv[1]);v=json.loads(p.read_text());v.update(new=True,downloads=[]);t=p.with_suffix('.complete');t.write_text(json.dumps(v));t.replace(p)",Quickshell.env("XDG_STATE_HOME")+"/fixture.json"]
+  onExited:AssistantService.refresh()
+ }
  function check(value,message){if(!value)throw new Error(message);}
  function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
  function action(){return find(drawer.modelPopup.contentItem,"assistantModelAction:new");}
@@ -2518,17 +2974,17 @@ ShellRoot {
    check(!find(drawer.modelPopup.contentItem,"assistantModelFilter")&&drawer.modelPopup.rows.map(row=>row.id).join(",")==="code,local,new","picker did not merge and order downloaded models first");
   }else if(stage===2){
    if(AssistantService.checking||!action())return;
-   check(action().visible&&action().enabled&&action().text==="Download model","missing initial download button");
+   check(action().visible&&action().enabled&&action().text==="Download model"&&action().iconName==="download","missing initial download button");
    check(!AssistantService.draft&&!AssistantService.canSend,"initial download test has a prompt");
    input.mouseClick(action());
   }else if(stage===3){
    if(AssistantService.checking)return;
    check(AssistantService.selectedModel==="new"&&AssistantService.downloading&&!AssistantService.modelAvailable,"download selection missing");
    check(drawer.modelPopup.visible&&!AssistantService.draft&&!AssistantService.messages.count,"download closed the picker or changed the chat");
-   check(drawer.modelPopup.progress(AssistantService.selectedDownload)===0.25,"wrong total download progress");
+   check(drawer.modelPopup.progress(AssistantService.selectedDownload)===0.25,"wrong byte progress");
    AssistantService.draft="keep this draft";
    drawer.active=false;
-   check(AssistantService.downloading&&!drawer.modelPopup.visible,"closing drawer cancelled server download");
+   check(AssistantService.downloading&&!drawer.modelPopup.visible,"closing drawer cancelled the router's download");
    drawer.active=true;
   }else if(stage===4){
    if(AssistantService.checking)return;
@@ -2536,35 +2992,46 @@ ShellRoot {
    drawer.modelPopup.open();
   }else if(stage===5){
    if(!action())return;
-   check(action().iconName==="pause","download cannot pause");action().clicked();
+   check(action().iconName==="x"&&action().text==="Cancel download","download cannot be cancelled");action().clicked();
   }else if(stage===6){
    if(AssistantService.checking)return;
-   check(!AssistantService.downloading&&AssistantService.selectedDownload.status==="paused","pause not reflected");
+   check(!AssistantService.downloading&&!AssistantService.selectedDownload&&!AssistantService.modelAvailable,"cancel not reflected");
+   check(action().text==="Download model"&&action().iconName==="download","cancelled download cannot start again");
+   fixture.reload();fixture.waitForJob();check(JSON.parse(fixture.text()).cancelled===1,"cancel was not sent");
    const folder=Quickshell.env("DISPLAY_PREVIEW_DIR");
    if(folder)drawer.modelPopup.contentItem.parent.grabToImage(result=>result.saveToFile(folder+"/assistant-models.png"));
    action().clicked();
   }else if(stage===7){
    if(AssistantService.checking)return;
-   check(AssistantService.modelAvailable&&!AssistantService.downloading,"resumed download did not become ready");
-   check(AssistantService.draft==="keep this draft","download lost draft");
+   check(AssistantService.downloading,"download did not start again");
+   completeDownload.running=true;
   }else if(stage===8){
+   if(completeDownload.running||AssistantService.checking||!AssistantService.modelAvailable)return;
+   check(!AssistantService.downloading&&!action().visible,"finished download still offers a download");
+   check(AssistantService.draft==="keep this draft","download lost draft");
+   fixture.reload();fixture.waitForJob();check(JSON.parse(fixture.text()).manualDownloads===2,"download requests were not sent once each");
+  }else if(stage===9){
    const model=find(drawer.modelPopup.contentItem,"assistantModelRow:new");if(!model)return;
    model.clicked();
    check(!drawer.modelPopup.visible&&AssistantService.selectedModel==="new","installed selection failed");
    AssistantService.chooseModel("local");
    check(AssistantService.canRelease,"loaded idle model cannot release memory");
-   find(header,"assistantNew").clicked();
+   find(header.item,"assistantNew").clicked();
    check(!AssistantService.draft&&!!AssistantService.selectedLoaded,"new chat did not clear the draft while keeping the model loaded");
    AssistantService.draft="keep after unload";
-   const release=find(header,"assistantRelease");
+   const release=find(header.item,"assistantRelease");
    check(release.enabled,"header memory release is unavailable");
    release.clicked();
-  }else if(stage===9){
-   if(AssistantService.checking)return;
-   check(!AssistantService.selectedLoaded&&!AssistantService.canRelease,"release did not follow Lemonade state");
-   check(AssistantService.draft==="keep after unload","memory release discarded the draft");
-   drawer.width=308;drawer.height=408;drawer.modelPopup.open();
   }else if(stage===10){
+   if(AssistantService.checking)return;
+   check(!AssistantService.selectedLoaded&&!AssistantService.canRelease,"release did not follow the router's state");
+   check(AssistantService.draft==="keep after unload","memory release discarded the draft");
+   AssistantService.loaded=[{id:"local",state:"loading",busy:false,pinned:false}];
+   check(!AssistantService.canRelease&&!find(header.item,"assistantRelease").enabled,"a loading model can be released");
+   AssistantService.loaded=[{id:"local",state:"sleeping",busy:false,pinned:false}];
+   check(AssistantService.canRelease,"a sleeping model cannot be released");
+   drawer.width=308;drawer.height=408;drawer.modelPopup.open();
+  }else if(stage===11){
    check(drawer.modelPopup.width<=drawer.width,"picker exceeds narrow drawer");
    drawer.active=false;
    check(!drawer.modelPopup.visible,"dismissal retained picker");
@@ -2601,7 +3068,9 @@ ShellRoot {
   if(stage===0){
    if(!AssistantService.checked||AssistantService.checking)return;
    check(AssistantService.online&&AssistantService.models.length===3,"existing server status missing");
-   check(find(header.item,"assistantOpenApp").enabled&&find(header.item,"assistantOpenApp").iconName==="citrus"&&find(header.item,"assistantServer").text==="Stop Lemonade","header service control missing");
+   check(find(header.item,"assistantServer").text==="Stop llama.cpp"&&find(header.item,"assistantServer").enabled,"header service control missing");
+   check(!find(header.item,"assistantOpenApp"),"the header still opens another app");
+   check(!find(page.item.optionsPopup.contentItem,"assistantBackend"),"options still offer an inference backend");
    check(!find(page.item.optionsPopup.contentItem,"assistantServer"),"options duplicates service control");
    check(!find(page.item,"assistantStart")&&!find(page.item,"assistantManageModels"),"duplicate empty-state actions");
    check(AssistantService.selectedModel==="local","loaded model not selected");
@@ -2640,6 +3109,7 @@ ShellRoot {
   }else if(stage===6){
    if(AssistantService.checking)return;
    check(!AssistantService.online&&find(page.item,"assistantComposer").enabled,"stopping disabled draft entry");
+   check(find(header.item,"assistantServer").text==="Start llama.cpp","stopped server offers no start");
    const folder=Quickshell.env("DISPLAY_PREVIEW_DIR");
    if(folder)page.item.grabToImage(result=>result.saveToFile(folder+"/assistant-offline.png"));
    AssistantService.draft="hello";check(AssistantService.send(),"send did not reconnect");AssistantService.draft="next prompt";
@@ -3316,12 +3786,11 @@ HARNESS
                         new=False,
                         downloads=[
                             dict(
-                                id='model:new',
-                                type='model',
                                 model_name='new',
-                                status='error',
+                                repository='fixture/new-GGUF:Q4_K_M',
                                 running=False,
-                                error='Network unreachable',
+                                status='error',
+                                error='The download did not finish.',
                             )
                         ],
                     )
@@ -3350,11 +3819,13 @@ HARNESS
   }else if(stage===1){
    if(!action()||AssistantService.checking)return;
    check(action().visible&&action().enabled&&action().text==="Retry download"&&action().iconName==="download","a failed download offers no retry");
+   const tip=find(drawer.modelPopup.contentItem,"assistantModelRow:new").data.find(item=>item.objectName==="assistantModelToolTip:new");
+   check(tip.text.includes("The download did not finish."),"the failure is not explained: "+tip.text);
    action().clicked();
   }else if(stage===2){
    if(AssistantService.checking)return;
-   check(!AssistantService.error&&AssistantService.models.find(row=>row.id==="new").downloaded&&!AssistantService.downloads.length,"retry did not restart the download: "+AssistantService.error);
-   check(!action().visible&&find(drawer.modelPopup.contentItem,"assistantModelDelete:new").visible,"finished download still offers retry");
+   check(!AssistantService.error&&AssistantService.downloading&&AssistantService.selectedDownload.running,"retry did not restart the download: "+AssistantService.error);
+   check(action().text==="Cancel download"&&action().iconName==="x","a restarted download cannot be cancelled");
    console.log("DISPLAY_PASS");Qt.quit();
   }
   stage++;tries=0;

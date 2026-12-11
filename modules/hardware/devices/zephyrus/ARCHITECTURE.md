@@ -9,6 +9,15 @@ changes can route them elsewhere. Gamescope selects the output's GPU; Steam and
 games use the discrete GPU through switcheroo-control. See the
 [gaming launcher](../../../gaming/gamescope-session/ARCHITECTURE.md).
 
+Local inference uses the RX 6800S only. User-unit drop-ins set Mesa's
+device-select layer (`MESA_VK_DEVICE_SELECT=1002:73ef` with
+`MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1`) for the
+[llama.cpp router](../../../ai/llama-cpp/ARCHITECTURE.md) and Pip's
+[transcriber](../../../desktop/quickshell/ARCHITECTURE.md#transcription);
+otherwise ggml splits the router's layers across both Vulkan devices, starting
+with the 680M, and whisper.cpp picks the 680M. In Eco mode, without
+the dGPU, Mesa falls back to its default device.
+
 ## Keyboard lighting
 
 `symlinks/home/.config/devices/keyboard/backends/asus.py` supplies the ASUS provider

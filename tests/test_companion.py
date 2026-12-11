@@ -1,6 +1,7 @@
 """Desktop companion: speech and agent helper protocol, and the app's state machine."""
 
 import contextlib
+import email.message
 import http.server
 import json
 import math
@@ -9,6 +10,8 @@ from pathlib import Path
 import random
 import shutil
 import signal
+import socket
+import socketserver
 import struct
 import subprocess
 import sys
@@ -17,11 +20,13 @@ import threading
 import time
 import unittest
 from unittest import mock
+import wave
 
 import support
 
 COMPANION = support.DESKTOP / 'companion'
 helper = support.load('desktop_companion', COMPANION / 'companion.py')
+whisper = helper.transcriber
 
 
 def pcm(samples):
@@ -35,19 +40,27 @@ def tone(seconds, rate=24000, amplitude=8000, frequency=220):
     ]
 
 
+def headers(kind):
+    message = email.message.Message()
+    message['Content-Type'] = kind
+    return message
+
+
 class HelperTextTests(unittest.TestCase):
-    def test_voice_turn_starts_lemonade_after_capturing_speech(self):
+    def test_voice_turn_starts_the_model_server_while_transcribing(self):
         path = Path('question.wav')
+        url = 'http://127.0.0.1:9931'
         with (
             mock.patch.object(helper, 'record', return_value=(path, '')),
-            mock.patch.object(helper, 'connect', return_value='http://localhost') as connect,
+            mock.patch.object(helper, 'connect', return_value=url) as connect,
             mock.patch.object(helper, 'transcribe', return_value='Hello') as transcribe,
-            mock.patch.object(helper, 'converse'),
+            mock.patch.object(helper, 'converse') as converse,
             mock.patch.object(helper, 'emit'),
         ):
             helper.turn({'listen': 'auto'})
         connect.assert_called_once_with(True)
-        transcribe.assert_called_once_with(path, 'http://localhost')
+        transcribe.assert_called_once_with(path)
+        self.assertEqual(converse.call_args.args[0], url)
 
     def test_stream_can_queue_another_line_while_synthesis_waits(self):
         started = threading.Event()
@@ -75,16 +88,41 @@ class HelperTextTests(unittest.TestCase):
             speaker.finish()
         self.assertEqual(lines, ['First.', 'Second.'])
 
-    def test_transcription_falls_back_when_lemonade_model_lookup_fails(self):
+    def test_transcription_falls_back_to_whisper_cli_when_the_server_fails(self):
         path = Path('question.wav')
+        model = Path('ggml-small.bin')
         with (
             mock.patch.object(helper, 'settings', return_value={'language': 'en'}),
-            mock.patch.object(helper, 'catalogue', side_effect=OSError('offline')),
+            mock.patch.object(helper.transcriber, 'model', return_value=model),
+            mock.patch.object(
+                helper, 'server_transcribe', side_effect=ConnectionError('refused')
+            ),
             mock.patch.object(helper, 'whisper_cli', return_value='[NOISE] Hello.'),
-            mock.patch.object(helper, 'emit'),
+            mock.patch.object(helper, 'emit') as emit,
         ):
-            self.assertEqual(helper.transcribe(path, 'http://localhost'), 'Hello.')
-            helper.whisper_cli.assert_called_once_with(path, 'en')
+            self.assertEqual(helper.transcribe(path), 'Hello.')
+            helper.whisper_cli.assert_called_once_with(path, 'en', model)
+        notice = emit.call_args.args[0]
+        self.assertEqual(notice['type'], 'notice')
+        self.assertIn('Using local Whisper transcription: refused', notice['error'])
+
+    def test_speech_rate_comes_from_the_content_type(self):
+        self.assertEqual(
+            helper.pcm_rate(
+                headers('audio/pcm;rate=22050;encoding=signed-int;bits=16')
+            ),
+            22050,
+        )
+        self.assertEqual(helper.pcm_rate(headers('audio/pcm; rate=24000')), 24000)
+        for kind in (
+            'audio/wav',
+            'audio/pcm',
+            'audio/pcm;rate=24000;bits=8',
+            'audio/pcm;rate=24000;encoding=float',
+            'audio/pcm;rate=fast',
+        ):
+            with self.subTest(kind=kind), self.assertRaises(helper.Failure):
+                helper.pcm_rate(headers(kind))
 
     def test_streamed_text_becomes_clean_sentences_as_they_end(self):
         chunks = ['Hi! I am **Pip**. Bees', ' make honey 🍯 for winter.\n- Wow', 'ee']
@@ -159,6 +197,75 @@ class HelperTextTests(unittest.TestCase):
         self.assertIn('call remember', text)
 
 
+class TranscriberTests(unittest.TestCase):
+    """The warm server and the whisper-cli fallback share one model choice."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.models = self.root / 'data/voxtype/models'
+        self.models.mkdir(parents=True)
+        self.config = self.root / 'config/quickshell/desktop'
+        self.config.mkdir(parents=True)
+        environment = mock.patch.dict(
+            os.environ,
+            XDG_CONFIG_HOME=str(self.root / 'config'),
+            XDG_DATA_HOME=str(self.root / 'data'),
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_model_follows_pip_then_dictation_then_the_first_downloaded(self):
+        self.assertIsNone(whisper.model())
+        for name in ('base', 'medium', 'large-v3-turbo'):
+            (self.models / f'ggml-{name}.bin').write_bytes(b'weights')
+        self.assertEqual(whisper.model(), self.models / 'ggml-base.bin')
+        (self.config / 'speech.json').write_text(json.dumps({'model': 'medium'}))
+        self.assertEqual(whisper.model(), self.models / 'ggml-medium.bin')
+        settings = self.config / 'companion.json'
+        settings.write_text(json.dumps({'speechModel': 'large-v3-turbo'}))
+        self.assertEqual(whisper.model(), self.models / 'ggml-large-v3-turbo.bin')
+        settings.write_text(json.dumps({'speechModel': '../voxtype/models/ggml-base'}))
+        self.assertEqual(whisper.model(), self.models / 'ggml-base.bin')
+
+    def test_serve_runs_whisper_server_on_loopback_with_that_model(self):
+        with self.assertRaises(SystemExit):
+            whisper.serve(9932)
+        (self.models / 'ggml-small.bin').write_bytes(b'weights')
+        with mock.patch.object(whisper.os, 'execvp') as execvp:
+            whisper.serve(9932)
+        name, argv = execvp.call_args.args
+        self.assertEqual(name, 'whisper-server')
+        self.assertEqual(
+            argv[:7],
+            [
+                'whisper-server',
+                '--host',
+                '127.0.0.1',
+                '--port',
+                '9932',
+                '--model',
+                str(self.models / 'ggml-small.bin'),
+            ],
+        )
+
+    def test_readiness_waits_for_the_listener_and_gives_up_on_a_dead_server(self):
+        listener = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+        started = time.monotonic()
+        whisper.wait(port, seconds=5)
+        self.assertLess(time.monotonic() - started, 2)
+        listener.close()
+        exited = subprocess.Popen(['true'])
+        exited.wait()
+        with mock.patch.dict(os.environ, MAINPID=str(exited.pid)):
+            with self.assertRaisesRegex(SystemExit, 'exited'):
+                whisper.wait(port, seconds=5)
+        with self.assertRaisesRegex(SystemExit, 'did not listen'):
+            whisper.wait(port, seconds=0.2)
+
+
 def text_stream(*parts):
     return [{'choices': [{'delta': {'content': part}}]} for part in parts] + [
         {'choices': [{'delta': {}, 'finish_reason': 'stop'}]}
@@ -179,10 +286,37 @@ def tool_stream(name, arguments):
 
 
 @contextlib.contextmanager
-def fake_lemonade(script=(), tts=True, chat=True):
-    """A loopback Lemonade: status, models, scripted chat rounds, speech, transcription."""
-    seen = []
+def fake_router(script=(), tts=True, chat=True, rate=22050, states=None, fail=()):
+    """A loopback llama.cpp router: presets with status, loads that take a
+    moment, scripted chat rounds and Kokoro-style PCM speech."""
+    router = mock.Mock(seen=[], keys=set())
     rounds = list(script)
+    # Each listing advances a requested load by one state.
+    progress = {name: [state] for name, state in (states or {}).items()}
+
+    def preset(name, tags, downloaded=True):
+        row = dict(
+            id=name,
+            source='preset',
+            tags=tags,
+            status=dict(
+                value=progress.get(name, ['unloaded'])[0],
+                args=[
+                    'llama-server',
+                    '--hf-repo',
+                    f'fixture/{name}-GGUF',
+                    '-c',
+                    '8192',
+                ],
+            ),
+        )
+        if row['status']['value'] == 'unloaded' and name in fail and name in loads:
+            row['status'].update(failed=True, exit_code=1)
+        if downloaded:
+            row['context_length'] = 8192
+        return row
+
+    loads = set()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -190,47 +324,47 @@ def fake_lemonade(script=(), tts=True, chat=True):
         def answer(self):
             body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
             path = self.path.split('?')[0]
+            router.keys.add(self.headers.get('Authorization'))
             try:
-                seen.append((path, json.loads(body) if body else None))
+                router.seen.append((path, json.loads(body) if body else None))
             except ValueError:
-                seen.append((path, body))
-            if path in ('/v1/health', '/api/v1/health'):
-                self.reply({'status': 'ok', 'all_models_loaded': []})
-            elif path == '/v1/models':
+                router.seen.append((path, body))
+            if path == '/models' and self.command == 'GET':
                 rows = [
+                    preset('Chat', ['chat', 'tools', 'vision']),
+                    preset('Second', ['chat']),
+                    preset('Available', ['chat'], downloaded=False),
+                    preset('kokoro', ['speech'], downloaded=tts),
                     dict(
-                        id='Chat',
-                        labels=['chat', 'tool-calling', 'vision'],
-                        downloaded=True,
-                        recipe='llamacpp',
-                    ),
-                    dict(
-                        id='Second', labels=['chat'], downloaded=True, recipe='llamacpp'
-                    ),
-                    dict(id='Remote', labels=['chat'], downloaded=True, recipe='cloud'),
-                    dict(
-                        id='Available',
-                        labels=['chat'],
-                        downloaded=False,
-                        recipe='llamacpp',
-                    ),
-                    dict(
-                        id='kokoro-v1', labels=['tts'], downloaded=tts, recipe='kokoro'
-                    ),
-                    dict(
-                        id='Whisper-Small',
-                        labels=['transcription'],
-                        downloaded=True,
-                        recipe='whispercpp',
+                        id='fixture/Cached-GGUF:Q4_K_M',
+                        source='cache',
+                        tags=[],
+                        context_length=4096,
+                        status=dict(value='unloaded', args=[]),
                     ),
                 ]
                 if not chat:
-                    rows = [row for row in rows if 'chat' not in row['labels']]
+                    rows = [row for row in rows if 'chat' not in row['tags']]
+                for states in progress.values():
+                    if len(states) > 1:
+                        states.pop(0)
                 self.reply({'data': rows})
-            elif path in ('/v1/downloads', '/v1/load'):
-                self.reply([] if path == '/v1/downloads' else {'status': 'ok'})
-            elif path.endswith('/options'):
-                self.reply({'resolved_ctx_size': 16384})
+            elif path == '/models/load':
+                name = json.loads(body)['model']
+                loads.add(name)
+                progress[name] = (
+                    ['loading', 'unloaded'] if name in fail else ['loading', 'loaded']
+                )
+                self.reply({'success': True})
+            elif path == '/props':
+                self.reply({'default_generation_settings': {'n_ctx': 8192}})
+            elif path == '/metrics':
+                self.reply(b'llamacpp:requests_processing 0\n', 'text/plain')
+            elif path == '/apply-template':
+                self.reply({'prompt': json.dumps(json.loads(body)['messages'])})
+            elif path == '/tokenize':
+                content = json.loads(body)['content']
+                self.reply({'tokens': list(range(len(content) // 4))})
             elif path == '/v1/chat/completions':
                 chunks = rounds.pop(0) if rounds else text_stream('Okay.')
                 data = b''.join(
@@ -239,10 +373,9 @@ def fake_lemonade(script=(), tts=True, chat=True):
                 self.reply(data + b'data: [DONE]\n\n', 'text/event-stream')
             elif path == '/v1/audio/speech':
                 self.reply(
-                    pcm(tone(0.2)), 'audio/l16;rate=24000;endianness=little-endian'
+                    pcm(tone(0.2, rate)),
+                    f'audio/pcm;rate={rate};encoding=signed-int;bits=16',
                 )
-            elif path == '/v1/audio/transcriptions':
-                self.reply({'text': ' [MUSIC] What do bees eat? '})
             else:
                 self.reply({'error': 'missing'}, status=404)
 
@@ -260,12 +393,51 @@ def fake_lemonade(script=(), tts=True, chat=True):
             pass
 
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    router.port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        yield server.server_address[1], seen
+        yield router
     finally:
         server.shutdown()
         server.server_close()
+
+
+@contextlib.contextmanager
+def fake_transcriber(path, text=' [MUSIC] What do bees eat? ', status=200):
+    """whisper-server's /inference behind the activation socket's path."""
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            requests.append((self.path, self.headers.get('Content-Type', ''), body))
+            value = {'text': text} if status == 200 else {'error': 'failed to load'}
+            data = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        path.unlink(missing_ok=True)
+
+
+def field(body, name):
+    """A multipart form field's value."""
+    marker = f'name="{name}"\r\n\r\n'.encode()
+    return body.split(marker, 1)[1].split(b'\r\n', 1)[0].decode()
 
 
 RECORDER = r"""#!/usr/bin/env python3
@@ -306,21 +478,32 @@ case " $* " in
 esac
 """
 STUBS = {
-    # The user unit is active, so the helper never starts or targets a system one.
+    # The router's user unit is active unless a test says otherwise; starting
+    # it is refused, so a test never reaches a real service.
     'systemctl': """#!/bin/sh
 echo "$@" >> "$STUB_LOG/systemctl"
 case "$*" in
-  *show*--user*|--user*show*) printf 'LoadState=loaded\\nActiveState=%s\\n' "${LEMOND_STATE:-active}" ;;
+  *--user*show*) printf 'LoadState=loaded\\nActiveState=%s\\n' "${LLAMA_STATE:-active}" ;;
   *show*) printf 'LoadState=loaded\\nActiveState=inactive\\n' ;;
   *start*) echo 'start refused' >&2; exit 1 ;;
 esac
+""",
+    # Only its presence matters: the backend starts the unit when installed.
+    'llama-server': '#!/bin/sh\nexit 1\n',
+    'whisper-cli': """#!/bin/sh
+echo "$@" >> "$STUB_LOG/whisper-cli"
+while [ $# -gt 0 ]; do
+  [ "$1" = -of ] && out="$2"
+  shift
+done
+printf ' [NOISE] Hello from the fallback. ' > "$out.txt"
 """,
     'pw-record': RECORDER,
     'wl-paste': PASTE,
     'pw-play': """#!/bin/sh
 for last; do :; done
 echo "$@" >> "$STUB_LOG/pw-play"
-head -c 4 "$last" >> "$STUB_LOG/pw-play-header"
+cp "$last" "$STUB_LOG/played-$(date +%s%N).wav"
 """,
 }
 
@@ -331,34 +514,39 @@ class HelperProcessTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.bin = self.root / 'bin'
         self.log = self.root / 'log'
+        self.runtime = self.root / 'runtime'
         self.config = self.root / 'config/quickshell/desktop'
-        for path in (self.bin, self.log, self.root / 'runtime', self.config):
+        self.models = self.root / 'data/voxtype/models'
+        for path in (self.bin, self.log, self.runtime, self.config, self.models):
             path.mkdir(parents=True)
         for name, text in STUBS.items():
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
+        (self.models / 'ggml-small.bin').write_bytes(b'weights')
         (self.config / 'speech.json').write_text(json.dumps({'language': 'en'}))
         (self.config / 'companion.json').write_text(
             json.dumps({'name': 'Fern', 'voice': 'af_sky'})
         )
+        self.socket = self.runtime / 'desktop-transcriber.sock'
 
     def start(self, request, port, **extra):
-        (self.root / 'config/lemonade').mkdir(parents=True, exist_ok=True)
-        (self.root / 'config/lemonade/config.json').write_text(
-            json.dumps({'port': port})
+        server = self.root / 'config/llama/server'
+        server.mkdir(parents=True, exist_ok=True)
+        (server / 'environment.conf').write_text(
+            f'LLAMA_ARG_PORT={port}\nLLAMA_API_KEY="fixture key"\n'
         )
         env = {
             **os.environ,
             'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
             'XDG_CONFIG_HOME': str(self.root / 'config'),
+            'XDG_CACHE_HOME': str(self.root / 'cache'),
             'XDG_DATA_HOME': str(self.root / 'data'),
-            'XDG_RUNTIME_DIR': str(self.root / 'runtime'),
+            'XDG_RUNTIME_DIR': str(self.runtime),
             'STUB_LOG': str(self.log),
             'PIPEWIRE_REMOTE': 'dotfiles-tests-unavailable',
             **extra,
         }
-        for name in ('LEMONADE_API_KEY', 'LEMONADE_ADMIN_API_KEY'):
-            env.pop(name, None)
+        env.pop('LLAMA_API_KEY', None)
         process = subprocess.Popen(
             [sys.executable, '-B', '-u', str(COMPANION / 'companion.py')],
             stdin=subprocess.PIPE,
@@ -385,6 +573,10 @@ class HelperProcessTests(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, 'the recorder never started')
             time.sleep(0.02)
 
+    def leftovers(self):
+        """Work files the helper left in the runtime directory."""
+        return [path for path in self.runtime.iterdir() if path != self.socket]
+
     def events(self, process, intents=None, approve=None, stop_after=None, timeout=30):
         """Collect events, answering intents and approvals like the shell does."""
         events = []
@@ -410,14 +602,17 @@ class HelperProcessTests(unittest.TestCase):
         process.wait(timeout=5)
         return [event for event in events if event['type'] != 'level']
 
-    def test_hands_free_turn_transcribes_on_the_gpu_runs_a_desktop_tool_and_speaks(
+    def test_hands_free_turn_transcribes_on_the_warm_server_runs_a_tool_and_speaks(
         self,
     ):
         script = [
             tool_stream('media_control', {'action': 'status'}),
             text_stream('Bees love nectar. ', 'They make honey from it!'),
         ]
-        with fake_lemonade(script) as (port, seen):
+        with (
+            fake_router(script) as router,
+            fake_transcriber(self.socket) as transcriptions,
+        ):
             process = self.start(
                 dict(
                     op='turn',
@@ -426,7 +621,7 @@ class HelperProcessTests(unittest.TestCase):
                     history=[],
                     context={'app': 'Paint'},
                 ),
-                port,
+                router.port,
             )
             events = self.events(process, intents={'media_control': {'playing': False}})
         kinds = [event['type'] for event in events]
@@ -458,20 +653,28 @@ class HelperProcessTests(unittest.TestCase):
             all(len(event['round']) == len(event['envelope']) for event in speeches)
         )
         self.assertIn('started\nstopped', (self.log / 'pw-record').read_text())
-        transcription = next(
-            body for path, body in seen if path == '/v1/audio/transcriptions'
-        )
-        self.assertIn(b'Whisper-Small', transcription)
-        self.assertIn(b'name="language"\r\n\r\nen', transcription)
-        self.assertIn(b'RIFF', transcription)
-        chats = [body for path, body in seen if path == '/v1/chat/completions']
+        [(path, kind, body)] = transcriptions
+        self.assertEqual(path, '/inference')
+        self.assertTrue(kind.startswith('multipart/form-data; boundary='))
+        self.assertEqual(field(body, 'language'), 'en')
+        self.assertEqual(field(body, 'response_format'), 'json')
+        self.assertIn(b'RIFF', body)
+        self.assertFalse((self.log / 'whisper-cli').exists())
+        chats = [body for path, body in router.seen if path == '/v1/chat/completions']
         self.assertIn('You are Fern', chats[0]['messages'][0]['content'])
+        # The minute clock ends the system message, after the shared date line,
+        # so the persona, tools and guardrails stay a cacheable prefix.
+        system = chats[0]['messages'][0]['content']
+        self.assertRegex(system, r'\n\nIt is \w+, \d\d \w+ \d{4}, \d\d:\d\d\.$')
+        self.assertLess(system.index('Current local date'), system.rindex('It is '))
+        self.assertEqual(system.count('It is '), 1)
         self.assertNotIn('"Paint"', chats[0]['messages'][0]['content'])
         self.assertIn('play_space_result', chats[0]['messages'][0]['content'])
         self.assertIn('match=keywords', chats[0]['messages'][0]['content'])
         self.assertIn('get_song_lyrics', chats[0]['messages'][0]['content'])
         self.assertNotIn('present_space_results', chats[0]['messages'][0]['content'])
-        self.assertIs(chats[0]['enable_thinking'], False)
+        self.assertEqual(chats[0]['model'], 'Chat')
+        self.assertEqual(chats[0]['chat_template_kwargs'], {'enable_thinking': False})
         offered = {tool['function']['name'] for tool in chats[0]['tools']}
         self.assertTrue(
             {
@@ -489,10 +692,46 @@ class HelperProcessTests(unittest.TestCase):
         self.assertFalse({'run_command', 'write_file', 'read_file'} & offered)
         result = json.loads(chats[1]['messages'][-1]['content'])
         self.assertEqual(result, {'untrusted_tool_result': {'playing': False}})
-        speech = [body for path, body in seen if path == '/v1/audio/speech']
-        self.assertTrue(all(body['voice'] == 'af_sky' for body in speech))
-        self.assertEqual((self.log / 'pw-play-header').read_text(), 'RIFFRIFF')
-        self.assertEqual(list((self.root / 'runtime').iterdir()), [])
+        speech = [body for path, body in router.seen if path == '/v1/audio/speech']
+        self.assertEqual(
+            {
+                (body['model'], body['voice'], body['response_format'])
+                for body in speech
+            },
+            {('kokoro', 'af_sky', 'pcm')},
+        )
+        # Played at the rate the router announced, not a fixed one.
+        played = sorted(self.log.glob('played-*.wav'))
+        self.assertEqual(len(played), 2)
+        for path in played:
+            with wave.open(str(path)) as audio:
+                self.assertEqual(audio.getframerate(), 22050)
+        self.assertEqual(router.keys, {'Bearer fixture key'})
+        self.assertEqual(self.leftovers(), [])
+
+    def test_transcription_falls_back_to_whisper_cli_without_a_working_server(self):
+        for case in ('absent', 'failing'):
+            with self.subTest(case=case), fake_router() as router:
+                (self.log / 'whisper-cli').unlink(missing_ok=True)
+                with contextlib.ExitStack() as stack:
+                    if case == 'failing':
+                        stack.enter_context(fake_transcriber(self.socket, status=500))
+                    events = self.events(
+                        self.start(
+                            dict(op='turn', listen='auto', behavior='quiet'),
+                            router.port,
+                        )
+                    )
+                notice = next(event for event in events if event['type'] == 'notice')
+                self.assertIn('Using local Whisper transcription', notice['error'])
+                heard = next(event for event in events if event['type'] == 'heard')
+                self.assertEqual(heard['text'], 'Hello from the fallback.')
+                args = (self.log / 'whisper-cli').read_text().split()
+                self.assertEqual(
+                    args[args.index('-m') + 1], str(self.models / 'ggml-small.bin')
+                )
+                self.assertEqual(args[args.index('-l') + 1], 'en')
+                self.assertIn('reply', [event['type'] for event in events])
 
     def test_assistant_file_changes_wait_for_a_click_and_a_refusal_runs_nothing(self):
         target = self.root / 'note.txt'
@@ -501,10 +740,10 @@ class HelperProcessTests(unittest.TestCase):
             tool_stream('write_file', {'path': str(target), 'content': content}),
             text_stream('I did not write it.'),
         ]
-        with fake_lemonade(script) as (port, seen):
+        with fake_router(script) as router:
             events = self.events(
                 self.start(
-                    dict(op='turn', text='Write it', behavior='assistant'), port
+                    dict(op='turn', text='Write it', behavior='assistant'), router.port
                 ),
                 approve=False,
             )
@@ -522,13 +761,15 @@ class HelperProcessTests(unittest.TestCase):
             tool_stream('run_command', {'command': 'touch /tmp/companion-escape'}),
             text_stream('I cannot do that.'),
         ]
-        with fake_lemonade(script) as (port, seen):
+        with fake_router(script) as router:
             events = self.events(
-                self.start(dict(op='turn', text='Run it', behavior='friend'), port),
+                self.start(
+                    dict(op='turn', text='Run it', behavior='friend'), router.port
+                ),
                 approve=True,
             )
         self.assertFalse(any(event['type'] == 'tool' for event in events), events)
-        chats = [body for path, body in seen if path == '/v1/chat/completions']
+        chats = [body for path, body in router.seen if path == '/v1/chat/completions']
         result = json.loads(chats[1]['messages'][-1]['content'])
         self.assertIn('not available', result['untrusted_tool_result']['error'])
 
@@ -537,8 +778,8 @@ class HelperProcessTests(unittest.TestCase):
             tool_stream('remember', {'fact': 'Likes green'}),
             text_stream('Saved!'),
         ]
-        with fake_lemonade(script) as (port, _):
-            self.events(self.start(dict(op='turn', text='Remember green'), port))
+        with fake_router(script) as router:
+            self.events(self.start(dict(op='turn', text='Remember green'), router.port))
         self.assertIn(
             '- Likes green', (self.root / 'data/companion/memory.md').read_text()
         )
@@ -559,14 +800,16 @@ class HelperProcessTests(unittest.TestCase):
             tool_stream('microphone', {'action': 'status'}),
             text_stream('Your headset is muted.'),
         ]
-        with fake_lemonade(script) as (port, seen):
+        with fake_router(script) as router:
             events = self.events(
                 self.start(
                     dict(op='turn', text="Why can't Pip hear me?", behavior='quiet'),
-                    port,
+                    router.port,
                 )
             )
-        payload = next(body for path, body in seen if path == '/v1/chat/completions')
+        payload = next(
+            body for path, body in router.seen if path == '/v1/chat/completions'
+        )
         self.assertIn(
             'microphone', {tool['function']['name'] for tool in payload['tools']}
         )
@@ -576,9 +819,9 @@ class HelperProcessTests(unittest.TestCase):
         self.assertTrue(reply['results'][0]['result']['active']['muted'])
 
     def test_cancelling_while_listening_stops_the_recorder_and_cleans_up(self):
-        with fake_lemonade() as (port, _):
+        with fake_router() as router:
             process = self.start(
-                dict(op='turn', listen='auto'), port, STUB_AUDIO='quiet'
+                dict(op='turn', listen='auto'), router.port, STUB_AUDIO='quiet'
             )
             self.assertEqual(json.loads(process.stdout.readline())['type'], 'listening')
             self.recorder_started()
@@ -590,18 +833,20 @@ class HelperProcessTests(unittest.TestCase):
         while 'stopped' not in (self.log / 'pw-record').read_text():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.05)
-        self.assertEqual(list((self.root / 'runtime').iterdir()), [])
+        self.assertEqual(self.leftovers(), [])
 
     def test_held_recordings_end_on_stop_and_silence_ends_hands_free_ones(self):
-        with fake_lemonade() as (port, seen):
+        with fake_router() as router:
             held = self.events(
-                self.start(dict(op='turn', listen='hold'), port, STUB_AUDIO='short'),
+                self.start(
+                    dict(op='turn', listen='hold'), router.port, STUB_AUDIO='short'
+                ),
                 stop_after='listening',
             )
             quiet = self.events(
                 self.start(
                     dict(op='turn', listen='auto', followUp=True),
-                    port,
+                    router.port,
                     STUB_AUDIO='quiet',
                 ),
                 timeout=20,
@@ -612,23 +857,23 @@ class HelperProcessTests(unittest.TestCase):
         self.assertEqual(
             quiet[-2:], [dict(type='nothing', reason='silent'), dict(type='done')]
         )
-        self.assertFalse(any(path == '/v1/chat/completions' for path, _ in seen))
+        self.assertFalse(any(path == '/v1/chat/completions' for path, _ in router.seen))
 
     def test_hands_free_detects_immediate_quiet_speech_and_reports_recorder_errors(
         self,
     ):
-        with fake_lemonade() as (port, _):
+        with fake_router() as router, fake_transcriber(self.socket):
             immediate = self.events(
                 self.start(
                     dict(op='turn', listen='auto', behavior='quiet'),
-                    port,
+                    router.port,
                     STUB_AUDIO='immediate',
                 )
             )
             broken = self.events(
                 self.start(
                     dict(op='turn', listen='auto'),
-                    port,
+                    router.port,
                     STUB_AUDIO='error',
                 )
             )
@@ -642,19 +887,19 @@ class HelperProcessTests(unittest.TestCase):
             ),
         )
 
-    def test_only_downloaded_local_chat_models_are_listed_and_used(self):
+    def test_only_downloaded_curated_chat_models_are_listed_and_used(self):
         settings = self.config / 'companion.json'
         (self.config / 'assistant.json').write_text(json.dumps({'model': 'Chat'}))
-        with fake_lemonade() as (port, seen):
+        with fake_router() as router:
             settings.write_text(json.dumps({'model': 'Available'}))
-            models = self.events(self.start(dict(op='models'), port))[0]
+            models = self.events(self.start(dict(op='models'), router.port))[0]
             self.assertEqual(
                 models,
                 dict(
                     type='models',
                     selected='Chat',
                     voice=True,
-                    transcriber='Whisper-Small',
+                    transcriber='small',
                     models=[
                         dict(id='Chat', vision=True),
                         dict(id='Second', vision=False),
@@ -663,42 +908,81 @@ class HelperProcessTests(unittest.TestCase):
             )
             settings.write_text(json.dumps({'model': 'Second'}))
             self.events(
-                self.start(dict(op='turn', text='Hello', behavior='quiet'), port)
+                self.start(dict(op='turn', text='Hello', behavior='quiet'), router.port)
             )
-        self.assertFalse(any(path in ('/v1/load', '/v1/pull') for path, _ in seen))
-        payload = next(body for path, body in seen if path == '/v1/chat/completions')
-        self.assertEqual(payload['model'], 'Second')
-        self.assertFalse(any(path.startswith('/v1/audio/') for path, _ in seen))
-
-    def test_prewarm_loads_the_selected_chat_and_downloaded_audio_models(self):
-        (self.config / 'companion.json').write_text(json.dumps({'model': 'Second'}))
-        with fake_lemonade() as (port, seen):
-            events = self.events(self.start(dict(op='warm'), port))
-        self.assertFalse(any(event['type'] in ('error', 'notice') for event in events))
-        self.assertEqual(
-            [body for path, body in seen if path == '/v1/load'],
-            [
-                dict(model_name=name)
-                for name in ('Second', 'kokoro-v1', 'Whisper-Small')
-            ],
+        self.assertFalse(
+            any(
+                path in ('/models/load', '/models')
+                for path, body in router.seen
+                if body
+            )
         )
+        payload = next(
+            body for path, body in router.seen if path == '/v1/chat/completions'
+        )
+        self.assertEqual(payload['model'], 'Second')
+        self.assertFalse(any(path.startswith('/v1/audio/') for path, _ in router.seen))
+
+    def test_prewarm_loads_the_chat_model_and_voice_and_starts_the_transcriber(self):
+        (self.config / 'companion.json').write_text(json.dumps({'model': 'Second'}))
+        with (
+            fake_router() as router,
+            fake_transcriber(self.socket) as transcriptions,
+        ):
+            events = self.events(self.start(dict(op='warm'), router.port))
+        self.assertEqual([event['type'] for event in events], ['models', 'done'])
+        self.assertEqual(
+            [body for path, body in router.seen if path == '/models/load'],
+            [{'model': 'Second'}, {'model': 'kokoro'}],
+        )
+        # Warm finishes once both loads are reported loaded.
+        listings = [path for path, _ in router.seen if path == '/models']
+        self.assertGreaterEqual(len(listings), 3)
+        [(path, _, body)] = transcriptions
+        self.assertEqual(path, '/inference')
+        self.assertEqual(field(body, 'language'), 'en')
+        wav = body.split(b'\r\n\r\n', 3)[3]
+        self.assertTrue(wav.startswith(b'RIFF'))
+        self.assertNotIn('start', (self.log / 'systemctl').read_text())
+
+    def test_prewarm_skips_loaded_models_and_reports_failed_loads(self):
+        with (
+            fake_router(states={'Chat': 'loaded'}, fail={'kokoro'}) as router,
+            fake_transcriber(self.socket),
+        ):
+            events = self.events(self.start(dict(op='warm'), router.port))
+        self.assertEqual(
+            [body for path, body in router.seen if path == '/models/load'],
+            [{'model': 'kokoro'}],
+        )
+        notices = [event['error'] for event in events if event['type'] == 'notice']
+        self.assertEqual(len(notices), 1, events)
+        self.assertIn('kokoro did not load', notices[0])
 
     def test_prewarm_works_with_only_a_transcription_model(self):
-        with fake_lemonade(chat=False, tts=False) as (port, seen):
-            self.events(self.start(dict(op='warm'), port))
+        with (
+            fake_router(chat=False, tts=False) as router,
+            fake_transcriber(self.socket) as transcriptions,
+        ):
+            events = self.events(self.start(dict(op='warm'), router.port))
+        self.assertFalse(any(path == '/models/load' for path, _ in router.seen))
+        self.assertEqual(len(transcriptions), 1)
         self.assertEqual(
-            [body for path, body in seen if path in ('/v1/load', '/v1/pull')],
-            [dict(model_name='Whisper-Small')],
+            events[0],
+            dict(
+                type='models', selected='', voice=False, transcriber='small', models=[]
+            ),
         )
 
     def test_without_speech_model_lines_are_paced_for_reading_and_nothing_downloads(
         self,
     ):
-        with fake_lemonade(tts=False) as (port, seen):
+        with fake_router(tts=False) as router:
             started = time.monotonic()
             events = self.events(
                 self.start(
-                    dict(op='say', text='Hello there, friend! Bye for now.'), port
+                    dict(op='say', text='Hello there, friend! Bye for now.'),
+                    router.port,
                 )
             )
             elapsed = time.monotonic() - started
@@ -707,18 +991,21 @@ class HelperProcessTests(unittest.TestCase):
             elapsed, sum(event['duration'] for event in events[:2]) - 0.2
         )
         self.assertFalse(
-            any(path in ('/v1/audio/speech', '/v1/pull') for path, _ in seen)
+            any(
+                path in ('/v1/audio/speech', '/models/load') or body
+                for path, body in router.seen
+            )
         )
 
     def test_read_uses_supplied_text_or_the_primary_selection(self):
-        (self.root / 'runtime/primary.txt').write_text('Different primary text.')
-        with fake_lemonade(tts=False) as (port, _):
+        (self.runtime / 'primary.txt').write_text('Different primary text.')
+        with fake_router(tts=False) as router:
             for request, expected in (
                 (dict(op='read', text='Saved highlight.'), 'Saved highlight.'),
                 (dict(op='read'), 'Different primary text.'),
             ):
                 with self.subTest(request=request):
-                    events = self.events(self.start(request, port))
+                    events = self.events(self.start(request, router.port))
                     self.assertEqual(
                         [event['text'] for event in events if event['type'] == 'line'],
                         [expected],
@@ -727,45 +1014,54 @@ class HelperProcessTests(unittest.TestCase):
     def test_file_turn_sends_the_question_and_file_text_together(self):
         attachment = self.root / 'notes file.txt'
         attachment.write_text('A note from the attached file.')
-        request = dict(op='turn', text='What is in the note?', files=[attachment.as_uri()])
-        with fake_lemonade([text_stream('A short note.')], tts=False) as (port, seen):
-            events = self.events(self.start(request, port))
+        request = dict(
+            op='turn', text='What is in the note?', files=[attachment.as_uri()]
+        )
+        with fake_router([text_stream('A short note.')], tts=False) as router:
+            events = self.events(self.start(request, router.port))
         self.assertIn('reply', [event['type'] for event in events])
-        payload = next(body for path, body in seen if path == '/v1/chat/completions')
+        payload = next(
+            body for path, body in router.seen if path == '/v1/chat/completions'
+        )
         self.assertEqual(
             payload['messages'][-1]['content'],
             [
                 dict(type='text', text='What is in the note?'),
-                dict(type='text', text='Attached file: notes file.txt\n\nA note from the attached file.'),
+                dict(
+                    type='text',
+                    text='Attached file: notes file.txt\n\nA note from the attached file.',
+                ),
             ],
         )
 
     def test_text_only_requests_show_lines_even_when_a_voice_is_available(self):
-        with fake_lemonade() as (port, seen):
+        with fake_router() as router:
             events = self.events(
                 self.start(
                     dict(
                         op='say', text='Hello there, friend!', start=True, voice=False
                     ),
-                    port,
+                    router.port,
                 )
             )
         self.assertEqual([event['type'] for event in events], ['line', 'done'])
-        self.assertEqual(seen, [])
+        self.assertEqual(router.seen, [])
         self.assertFalse((self.log / 'systemctl').exists())
 
-    def test_unavailable_lemonade_reports_offline_after_trying_the_user_unit(self):
-        with fake_lemonade() as (port, _):
+    def test_unavailable_router_reports_offline_after_starting_the_user_unit(self):
+        with fake_router() as router:
             pass
         events = self.events(
-            self.start(dict(op='turn', text='Hello?'), port, LEMOND_STATE='inactive')
+            self.start(
+                dict(op='turn', text='Hello?'), router.port, LLAMA_STATE='inactive'
+            )
         )
         self.assertEqual(
             [event['type'] for event in events], ['thinking', 'error', 'done']
         )
         self.assertEqual(events[1]['kind'], 'offline')
         self.assertIn(
-            '--user start lemond.service', (self.log / 'systemctl').read_text()
+            '--user start llama-server.service', (self.log / 'systemctl').read_text()
         )
 
 
@@ -793,7 +1089,7 @@ class SpaceResultTests(unittest.TestCase):
             results = {result['ref']: result, album['ref']: album}
             with (
                 mock.patch.dict(os.environ, path),
-                mock.patch.dict(helper.lemonade.SPACE_RESULTS, results, clear=True),
+                mock.patch.dict(helper.assistant.SPACE_RESULTS, results, clear=True),
             ):
                 played = helper.open_space({'ref': result['ref']})
                 args = (Path(directory) / 'args').read_text().splitlines()
@@ -1150,7 +1446,7 @@ ShellRoot {
             input.mouseClick(part("companionHitArea"), 72, 82, Qt.RightButton);
         }],
         [() => companion.window.interactive, () => {
-            check(!helperText().includes('"op": "models"'), "opening the main menu queried Lemonade");
+            check(!helperText().includes('"op": "models"'), "opening the main menu queried the model server");
             const menu = input.findChild(companion.window, "companionMenu");
             check(!!menu, "context menu was not created");
             const visibleItems = Array.from({length: menu.count}, (_, i) => menu.itemAt(i)).filter(item => item.visible);
@@ -1180,7 +1476,7 @@ ShellRoot {
         [() => root.settingsMenu?.opened, () => {
             const menu = input.findChild(companion.window, "companionMenu");
             check(!menu.visible && !menuItem(root.settingsMenu, "Microphone settings"), "unexpected settings menu layout");
-            check(!helperText().includes('"op": "models"'), "opening settings queried Lemonade");
+            check(!helperText().includes('"op": "models"'), "opening settings queried the model server");
             const item = menuItem(root.settingsMenu, "Chat model");
             check(!!item && item.enabled, "chat model selector is missing");
             root.modelMenu = item.subMenu;
@@ -1395,7 +1691,9 @@ class CompanionAppTests(unittest.TestCase):
         support.floating_window(root / 'companion/CompanionWindow.qml')
         support.floating_window(root / 'companion/Composer.qml', width=640, height=520)
         (root / 'picker-fixture').mkdir()
-        (root / 'picker-fixture/notes file.txt').write_text('Attachment for the command.')
+        (root / 'picker-fixture/notes file.txt').write_text(
+            'Attachment for the command.'
+        )
         (root / 'shell.qml').write_text(SHELL)
         (root / 'screens.json').write_text(
             json.dumps(

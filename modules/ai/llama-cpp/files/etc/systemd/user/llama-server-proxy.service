@@ -1,0 +1,14 @@
+[Unit]
+Description=llama.cpp router proxy
+Requires=llama-server-proxy.socket
+# Activation pulls in the router. BindsTo= stops the proxy when the router
+# stops, idle or not, and the socket keeps listening for the next client.
+BindsTo=llama-server.service
+After=llama-server-proxy.socket llama-server.service
+
+[Service]
+Type=notify
+# The router is Type=simple, active before it listens. Wait here: a second
+# process in its sandbox (ExecStartPost=) fails to join its namespaces.
+ExecStartPre=/usr/bin/python3 -I /usr/local/lib/llama-server/idle.py wait 9930
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:9930

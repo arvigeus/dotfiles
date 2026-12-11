@@ -82,15 +82,39 @@ OpenCode, a terminal, or a sanitized remote browser URL.
 
 ## AI
 
-The AI card queries Lemonade's local models endpoint off the UI thread. The model
-picker lists downloaded chat models and can hand selection to the interactive
-Lemonade launcher. Open Pi invokes [Lemonade's official Pi integration](https://lemonade-server.ai/docs/integrations/pi/)
-in the project terminal with the selected model. The CLI receives any configured
-API key through its environment.
+The AI card reads the [llama.cpp router](../../../ai/llama-cpp/ARCHITECTURE.md)'s
+`GET /models` list off the UI thread; listing never wakes or loads a model. Usable
+chat models are curated presets (`source` `preset`) tagged `chat` whose files are
+downloaded: `context_length` is known and the status is not `downloading` or
+`incomplete`. The speech preset and other Hugging Face cache entries are excluded.
+The card shows their count, with names in the tooltip; it has no model picker.
 
-Refresh reads status without starting a service. Start Lemonade starts the
-on-demand user unit, then waits for its models endpoint. An active system
-instance takes precedence, as in the Assistant drawer.
+`project_ai.py` connects directly to `127.0.0.1`, without proxies or redirects, on
+`LLAMA_ARG_PORT` from the unit's optional `EnvironmentFile`,
+`${XDG_CONFIG_HOME:-~/.config}/llama/server/environment.conf` (default 9931).
+Quoted values are unquoted and malformed lines ignored. `LLAMA_API_KEY` comes
+from the process environment, then that file, and is sent as a bearer token only
+when set.
+
+Refresh reads status without starting a service. The router's socket starts it
+on any connection, so while `llama-server.service` is inactive and
+`llama-server-proxy.socket` listens (one `systemctl --user is-active` call for
+both), Refresh reports it stopped without connecting. Start runs
+`systemctl --user start --no-block llama-server.service`, then polls `GET /models`
+for up to 20 seconds, since `Type=simple` reports started before the listener is
+ready. A 503 reply counts as not ready. Start is offered only when the router does
+not answer and the user unit is loaded. Project Tools never stops the router; it
+stops itself once idle.
+
+Open Pi is enabled when `pi` is installed and the router lists a usable chat
+model, or is stopped and can be started.
+In the project terminal, it starts the router as above when needed, then runs plain
+interactive `pi` with
+`LLAMA_BASE_URL=http://127.0.0.1:<port>` and any API key as `LLAMA_API_KEY`. Pi's
+built-in llama.cpp provider discovers the router's models after startup; use
+`/llama` to load a model and `/model` to select it. Pi 1.8.0 resolves
+`--model`/`--provider llama.cpp` before that
+catalogue loads and fails with `Unknown provider "llama.cpp"`, so none is passed.
 
 ## Git
 

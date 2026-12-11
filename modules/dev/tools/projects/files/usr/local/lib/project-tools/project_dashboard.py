@@ -5,13 +5,12 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from project_ai import lemonade_status
+from project_ai import router_status
 from project_inspector import TECH, inspect, local_file, sync_action
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QDialog,
     QFrame,
     QGridLayout,
@@ -47,14 +46,14 @@ class Inspector(QRunnable):
             self.result.failed.emit(f'Could not inspect this project: {error}')
 
 
-class LemonadeProbe(QRunnable):
+class ModelServerProbe(QRunnable):
     def __init__(self, start):
         super().__init__()
         self.start_service = start
         self.result = Result()
 
     def run(self):
-        self.result.ready.emit(lemonade_status(self.start_service))
+        self.result.ready.emit(router_status(self.start_service))
 
 
 class ProjectDialog(QDialog):
@@ -64,7 +63,7 @@ class ProjectDialog(QDialog):
         self.launch = launch
         self.snapshot = None
         self.worker = None
-        self.lemonade_worker = None
+        self.model_server_worker = None
         self.setWindowTitle('Project tools · ' + self.path.name)
         self.setWindowIcon(QIcon.fromTheme('applications-development'))
         self.resize(1040, 920)
@@ -183,15 +182,8 @@ class ProjectDialog(QDialog):
         ai_layout = QVBoxLayout(self.ai_card)
         ai_layout.addWidget(self.section_title('AI', 'applications-development'))
         ai_controls = QHBoxLayout()
-        model_label = self.label('Lemonade model')
-        self.pi_models = QComboBox()
-        self.pi_models.setObjectName('lemonadeModels')
-        self.pi_models.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.pi_models.setMinimumContentsLength(14)
-        self.pi_models.setEnabled(False)
-        model_label.setBuddy(self.pi_models)
+        self.ai_status = self.label('', muted=True)
+        self.ai_status.setObjectName('modelServerStatus')
         self.pi_open = self.button(
             'Open Pi',
             'utilities-terminal',
@@ -199,21 +191,17 @@ class ProjectDialog(QDialog):
             'openPi',
         )
         self.pi_open.setEnabled(False)
-        self.lemonade_start = self.button(
-            'Start Lemonade',
+        self.model_server_start = self.button(
+            'Start model server',
             'media-playback-start',
-            lambda: self.probe_lemonade(start=True),
-            'startLemonade',
+            lambda: self.probe_model_server(start=True),
+            'startModelServer',
         )
-        self.lemonade_start.hide()
-        ai_controls.addWidget(model_label)
-        ai_controls.addWidget(self.pi_models, 1)
+        self.model_server_start.hide()
+        ai_controls.addWidget(self.ai_status, 1)
         ai_controls.addWidget(self.pi_open)
-        ai_controls.addWidget(self.lemonade_start)
+        ai_controls.addWidget(self.model_server_start)
         ai_layout.addLayout(ai_controls)
-        self.ai_status = self.label('', muted=True)
-        self.ai_status.setObjectName('lemonadeStatus')
-        ai_layout.addWidget(self.ai_status)
         left.addWidget(self.ai_card)
         self.git_card = self.card()
         git_layout = QVBoxLayout(self.git_card)
@@ -419,7 +407,7 @@ class ProjectDialog(QDialog):
             return
         self.refresh_button.setEnabled(False)
         self.status.setText('Reading local project files…')
-        self.probe_lemonade()
+        self.probe_model_server()
         self.worker = Inspector(self.path)
         self.worker.result.ready.connect(self.loaded)
         self.worker.result.failed.connect(self.failed)
@@ -580,57 +568,50 @@ class ProjectDialog(QDialog):
             status += ' · Partial language scan'
         self.status.setText(status)
 
-    def probe_lemonade(self, start=False):
-        if self.lemonade_worker:
+    def probe_model_server(self, start=False):
+        if self.model_server_worker:
             return
-        if not shutil.which('lemonade'):
-            self.show_lemonade(
-                dict(models=None, can_start=False, message='Lemonade is unavailable.')
+        if not shutil.which('llama-server'):
+            self.show_model_server(
+                dict(models=None, can_start=False, message='llama.cpp is unavailable.')
             )
             return
-        self.ai_status.setText('Starting Lemonade…' if start else 'Checking Lemonade…')
-        self.ai_status.show()
+        self.ai_status.setText(
+            'Starting llama.cpp…' if start else 'Checking llama.cpp…'
+        )
+        self.ai_status.setToolTip('')
         self.pi_open.setEnabled(False)
-        self.pi_models.setEnabled(False)
-        self.lemonade_start.setEnabled(False)
-        self.lemonade_worker = LemonadeProbe(start)
-        self.lemonade_worker.result.ready.connect(self.show_lemonade)
-        QThreadPool.globalInstance().start(self.lemonade_worker)
+        self.model_server_start.setEnabled(False)
+        self.model_server_worker = ModelServerProbe(start)
+        self.model_server_worker.result.ready.connect(self.show_model_server)
+        QThreadPool.globalInstance().start(self.model_server_worker)
 
     @Slot(dict)
-    def show_lemonade(self, status):
-        self.lemonade_worker = None
+    def show_model_server(self, status):
+        self.model_server_worker = None
         models = status['models']
         message = status['message']
-        if models is not None:
-            previous = self.pi_models.currentText()
-            self.pi_models.clear()
-            for model in models:
-                self.pi_models.addItem(model, model)
-            self.pi_models.addItem('Choose in terminal…')
-            index = self.pi_models.findText(previous)
-            if index >= 0:
-                self.pi_models.setCurrentIndex(index)
-            self.pi_models.setEnabled(bool(models))
-            pi_available = shutil.which('pi') is not None
-            self.pi_open.setEnabled(pi_available)
-            if not pi_available:
-                message = 'Pi is unavailable.'
-            elif not models:
-                message = (
-                    'No downloaded chat models. Open Pi to choose or download one.'
-                )
-        else:
-            self.pi_models.clear()
-            self.pi_models.setEnabled(False)
-            self.pi_open.setEnabled(False)
-        self.lemonade_start.setEnabled(status['can_start'])
-        self.lemonade_start.setVisible(status['can_start'])
+        pi_available = shutil.which('pi') is not None
+        # A stopped router stays stopped until used; Open Pi starts it.
+        stopped = models is None and status['can_start']
+        if (models or stopped) and not pi_available:
+            message = 'Pi is unavailable.'
+        elif models:
+            count = f'{len(models)} chat model' + ('s' if len(models) > 1 else '')
+            message = f'llama.cpp · {count} · choose one in Pi with /model'
+        elif stopped:
+            message = 'llama.cpp is stopped · Open Pi starts it'
+        # Pi selects the model itself; the card only reports what it can offer.
+        self.pi_open.setEnabled(bool(models or stopped) and pi_available)
+        self.model_server_start.setEnabled(status['can_start'])
+        self.model_server_start.setVisible(status['can_start'])
         self.ai_status.setText(message)
-        self.ai_status.setVisible(bool(message))
+        self.ai_status.setToolTip(
+            'Chat models:\n' + '\n'.join(models) if models else ''
+        )
 
     def open_pi(self):
-        self.launch('pi', self.path, model=self.pi_models.currentData())
+        self.launch('pi', self.path)
 
     def show_languages(self, report):
         while self.tech_layout.count():

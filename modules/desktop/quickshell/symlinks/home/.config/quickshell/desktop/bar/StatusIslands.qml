@@ -152,7 +152,7 @@ Item {
                         key: "assistant"
                         title: qsTr("Assistant")
                         iconName: "bot"
-                        description: qsTr("Assistant · local chat with Lemonade")
+                        description: qsTr("Assistant · local chat with llama.cpp")
                     }
                 ]
                 onDrawerRequested: key => root.drawerRequested(key)

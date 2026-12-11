@@ -1,0 +1,9 @@
+[Unit]
+Description=Stop the llama.cpp router once its models are idle
+BindsTo=llama-server.service
+After=llama-server.service
+
+[Service]
+Type=exec
+EnvironmentFile=-%E/llama/server/environment.conf
+ExecStart=/usr/bin/python3 -I /usr/local/lib/llama-server/idle.py watch 9930

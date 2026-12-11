@@ -1,0 +1,11 @@
+{
+    "packages": [
+        "extra/llama-cpp",
+        "extra/ggml-vulkan"
+    ],
+    "extra": {
+        "user_services": [
+            "llama-server-proxy.socket"
+        ]
+    }
+}

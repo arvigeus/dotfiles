@@ -1,45 +1,49 @@
 """Runtime context limits without losing card actions or splitting tool exchanges."""
 
-import io
 import json
 import unittest
 from unittest.mock import patch
 
 import test_assistant_agent as protocol
-from test_assistant_drawer import backend, event_stream
+from test_assistant_drawer import (
+    FakeRouter,
+    answer,
+    backend,
+    event_stream,
+    preset,
+    serving,
+)
 
 
 class PromptBudgetTests(unittest.TestCase):
-    def test_unloaded_model_uses_lemonades_resolved_context(self):
-        with patch.object(
-            backend,
-            'get_json',
-            side_effect=[{'all_models_loaded': []}, {'resolved_ctx_size': 65536}],
-        ) as get:
-            budget = backend.PromptBudget(
-                'http://localhost:13305',
-                {'id': 'user.model/name', 'target': 'user.model/name'},
+    def test_unloaded_or_sleeping_model_uses_the_presets_context_size(self):
+        for state in ('unloaded', 'sleeping'):
+            with (
+                self.subTest(state=state),
+                serving(preset(state=state, context=65536)) as router,
+            ):
+                entry = backend.chat_models(router.rows)[0]
+                budget = backend.PromptBudget(router.url, entry)
+                budget.fit({'messages': [{'role': 'user', 'content': 'x' * 30000}]})
+            self.assertEqual(budget.context, 65536)
+            self.assertIsNone(budget.native)
+            # Reading the window must not wake a model that released its memory.
+            self.assertEqual(router.woken, [])
+            self.assertEqual(router.rows[0]['status']['value'], state)
+            self.assertEqual(
+                [(seen.path, seen.query) for seen in router.seen],
+                [('/props', dict(model='local', autoload='false'))],
             )
-        self.assertEqual(budget.context, 65536)
-        self.assertEqual(
-            get.call_args.args[0],
-            'http://localhost:13305/v1/models/user.model%2Fname/options',
-        )
-        budget.fit({'messages': [{'role': 'user', 'content': 'x' * 30000}]})
 
     def test_unavailable_context_estimate_keeps_the_fallback(self):
-        with patch.object(
-            backend, 'get_json', side_effect=[{}, OSError('unavailable')]
-        ):
-            budget = backend.PromptBudget(
-                'http://localhost:13305', {'id': 'local', 'target': 'local'}
-            )
+        with FakeRouter(listening=False) as router:
+            budget = backend.PromptBudget(router.url, {'id': 'local', 'context': None})
         self.assertEqual(budget.context, 8192)
 
     def test_image_transport_bytes_do_not_consume_text_context(self):
         with patch.object(backend, 'get_json', return_value={}):
             budget = backend.PromptBudget(
-                'http://localhost:13305', dict(id='local', target='local')
+                'http://127.0.0.1:9931', dict(id='local', target='local')
             )
         payload = dict(
             messages=[
@@ -129,36 +133,12 @@ class PromptBudgetTests(unittest.TestCase):
             'tt3659388',
         )
 
-    def test_budget_uses_slot_size_and_template_including_tools(self):
-        entry = dict(id='local', target='local')
-        health = dict(
-            all_models_loaded=[
-                dict(
-                    model_name='local',
-                    recipe='llamacpp',
-                    max_context_window=1048576,
-                    recipe_options={'ctx_size': 16000},
-                    backend_url='http://127.0.0.1:8001/v1',
-                )
-            ]
-        )
-        props = dict(default_generation_settings=dict(n_ctx=15360))
-        sent = []
-
-        def request(url, payload=None, **_kwargs):
-            sent.append((url, payload))
-            result = (
-                {'prompt': 'full template with tools'}
-                if url.endswith('/apply-template')
-                else {'tokens': [1, 2, 3]}
+    def test_budget_uses_the_running_window_and_the_routers_template(self):
+        with serving(preset(state='loaded')) as router:
+            router.n_ctx['local'] = 15360
+            budget = backend.PromptBudget(
+                router.url, backend.chat_models(router.rows)[0]
             )
-            return io.BytesIO(json.dumps(result).encode())
-
-        with (
-            patch.object(backend, 'get_json', side_effect=[health, props]),
-            patch.object(backend, 'request', side_effect=request),
-        ):
-            budget = backend.PromptBudget('http://localhost:13305', entry)
             payload = dict(
                 model='local',
                 stream=True,
@@ -167,13 +147,21 @@ class PromptBudgetTests(unittest.TestCase):
             )
             budget.fit(payload)
         self.assertEqual(budget.context, 15360)
-        self.assertEqual(sent[0][1]['tools'], backend.TOOLS)
-        self.assertEqual(sent[1][1]['content'], 'full template with tools')
+        self.assertTrue(budget.native)
+        props, template, tokenize = router.seen
+        self.assertEqual(props.query, dict(model='local', autoload='false'))
+        # Both tokenizer routes reach the model through the request's model.
+        self.assertEqual(template.body['model'], 'local')
+        self.assertEqual(template.body['tools'], backend.TOOLS)
+        self.assertNotIn('stream', template.body)
+        self.assertEqual(tokenize.body['model'], 'local')
+        self.assertTrue(tokenize.body['add_special'])
+        self.assertIn('"tools"', tokenize.body['content'])
 
     def test_history_trimming_keeps_whole_exchanges_and_current_request(self):
         with patch.object(backend, 'get_json', return_value={}):
             budget = backend.PromptBudget(
-                'http://localhost:13305', dict(id='local', target='local')
+                'http://127.0.0.1:9931', dict(id='local', target='local')
             )
         budget.context = 4096
         messages = [
@@ -200,7 +188,7 @@ class PromptBudgetTests(unittest.TestCase):
     def test_oversized_current_request_fails_before_inference(self):
         with patch.object(backend, 'get_json', return_value={}):
             budget = backend.PromptBudget(
-                'http://localhost:13305', dict(id='local', target='local')
+                'http://127.0.0.1:9931', dict(id='local', target='local')
             )
         with self.assertRaisesRegex(backend.AgentLimit, 'loaded model'):
             budget.fit(
@@ -212,38 +200,20 @@ class PromptBudgetTests(unittest.TestCase):
                 )
             )
 
-    def test_server_context_rejection_recovers_without_repeating_tools(self):
-        error = backend.urllib.error.HTTPError(
-            'http://localhost',
+    def test_context_overflow_is_retried_once_with_a_fitted_prompt(self):
+        overflow = FakeRouter.error(
             400,
-            'Bad Request',
-            {},
-            io.BytesIO(
-                b'{"error":{"message":"request (18589 tokens) exceeds the available context size (15360 tokens), try increasing it"}}'
-            ),
+            'request (40010 tokens) exceeds the available context size (32768 tokens), try increasing it',
+            'exceed_context_size_error',
         )
-        final = event_stream(
-            [
-                {
-                    'choices': [
-                        {'delta': {'content': 'Recovered.'}, 'finish_reason': 'stop'}
-                    ]
-                }
-            ]
-        )
+        overflow['body']['error'].update(n_prompt_tokens=40010, n_ctx=32768)
+        emitted = []
         with (
-            protocol.AssistantAgentTests().agent([final]) as (chat, emitted, _sent),
-            patch.object(
-                backend,
-                'stream_completion',
-                side_effect=[error, ('stop', [], 'Recovered.')],
-            ) as stream,
+            serving(
+                preset(tags=('chat', 'tools')), replies=[overflow, answer('Recovered.')]
+            ) as router,
+            patch.object(backend, 'emit', side_effect=emitted.append),
             patch.object(backend, 'execute_tool') as execute,
-            patch.object(
-                backend.PromptBudget,
-                'refresh',
-                lambda budget: setattr(budget, 'context', 65536),
-            ),
         ):
             backend.chat(
                 dict(
@@ -255,6 +225,30 @@ class PromptBudgetTests(unittest.TestCase):
                     ],
                 )
             )
-        self.assertEqual(stream.call_count, 2)
+        first, second = router.completions
+        self.assertEqual(
+            [row['role'] for row in first['messages']],
+            ['system', 'user', 'assistant', 'user'],
+        )
+        # The older turn goes as a whole; the current request stays.
+        self.assertEqual(
+            [row['role'] for row in second['messages']], ['system', 'user']
+        )
+        self.assertEqual(second['messages'][-1]['content'], 'Find jazz radio')
+        self.assertEqual(second['tools'], first['tools'])
         execute.assert_not_called()
+        self.assertFalse([row for row in emitted if row['type'] == 'error'])
+        self.assertEqual(''.join(row.get('text', '') for row in emitted), 'Recovered.')
         self.assertEqual(emitted[-1]['type'], 'done')
+
+    def test_a_rejection_that_is_not_about_context_is_reported(self):
+        refusal = FakeRouter.error(400, 'invalid chat template arguments')
+        with (
+            serving(preset(), replies=[refusal]) as router,
+            patch.object(backend, 'emit'),
+            self.assertRaisesRegex(ValueError, 'invalid chat template'),
+        ):
+            backend.chat(
+                dict(model='local', messages=[dict(role='user', content='hi')])
+            )
+        self.assertEqual(len(router.completions), 1)

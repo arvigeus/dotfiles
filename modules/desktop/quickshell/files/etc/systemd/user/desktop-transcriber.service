@@ -1,0 +1,12 @@
+[Unit]
+Description=Desktop companion speech recognition proxy
+Requires=desktop-transcriber.socket
+# The server is pulled in on activation and stops with the proxy: it has
+# StopWhenUnneeded=. BindsTo= also stops the proxy if the server dies, so the
+# next connection starts both again.
+BindsTo=desktop-transcriber-server.service
+After=desktop-transcriber.socket desktop-transcriber-server.service
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=10min 127.0.0.1:9932

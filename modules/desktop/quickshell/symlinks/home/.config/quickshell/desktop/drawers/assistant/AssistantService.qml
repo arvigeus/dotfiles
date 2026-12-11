@@ -10,19 +10,14 @@ Singleton {
     property bool online: false
     property bool installed: true
     property bool checked: false
-    property string scope: ""
+    property bool serviceAvailable: true
+    // Download and delete start a stopped router; it stops itself once idle.
+    readonly property bool startable: online || (installed && serviceAvailable)
     property string serverState: "inactive"
-    property string url: "http://localhost:13305"
+    property string url: "http://127.0.0.1:9931"
     property var models: []
     property var loaded: []
     property var downloads: []
-    property var catalogueGeneration: null
-    property var catalogueAliases: ({})
-    property var backends: []
-    property var backendIssues: ({})
-    property bool backendsKnown: false
-    property string inferenceBackend: "auto"
-    property bool resetBackend: false
     property string error: ""
     property string saveError: ""
     property string attachmentError: ""
@@ -52,7 +47,6 @@ Singleton {
     readonly property string selectedModel: models.find(row => row.id === preferredModel)?.id || models.find(row => row.downloaded && loaded.some(item => item.id === row.id))?.id || models.find(row => row.downloaded)?.id || (!online ? preferredModel : "")
     readonly property var selectedEntry: models.find(row => row.id === selectedModel) ?? null
     readonly property bool supportsTools: selectedEntry?.supportsTools ?? false
-    readonly property string backendIssue: online && backendsKnown && selectedEntry?.recipe === "llamacpp" && inferenceBackend !== "auto" ? backendIssues[inferenceBackend] || "" : ""
     readonly property var selectedLoaded: loaded.find(row => row.id === (selectedEntry?.target || selectedModel)) ?? null
     readonly property var selectedDownload: downloads.find(row => row.model_name === (selectedEntry?.target || selectedModel) && row.status !== "completed") ?? null
     readonly property bool modelAvailable: selectedEntry?.downloaded ?? false
@@ -71,13 +65,11 @@ Singleton {
     readonly property bool canEditLast: !busy && !draft.trim() && !attachments.length && lastUserIndex >= 0
     readonly property bool downloading: downloads.some(row => row.running)
     readonly property bool serverInUse: loaded.some(row => row.busy)
-    readonly property bool canRelease: !!selectedLoaded && !selectedLoaded.busy && !selectedLoaded.pinned && !busy
+    readonly property bool canRelease: !!selectedLoaded && !selectedLoaded.busy && selectedLoaded.state !== "loading" && !busy
     readonly property bool canSend: checked && installed && !!selectedModel && (selectedEntry || !online) && !attachmentHint && !busy && (!!draft.trim() || attachments.length > 0) && history.count < 80
     readonly property alias messages: history
     // A reply longer than the context limit could never be sent back.
     readonly property int maximumReply: 160000
-    signal appOpened
-    signal modelInstalled(string id)
     signal pasted(int cursor)
     signal desktopDrawerRequested(string key)
 
@@ -175,41 +167,19 @@ Singleton {
             savePreferences();
         }
     }
-    function chooseBackend(value: string): void {
-        if (busy || (value !== "auto" && !backends.includes(value)))
-            return;
-        if (value === "auto" && inferenceBackend !== "auto")
-            resetBackend = true;
-        else if (value !== "auto")
-            resetBackend = false;
-        inferenceBackend = value;
-        savePreferences();
-    }
-
     function refresh(): void {
         if (checking || (generating && modelAvailable))
             return;
         request({
-            op: "status",
-            generation: catalogueGeneration,
-            aliases: catalogueAliases,
-            need_backends: !backendsKnown
+            op: "status"
         });
     }
-    function refreshBackends(): void {
-        if (!online || checking || generating)
-            return;
-        request({
-            op: "status",
-            generation: catalogueGeneration,
-            aliases: catalogueAliases,
-            need_backends: true
-        });
-    }
-    function connect(): void {
-        if (!busy)
+    // Rescans the router's sources, for files changed outside the Assistant.
+    function refreshModels(): void {
+        if (!checking && !generating)
             request({
-                op: "connect"
+                op: "status",
+                reload: true
             });
     }
     function request(value): bool {
@@ -236,21 +206,8 @@ Singleton {
             op: running ? "connect" : "stop"
         });
     }
-    function openApp(): void {
-        if (online)
-            launchApp();
-        else if (!busy && installed)
-            request({
-                op: "connect",
-                intent: "open"
-            });
-    }
-    function launchApp(): void {
-        Apps.launch(["lemonade-web-app"]);
-        appOpened();
-    }
     function downloadModel(value: string): void {
-        if (!online || busy || !models.some(row => row.id === value))
+        if (!startable || busy || !models.some(row => row.id === value))
             return;
         if (request({
             op: "download",
@@ -260,21 +217,10 @@ Singleton {
             savePreferences();
         }
     }
-    function installRegistryModel(source: string, repository: string, variant: string): bool {
-        if (!online || busy)
-            return false;
-        return request({
-            op: "registry_install",
-            source,
-            repository,
-            variant,
-            needs_vision: needsVision
-        });
-    }
-    function pauseDownload(value: string): void {
+    function cancelDownload(value: string): void {
         if (online && !busy)
             request({
-                op: "pause",
+                op: "cancel",
                 model: value
             });
     }
@@ -289,7 +235,7 @@ Singleton {
         const entry = models.find(row => row.id === value);
         const target = entry?.target || value;
         const model = loaded.find(row => row.id === target);
-        return online && !busy && !!entry?.downloaded && !model?.busy && !model?.pinned && !downloads.some(job => job.model_name === target && job.running);
+        return startable && !busy && !!entry?.downloaded && !model?.busy && model?.state !== "loading" && !downloads.some(job => job.model_name === target && job.running);
     }
     function deleteModel(value: string): void {
         if (canDeleteModel(value))
@@ -316,9 +262,7 @@ Singleton {
                 length: responseLength,
                 model: preferredModel,
                 style: responseStyle,
-                thinking: preferredThinking,
-                backend: inferenceBackend,
-                backend_reset: resetBackend
+                thinking: preferredThinking
             }) + "\n");
     }
     function newChat(): void {
@@ -498,8 +442,6 @@ Singleton {
             length: responseLength,
             thinking: thinkingMode,
             style: responseStyle,
-            backend: selectedEntry?.recipe === "llamacpp" ? inferenceBackend : "auto",
-            reset_backend: selectedEntry?.recipe === "llamacpp" && resetBackend,
             desktop_context: desktopContext,
             messages: context
         };
@@ -670,18 +612,18 @@ Singleton {
                     history.setProperty(index, "toolContextJson", JSON.stringify(value.tool_context));
                 if (noAnswer && !error) {
                     const usedTools = JSON.parse(history.get(index).toolActivitiesJson || "[]").length > 0;
-                    error = value.limited ? qsTr("The model reached its output limit before answering. Try Thinking → Off, or increase its output/context limit in Lemonade.") : usedTools ? qsTr("The model finished after tool calls without providing an answer. Review the results or retry.") : history.get(index).reasoning ? qsTr("The model returned thinking without an answer. Try Thinking → Off and retry.") : qsTr("The model returned no answer. Try again or choose another model.");
+                    error = value.limited ? qsTr("The model reached its output limit before answering. Try Thinking → Off, or choose a model with a larger context.") : usedTools ? qsTr("The model finished after tool calls without providing an answer. Review the results or retry.") : history.get(index).reasoning ? qsTr("The model returned thinking without an answer. Try Thinking → Off and retry.") : qsTr("The model returned no answer. Try again or choose another model.");
                 }
             } else if (value.type === "error") {
                 finishThinking("failed");
-                error = value.error || qsTr("Lemonade could not answer.");
+                error = value.error || qsTr("llama.cpp could not answer.");
             } else if (value.type === "tool") {
                 finishThinking("completed");
                 applyToolActivity(value.activity);
             }
         } catch (_) {
             finishThinking("failed");
-            error = qsTr("Could not read the Lemonade reply.");
+            error = qsTr("Could not read the llama.cpp reply.");
         }
     }
 
@@ -706,9 +648,6 @@ Singleton {
                     root.responseLength = value.length;
                 if (["default", "precise", "creative"].includes(value.style))
                     root.responseStyle = value.style;
-                if (typeof value.backend === "string" && /^[a-z0-9_-]+$/.test(value.backend))
-                    root.inferenceBackend = value.backend;
-                root.resetBackend = root.inferenceBackend === "auto" && value.backend_reset === true;
                 const thinking = {};
                 for (const [model, mode] of Object.entries(value.thinking || {}))
                     if (["auto", "on", "off"].includes(mode))
@@ -791,17 +730,15 @@ Singleton {
             // An unanswered first check must not leave the page waiting forever.
             root.checked = true;
             if (!answered)
-                root.error = qsTr("Could not check the Lemonade service.");
+                root.error = qsTr("Could not check the llama.cpp service.");
             const action = root.pendingRequest;
             const succeeded = result && result.type !== "error" && result.online;
             const queued = root.queuedRequest;
             root.queuedRequest = null;
             if (!succeeded && action.op === "connect" && !root.error)
-                root.error = qsTr("Lemonade did not start. Check its service logs and try again.");
+                root.error = qsTr("llama.cpp did not start. Check its service logs and try again.");
             if (queued)
                 Qt.callLater(() => root.request(queued));
-            else if (succeeded && action.intent === "open")
-                root.launchApp();
             else if (succeeded && ["send", "retry"].includes(action.intent)) {
                 if (root.selectedModel !== action.model || !root.selectedEntry)
                     root.error = qsTr("The selected model is no longer available. Choose a model to send your message.");
@@ -816,14 +753,8 @@ Singleton {
         onStarted: {
             write(JSON.stringify({
                 op: root.pendingRequest.op,
-                generation: root.pendingRequest.generation,
-                aliases: root.pendingRequest.aliases,
-                need_backends: root.pendingRequest.need_backends,
-                model: root.pendingRequest.model,
-                source: root.pendingRequest.source,
-                repository: root.pendingRequest.repository,
-                variant: root.pendingRequest.variant,
-                needs_vision: root.pendingRequest.needs_vision
+                reload: root.pendingRequest.reload,
+                model: root.pendingRequest.model
             }) + "\n");
             stdinEnabled = false;
         }
@@ -839,33 +770,18 @@ Singleton {
                         return;
                     }
                     root.online = !!value.online;
-                    if (!root.online)
-                        root.backendsKnown = false;
-                    if (value.backends !== undefined) {
-                        root.backends = value.backends;
-                        root.backendIssues = value.backendIssues || {};
-                        root.backendsKnown = true;
-                    }
                     root.installed = !!value.installed;
-                    root.scope = value.scope || "";
+                    root.serviceAvailable = value.service !== false;
                     root.serverState = value.state || "inactive";
                     root.url = value.url || root.url;
-                    if (value.models !== undefined)
-                        root.models = value.models;
+                    root.models = value.models || [];
                     root.loaded = value.loaded || [];
                     root.downloads = value.downloads || [];
-                    root.catalogueGeneration = value.generation ?? null;
-                    root.catalogueAliases = value.aliases || {};
-                    if (value.installed_model && root.models.some(row => row.id === value.installed_model)) {
-                        root.preferredModel = value.installed_model;
-                        root.savePreferences();
-                        root.modelInstalled(value.installed_model);
-                    }
                     // A health refresh must not erase a failed reply.
                     if (value.error || root.pendingOperation !== "status" || !history.count)
                         root.error = value.error || "";
                 } catch (_) {
-                    root.error = qsTr("Could not read Lemonade status.");
+                    root.error = qsTr("Could not read llama.cpp status.");
                 }
             }
         }
@@ -887,7 +803,7 @@ Singleton {
             if (history.count && !root.completed)
                 history.setProperty(history.count - 1, "state", root.cancelling ? "stopped" : "error");
             if (!root.completed && !root.cancelling && !root.error)
-                root.error = qsTr("Lemonade disconnected. Try the reply again.");
+                root.error = qsTr("llama.cpp disconnected. Try the reply again.");
             if (root.cancelling)
                 root.setPendingToolsCancelled();
             else if (history.count) {

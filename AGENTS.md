@@ -1,5 +1,8 @@
 # Repository guidance
 
+For local model evaluation and catalogue changes, see
+[the model server architecture](modules/ai/llama-cpp/ARCHITECTURE.md#presets).
+
 ## Performance impact
 
 - For changes likely to affect responsiveness, background CPU use, memory,

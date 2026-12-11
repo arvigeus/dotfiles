@@ -34,6 +34,7 @@
         "user_services": [
             "desktop-shell.service",
             "desktop-capture.socket",
+            "desktop-transcriber.socket",
             "cliphist@text.service",
             "cliphist@image.service"
         ],

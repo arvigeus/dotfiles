@@ -10,15 +10,13 @@ Popup {
     property bool active: false
     property real maximumWidth: 432
     property int deleteHoldDuration: 1300
-    property int searchRefresh: 0
     readonly property string query: search.text.trim()
-    readonly property bool searchOnline: visible && AssistantService.online && query.length >= 3 && query.length <= 256
     readonly property var rows: {
         const query = search.text.trim().toLowerCase();
         const downloading = new Set(AssistantService.downloads.filter(job => job.running && job.status !== "completed").map(job => job.model_name));
         const groups = [[], [], []];
         for (const row of AssistantService.models) {
-            if ((!AssistantService.needsVision || row.labels.includes("vision")) && (row.id + " " + (row.target || "") + " " + row.labels.join(" ")).toLowerCase().includes(query))
+            if ((!AssistantService.needsVision || row.labels.includes("vision")) && (row.id + " " + (row.repository || "") + " " + row.labels.join(" ")).toLowerCase().includes(query))
                 groups[row.downloaded ? 0 : downloading.has(row.target || row.id) ? 1 : 2].push(row);
         }
         return groups[0].concat(groups[1], groups[2]);
@@ -36,7 +34,8 @@ Popup {
     onActiveChanged: if (!active)
         close()
     onOpened: {
-        AssistantService.connect();
+        // Listing never starts llama.cpp; a stopped router shows its last list.
+        AssistantService.refresh();
         search.clear();
         search.forceActiveFocus(Qt.PopupFocusReason);
         Qt.callLater(revealSelected);
@@ -46,10 +45,6 @@ Popup {
         function onModelsChanged(): void {
             if (root.visible)
                 Qt.callLater(root.revealSelected);
-        }
-        function onModelInstalled(id: string): void {
-            if (root.visible)
-                search.clear();
         }
     }
     function revealSelected(): void {
@@ -63,13 +58,13 @@ Popup {
         return size >= 1 ? qsTr("%1 GB").arg(Number(size).toFixed(1)) : size > 0 ? qsTr("%1 MB").arg(Math.round(size * 1000)) : "";
     }
     function capabilities(entry): var {
-        return [entry.labels.includes("coding") ? qsTr("Code") : "", entry.labels.includes("reasoning") ? qsTr("Reasoning") : "", entry.labels.includes("vision") ? qsTr("Vision") : "", entry.labels.includes("tool-calling") ? qsTr("Tool calling") : ""].filter(Boolean);
+        return [entry.labels.includes("reasoning") ? qsTr("Reasoning") : "", entry.labels.includes("vision") ? qsTr("Vision") : "", entry.labels.includes("tools") ? qsTr("Tool calling") : ""].filter(Boolean);
     }
     function progress(job): real {
         if (!job)
             return -1;
-        const total = job.total_download_size || job.bytes_total || 0;
-        const done = job.cumulative_bytes_downloaded || job.overall_bytes_downloaded || job.bytes_downloaded || 0;
+        const total = job.bytes_total || 0;
+        const done = job.bytes_downloaded || 0;
         return total > 0 ? Math.max(0, Math.min(1, done / total)) : -1;
     }
     background: Surface {
@@ -92,11 +87,7 @@ Popup {
                 iconName: "refresh-cw"
                 text: qsTr("Refresh models")
                 enabled: !AssistantService.checking
-                onClicked: {
-                    AssistantService.catalogueGeneration = null;
-                    AssistantService.refresh();
-                    root.searchRefresh++;
-                }
+                onClicked: AssistantService.refreshModels()
             }
         }
         ScrollListView {
@@ -120,17 +111,6 @@ Popup {
                     color: Theme.muted
                     wrapMode: Text.Wrap
                 }
-                Repeater {
-                    model: ["huggingface", "modelscope"]
-                    delegate: RegistryModels {
-                        required property string modelData
-                        width: list.width
-                        source: modelData
-                        query: root.query
-                        active: root.searchOnline
-                        refreshToken: root.searchRefresh
-                    }
-                }
             }
             delegate: Column {
                 id: row
@@ -140,19 +120,12 @@ Popup {
                 readonly property var job: AssistantService.downloads.find(job => job.model_name === targetModel && job.status !== "completed") ?? null
                 readonly property bool selected: AssistantService.selectedModel === modelData.id
                 readonly property var loadedModel: AssistantService.loaded.find(item => item.id === targetModel) ?? null
-                readonly property bool loaded: !!loadedModel
+                readonly property string instanceState: loadedModel?.busy ? qsTr("Answering") : loadedModel?.state === "loading" ? qsTr("Loading…") : loadedModel?.state === "sleeping" ? qsTr("Sleeping") : loadedModel ? qsTr("Loaded") : ""
                 readonly property real fraction: root.progress(job)
-                // Lemonade keeps a stopped job listed; pulling again restarts it.
-                readonly property bool stalled: !!job && !job.running && ["paused", "error", "cancelled"].includes(job.status)
+                // A failed download stays listed; downloading again starts over.
+                readonly property bool stalled: !!job && !job.running
                 width: list.width
                 spacing: Theme.spacingMedium
-                Rectangle {
-                    objectName: visible ? "assistantModelSeparator" : ""
-                    width: parent.width
-                    height: visible ? 1 : 0
-                    visible: row.index > 0 && !!root.rows[row.index - 1]?.alias && !row.modelData.alias && root.rows[row.index - 1]?.downloaded === row.modelData.downloaded
-                    color: Theme.border
-                }
                 Button {
                     id: modelButton
                     objectName: "assistantModelRow:" + row.modelData.id
@@ -177,7 +150,7 @@ Popup {
                         objectName: "assistantModelToolTip:" + row.modelData.id
                         target: modelButton
                         maximumLineCount: 20
-                        text: action.hovered || action.visualFocus || remove.hovered || remove.visualFocus ? "" : [row.modelData.id, row.modelData.alias ? qsTr("Alias for %1").arg(row.targetModel) : "", row.modelData.downloaded ? qsTr("Downloaded") : qsTr("Downloads on first message"), row.loaded ? qsTr("Loaded in Lemonade") : "", row.loadedModel?.busy ? qsTr("In use · deletion unavailable") : "", row.loadedModel?.pinned ? qsTr("Pinned in Lemonade · deletion unavailable") : "", root.sizeText(row.modelData.size), ...root.capabilities(row.modelData), row.modelData.suggested ? qsTr("Suggested by Lemonade") : "", row.job?.error || ""].filter(Boolean).join("\n")
+                        text: action.hovered || action.visualFocus || remove.hovered || remove.visualFocus ? "" : [row.modelData.id, row.modelData.repository, row.modelData.downloaded ? qsTr("Downloaded") : qsTr("Downloads on first message"), row.loadedModel?.state === "sleeping" ? qsTr("Sleeping · memory released, reloads on the next message") : row.instanceState, row.loadedModel?.busy || row.loadedModel?.state === "loading" ? qsTr("In use · deletion unavailable") : "", root.sizeText(row.modelData.size), row.modelData.context ? qsTr("%1 token context").arg(row.modelData.context.toLocaleString(Qt.locale(), "f", 0)) : "", ...root.capabilities(row.modelData), row.job?.error || ""].filter(Boolean).join("\n")
                     }
                     contentItem: ColumnLayout {
                         spacing: Theme.spacingSmall
@@ -195,15 +168,7 @@ Popup {
                                 }
                                 ShellText {
                                     Layout.fillWidth: true
-                                    visible: !!row.modelData.alias
-                                    text: row.targetModel
-                                    font.pixelSize: Theme.smallFontSize
-                                    color: Theme.muted
-                                    elide: Text.ElideMiddle
-                                }
-                                ShellText {
-                                    Layout.fillWidth: true
-                                    text: [root.sizeText(row.modelData.size), row.loaded ? qsTr("Loaded") : row.job?.running ? (row.fraction >= 0 ? qsTr("Downloading · %1%").arg(Math.floor(row.fraction * 100)) : qsTr("Downloading…")) : row.job?.status === "paused" ? qsTr("Paused") : row.job?.error ? qsTr("Download failed") : row.modelData.downloaded ? qsTr("Downloaded") : "", ...root.capabilities(row.modelData)].filter(Boolean).join(" · ")
+                                    text: [root.sizeText(row.modelData.size), row.instanceState || (row.job?.running ? (row.fraction >= 0 ? qsTr("Downloading · %1%").arg(Math.floor(row.fraction * 100)) : qsTr("Downloading…")) : row.job?.error ? qsTr("Download failed") : row.modelData.downloaded ? qsTr("Downloaded") : ""), ...root.capabilities(row.modelData)].filter(Boolean).join(" · ")
                                     font.pixelSize: Theme.smallFontSize
                                     color: row.job?.error ? Theme.danger : Theme.muted
                                     elide: Text.ElideRight
@@ -213,13 +178,13 @@ Popup {
                                 id: action
                                 objectName: "assistantModelAction:" + row.modelData.id
                                 visible: !row.modelData.downloaded
-                                iconName: row.job?.running ? "pause" : "download"
+                                iconName: row.job?.running ? "x" : "download"
                                 iconColor: row.selected ? Theme.accent : Theme.muted
-                                text: row.job?.running ? qsTr("Pause download") : row.job?.status === "paused" ? qsTr("Resume download") : row.stalled ? qsTr("Retry download") : qsTr("Download model")
-                                enabled: !AssistantService.busy && AssistantService.online
+                                text: row.job?.running ? qsTr("Cancel download") : row.stalled ? qsTr("Retry download") : qsTr("Download model")
+                                enabled: !AssistantService.busy && (row.job?.running ? AssistantService.online : AssistantService.startable)
                                 onClicked: {
                                     if (row.job?.running)
-                                        AssistantService.pauseDownload(row.modelData.id);
+                                        AssistantService.cancelDownload(row.modelData.id);
                                     else
                                         AssistantService.downloadModel(row.modelData.id);
                                 }
@@ -228,8 +193,8 @@ Popup {
                                 id: remove
                                 objectName: "assistantModelDelete:" + row.modelData.id
                                 visible: row.modelData.downloaded
-                                text: qsTr("Hold to delete %1 from disk").arg(row.targetModel)
-                                hint: [row.modelData.alias ? qsTr("Removes the underlying model used by this alias.") : "", row.targetModel.startsWith("user.") || row.modelData.labels.includes("custom") ? qsTr("Also removes its custom model registration in Lemonade.") : ""].filter(Boolean).join("\n")
+                                text: qsTr("Hold to delete %1 from disk").arg(row.modelData.id)
+                                hint: qsTr("Removes %1 from the Hugging Face cache. The model stays listed and can be downloaded again.").arg(row.modelData.repository)
                                 Accessible.name: text
                                 implicitWidth: Theme.controlHeight
                                 implicitHeight: Theme.controlHeight
@@ -249,7 +214,7 @@ Popup {
                         ProgressBar {
                             id: progressBar
                             Layout.fillWidth: true
-                            visible: !!row.job && (row.job.running || row.job.status === "paused")
+                            visible: !!row.job?.running
                             from: 0
                             to: 1
                             value: Math.max(0, row.fraction)

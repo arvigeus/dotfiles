@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import support
-from test_assistant_drawer import backend, event_stream, model
+from test_assistant_drawer import backend, event_stream, preset, serving
 
 
 def tool_call(name='inspect_system', arguments=None, identifier='call-1', index=0):
@@ -273,22 +273,13 @@ class AssistantAgentTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def agent(self, streams, **options):
-        emitted, sent = [], []
-        replies = iter(streams)
-
-        def request(_url, payload=None, **_kwargs):
-            sent.append(json.loads(json.dumps(payload)))
-            return next(replies)
-
+        """A tool-calling chat against a fake router that answers with streams."""
+        emitted = []
         with (
-            patch.object(backend, 'service', return_value=('user', {})),
-            patch.object(backend, 'server_url', return_value='http://localhost:13305'),
-            patch.object(
-                backend,
-                'get_json',
-                return_value={'data': [model() | {'labels': ['chat', 'tool-calling']}]},
-            ),
-            patch.object(backend, 'request', side_effect=request),
+            serving(
+                preset(tags=('chat', 'tools')),
+                replies=[stream.getvalue() for stream in streams],
+            ) as router,
             patch.object(backend, 'emit', side_effect=emitted.append),
         ):
             yield (
@@ -300,7 +291,7 @@ class AssistantAgentTests(unittest.TestCase):
                     )
                 ),
                 emitted,
-                sent,
+                router.completions,
             )
 
     def test_truncated_or_unfinished_tool_calls_never_execute(self):

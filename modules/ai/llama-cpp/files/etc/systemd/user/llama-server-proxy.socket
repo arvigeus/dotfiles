@@ -1,0 +1,8 @@
+[Unit]
+Description=llama.cpp router socket: the first connection starts the router
+
+[Socket]
+ListenStream=127.0.0.1:9931
+
+[Install]
+WantedBy=sockets.target

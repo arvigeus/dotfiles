@@ -1,0 +1,10 @@
+[Unit]
+Description=Desktop companion speech recognition socket
+PartOf=graphical-session.target
+
+[Socket]
+ListenStream=%t/desktop-transcriber.sock
+SocketMode=0600
+
+[Install]
+WantedBy=graphical-session.target
