@@ -208,18 +208,18 @@ PanelWindow {
         id: bubble
         objectName: "companionBubble"
         readonly property bool showsReply: window.companion.bubbleReply && !window.companion.showDetails && !window.companion.handsFree
-        readonly property bool interactive: visible && showsReply
-        readonly property real textWidth: Math.max(0, Math.min(300, window.visibleWidth - 28))
+        readonly property bool interactive: visible && (showsReply || !!window.companion.approval)
+        readonly property real textWidth: Math.max(0, Math.min(window.companion.approval ? 360 : 300, window.visibleWidth - 28))
         readonly property real tail: Math.max(radius, Math.min(width - radius, puppet.x + puppet.width / 2 - x))
         visible: opacity > 0
-        opacity: window.companion.bubbleText || showsReply || (window.companion.status && window.companion.phase === "thinking") ? 1 : 0
-        width: Math.min(window.visibleWidth, Math.max(label.contentWidth, statusLine.visible ? statusLine.contentWidth : 0, showsReply ? replyLink.implicitWidth : 0) + 28)
+        opacity: window.companion.bubbleText || showsReply || !!window.companion.approval || (window.companion.status && window.companion.phase === "thinking") ? 1 : 0
+        width: window.companion.approval ? Math.min(window.visibleWidth, textWidth + 28) : Math.min(window.visibleWidth, Math.max(label.contentWidth, statusLine.visible ? statusLine.contentWidth : 0, showsReply ? replyLink.implicitWidth : 0) + 28)
         height: content.implicitHeight + 20
         x: window.cardX(width)
         y: puppet.y + 14 - height
         radius: 16
-        color: "#fffdf6"
-        border.color: "#e2d9c6"
+        color: window.companion.approval ? Theme.background : "#fffdf6"
+        border.color: window.companion.approval ? Theme.border : "#e2d9c6"
         border.width: 1
 
         Behavior on opacity {
@@ -246,7 +246,7 @@ PanelWindow {
             Text {
                 id: label
                 width: bubble.textWidth
-                visible: text !== ""
+                visible: text !== "" && !window.companion.approval
                 text: window.companion.bubbleText
                 wrapMode: Text.Wrap
                 maximumLineCount: 6
@@ -259,7 +259,7 @@ PanelWindow {
             Text {
                 id: statusLine
                 width: bubble.textWidth
-                visible: text !== "" && window.companion.phase === "thinking"
+                visible: text !== "" && window.companion.phase === "thinking" && !window.companion.approval
                 text: window.companion.status
                 color: "#8a8170"
                 font.family: Theme.fontFamily
@@ -282,25 +282,27 @@ PanelWindow {
                     onTapped: window.openLastReply()
                 }
             }
+            ApprovalCard {
+                id: approval
+                objectName: "companionApproval"
+                visible: !!window.companion.approval
+                width: bubble.textWidth
+                height: implicitHeight
+                activity: window.companion.approval ?? ({})
+                onDecided: approved => window.companion.decide(approved)
+            }
         }
     }
 
     Column {
         id: cards
         // Children's visibility includes this column's, so test the conditions.
-        visible: !!window.companion.approval || (window.companion.showDetails && !!window.companion.lastReply) || window.companion.composing
+        visible: (window.companion.showDetails && !!window.companion.lastReply) || window.companion.composing
         width: Math.min(380, window.visibleWidth)
         x: window.cardX(width)
         y: (bubble.visible ? bubble.y : puppet.y + 14) - height - 10
         spacing: 8
 
-        ApprovalCard {
-            id: approval
-            width: parent.width
-            visible: !!window.companion.approval
-            activity: window.companion.approval ?? ({})
-            onDecided: approved => window.companion.decide(approved)
-        }
         DetailsCard {
             id: details
             width: parent.width

@@ -4,7 +4,7 @@ import "../ui"
 
 // Shows exactly what a command or file change would do. Only a click decides;
 // speech never approves anything.
-Surface {
+Item {
     id: root
 
     required property var activity
@@ -13,18 +13,18 @@ Surface {
 
     signal decided(bool approved)
 
-    color: Theme.background
-    implicitHeight: column.implicitHeight + 2 * Theme.padding
+    implicitHeight: column.implicitHeight
 
     ColumnLayout {
         id: column
         anchors.fill: parent
-        anchors.margins: Theme.padding
+        anchors.margins: 0
         spacing: Theme.spacingMedium
 
         ShellText {
             text: root.command ? qsTr("Run this command?") : qsTr("Write this file?")
             font.bold: true
+            Layout.fillWidth: true
         }
         ShellText {
             visible: !root.command
@@ -60,6 +60,8 @@ Surface {
             text: qsTr("Runs in %1 for up to %2 seconds.").arg(root.activity?.working_directory ?? "~").arg(root.activity?.timeout_seconds ?? 30)
             color: Theme.muted
             font.pixelSize: Theme.smallFontSize
+            wrapMode: Text.Wrap
+            Layout.fillWidth: true
         }
         RowLayout {
             Layout.alignment: Qt.AlignRight
