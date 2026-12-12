@@ -1,5 +1,6 @@
 """Native store content labels. Missing or malformed labels remain unknown."""
 
+import os
 import struct
 import threading
 
@@ -80,7 +81,6 @@ class SteamAppInfo:
     def __init__(self):
         self._lock = threading.Lock()
         self._version = None
-        self._data = b''
         self._strings = []
         self._offsets = {}
         self._apps = {}
@@ -91,66 +91,106 @@ class SteamAppInfo:
     def linux(self, path, app_id):
         return (self.app(path, app_id) or {}).get('linux')
 
+    @staticmethod
+    def _stamp(info):
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
     def app(self, path, app_id):
         try:
-            stat = path.stat()
-            version = (str(path), stat.st_mtime_ns, stat.st_size)
             app_id = int(app_id)
-        except (OSError, ValueError):
+            with self._lock:
+                stamp = self._stamp(path.stat())
+                if stamp == self._version:
+                    if app_id in self._apps:
+                        return self._apps[app_id]
+                    if app_id not in self._offsets:
+                        return None
+                # Buffer the index walk, but read only the requested record on a hit.
+                buffer_size = 65536 if stamp != self._version else 0
+                with path.open('rb', buffering=buffer_size) as stream:
+                    info = os.fstat(stream.fileno())
+                    stamp = self._stamp(info)
+                    if stamp != self._version:
+                        self._offsets, self._strings, self._apps = {}, [], {}
+                        self._version = None
+                        if APPINFO_HEADER < info.st_size <= MAX_APPINFO_BYTES:
+                            self._load(stream, info.st_size)
+                        self._version = stamp
+                    result = self._read(stream, app_id)
+                    if self._stamp(os.fstat(stream.fileno())) != stamp:
+                        self._version = None
+                        return None
+                    self._apps[app_id] = result
+                    return result
+        except (
+            OSError,
+            struct.error,
+            ValueError,
+            TypeError,
+            IndexError,
+            RecursionError,
+        ):
             return None
-        with self._lock:
-            if version != self._version:
-                self._load(path, version, stat.st_size)
-            if app_id not in self._apps:
-                self._apps[app_id] = self._read(app_id)
-            return self._apps[app_id]
 
-    def _load(self, path, version, size):
-        self._version, self._data, self._strings = version, b'', []
-        self._offsets, self._apps = {}, {}
-        if size > MAX_APPINFO_BYTES:
+    def _load(self, stream, size):
+        magic, _, table = struct.unpack('<IIq', stream.read(APPINFO_HEADER))
+        if magic != APPINFO_MAGIC or not APPINFO_HEADER <= table <= size - 4:
             return
-        try:
-            data = path.read_bytes()
-            magic, _, table = struct.unpack_from('<IIq', data, 0)
-            if magic != APPINFO_MAGIC or not APPINFO_HEADER <= table < len(data):
-                return
-            count = struct.unpack_from('<I', data, table)[0]
-            strings, position = [], table + 4
-            for _ in range(count):
-                end = data.index(b'\0', position)
-                strings.append(data[position:end].decode('utf-8', 'replace'))
-                position = end + 1
-            offsets, position = {}, APPINFO_HEADER
-            while position + 4 <= table:
-                app_id = struct.unpack_from('<I', data, position)[0]
-                if not app_id:
-                    break
-                size = struct.unpack_from('<I', data, position + 4)[0]
-                end = position + 8 + size
-                if size < APPINFO_ENTRY - 8 or end > table:
-                    return
-                offsets[app_id] = (position + APPINFO_ENTRY, end)
-                position = end
-            else:
-                return
-        except (OSError, struct.error, ValueError):
+        stream.seek(table)
+        count = struct.unpack('<I', stream.read(4))[0]
+        # Bound allocations even for a corrupt table filled with empty keys.
+        if count > min(size - table - 4, 1_000_000):
             return
-        self._data, self._strings, self._offsets = data, strings, offsets
+        strings = stream.read(size - table - 4).split(b'\0', count)
+        if len(strings) <= count:
+            return
+        strings.pop()
 
-    def _read(self, app_id):
-        if app_id not in self._offsets:
+        # Keep only entry offsets. Seek over the variable-length metadata and
+        # decode a record only when this page asks for it.
+        offsets, position = {}, APPINFO_HEADER
+        while position + 4 <= table:
+            stream.seek(position)
+            app_id, length = struct.unpack('<II', stream.read(8))
+            if not app_id:
+                self._strings, self._offsets = strings, offsets
+                return
+            end = position + 8 + length
+            if length < APPINFO_ENTRY - 8 or end > table:
+                return
+            offsets[app_id] = position
+            position = end
+
+    def _read(self, stream, app_id):
+        position = self._offsets.get(app_id)
+        if position is None:
             return None
-        try:
-            values, _ = self._object(*self._offsets[app_id])
-        except (struct.error, ValueError, IndexError, RecursionError):
+        stream.seek(position)
+        identifier, size = struct.unpack('<II', stream.read(8))
+        length = size + 8 - APPINFO_ENTRY
+        if (
+            identifier != app_id
+            or length <= 0
+            or position + 8 + size > MAX_APPINFO_BYTES
+        ):
             return None
-        appinfo = values.get('appinfo')
-        common = appinfo.get('common') if isinstance(appinfo, dict) else None
-        if not isinstance(common, dict) or not common.get('type'):
+        stream.seek(position + APPINFO_ENTRY)
+        data = stream.read(length)
+        if len(data) != length:
             return None
-        descriptors = common.get('content_descriptors', {})
-        oslist = common.get('oslist', '')
+        values, _ = self._object(data, 0)
+        appinfo = values.get(b'appinfo')
+        common = appinfo.get(b'common') if isinstance(appinfo, dict) else None
+        if not isinstance(common, dict) or not common.get(b'type'):
+            return None
+        descriptors = common.get(b'content_descriptors', {})
+        oslist = common.get(b'oslist', '')
         ids = (
             [
                 int(value) if isinstance(value, str) and value.isdigit() else value
@@ -166,10 +206,10 @@ class SteamAppInfo:
             'linux': 'linux' in oslist.split(',') if isinstance(oslist, str) else None,
         }
 
-    def _object(self, position, limit, depth=0):
+    def _object(self, data, position, depth=0):
         if depth > 32:
             raise ValueError('appinfo nesting is too deep')
-        data, result = self._data, {}
+        limit, result = len(data), {}
         while position < limit:
             kind = data[position]
             position += 1
@@ -178,7 +218,7 @@ class SteamAppInfo:
             key = self._strings[struct.unpack_from('<I', data, position)[0]]
             position += 4
             if kind == 0:
-                result[key], position = self._object(position, limit, depth + 1)
+                result[key], position = self._object(data, position, depth + 1)
             elif kind == 1:
                 end = data.index(b'\0', position, limit)
                 result[key] = data[position:end].decode('utf-8', 'replace')

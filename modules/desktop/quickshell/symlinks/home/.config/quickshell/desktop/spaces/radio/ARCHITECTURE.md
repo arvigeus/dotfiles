@@ -37,7 +37,9 @@ are retained. See the [provider API](https://docs.radio-browser.info/).
 distinct codecs/bitrates as stream choices. The group key algorithm and provider
 UUIDs are unchanged from the reference implementation. Favorites retain all
 available variants. Cached catalogue/country/genre reads survive provider failure
-with a visible offline warning. Offline pages disable pagination because cursor
+with a visible offline warning. The worker indexes hashed JSON snapshots on
+first use and keeps the newest 128 within 32 MiB for up to 90 days. Favorites
+and artwork are separate. Offline pages disable pagination because cursor
 state belongs to the live worker. Saved HTTP stream URLs provide a resolution
 fallback when the directory is unavailable.
 

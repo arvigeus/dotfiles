@@ -47,6 +47,7 @@ Item {
     property int nextOffset: -1
     property int browseGeneration: 0
     property int commandGeneration: 0
+    property int visit: 0
     property string error: ""
     property string saveError: ""
     property string playbackError: ""
@@ -234,6 +235,7 @@ Item {
         const stream = channel?.streams[streamIndex(channel)];
         if (!stream)
             return;
+        const startedDuring = visit;
         const generation = ++commandGeneration;
         commandPending = true;
         playbackError = "";
@@ -250,7 +252,8 @@ Item {
                 return;
             }
             playback = result;
-            if (active && result.playing && host)
+            // A late reply updates playback but must leave a reopened browser visible.
+            if (active && visit === startedDuring && result.playing && host)
                 host.hide();
         });
     }
@@ -360,6 +363,7 @@ Item {
     }
     onActiveChanged: {
         if (!active) {
+            ++visit;
             if (searchDelay.running)
                 needsBrowse = true;
             searchDelay.stop();

@@ -34,9 +34,82 @@ serve(handle,controls=('set','favorite','savePreferences'))
     )
 
 
+def deferred_engine_tags_setup(root):
+    setup(root)
+    image = (root / 'art.svg').as_uri()
+    (root / 'spaces/pictures/backend.py').write_text(
+        """import sys
+sys.path.insert(0, %r)
+from spaces.movies.worker import serve
+from spaces.pictures.wallpaper_engine import PROVIDER as descriptor
+options={'tag':[{'label':'All tags','value':''},{'label':'Nature','value':'nature'}]}
+item={'provider':'wallpaper_engine','providerName':'Wallpaper Engine','id':'123456','title':'Fixture wallpaper','path':%r,'preview':%r,'thumbLarge':%r,'url':'https://steamcommunity.com/sharedfiles/filedetails/?id=123456','installed':True,'type':'scene','tags':['Nature'],'metadata':[],'description':'','width':0,'height':0}
+def handle(request):
+ op=request['op']
+ if op=='preferences':return {'grid':False,'provider':'wallpaper_engine','filters':{'wallpaper_engine':{'source':'workshop','tag':'nature','sorting':'title'}}}
+ if op=='savePreferences':return {'success':True}
+ if op=='providers':return {'providers':[descriptor],'currentProvider':'wallpaper_engine'}
+ if op=='installedTags':return options
+ if op=='browse':
+  if request.get('favorites'):return {'items':[],'next':0}
+  result={'items':[item],'next':0}
+  if request.get('filters',{}).get('source')=='installed':result['filterOptions']=options
+  return result
+ if op=='installationStatus':return {'wallpaper':item,'ready':True,'message':''}
+ raise ValueError('Unexpected Pictures operation: '+op)
+serve(handle)
+"""
+        % (str(support.DESKTOP), image, image, image)
+    )
+
+
 @unittest.skipUnless(support.QS, 'Quickshell is required')
 class PicturesSpaceTests(unittest.TestCase):
     run_qml = support.run_qml
+
+    def test_wallpaper_engine_tags_load_after_switching_from_workshop_to_installed(
+        self,
+    ):
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ id:root
+ property int phase:0
+ InteractionState {id:interactions}
+ SpaceHost {id:host;interactionState:interactions}
+ function check(value,message){if(!value)throw new Error(message);}
+ function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
+ Timer {interval:50;running:true;repeat:true;onTriggered:{try{
+  if(root.phase===0){SpaceState.open("pictures",Quickshell.screens[0]);root.phase=1;return;}
+  const page=host.currentPage;
+  if(!page || !page.providerCatalogReady || page.loading || !page.selected.id)return;
+  if(root.phase===1){
+   check(page.providerId==="wallpaper_engine" && page.filters.source==="workshop","saved Workshop source was not restored");
+   page.filtersOpen=true;
+   check(page.pendingFilters.tag==="nature","saved tag filter was lost on Workshop source");
+   page.updatePendingFilter("source","installed");
+   check(page.pendingFilters.tag==="nature","switching to Installed dropped the pending tag");
+   root.phase=2;return;
+  }
+  if(root.phase===2){
+   const tagControl=find(host.contentItem,"picturesFilter_tag");
+   if(!tagControl || !tagControl.model || tagControl.model.length<2)return;
+   check(tagControl.model[1]==="Nature" && tagControl.currentIndex===1,"installed tag combo did not populate and select the saved tag");
+   page.applyFilters();root.phase=3;return;
+  }
+  if(root.phase===3){
+   check(page.pendingFilters.tag==="nature" && page.filters.tag==="nature","installed browse changed the saved tag filter");
+   page.updatePendingFilter("source","workshop");
+   check(page.pendingFilters.tag==="nature","switching back to Workshop dropped the pending tag");
+   SpaceState.close("pictures");console.log("DISPLAY_PASS");Qt.quit();
+  }
+ }catch(error){console.error("DISPLAY_FAIL",error);Qt.quit();}}}
+ Timer{interval:12000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",root.phase,host.currentPage?.error,host.currentPage?.loading,host.currentPage?.providerId,host.currentPage?.providerCatalogReady);Qt.quit();}}
+}""",
+            setup=deferred_engine_tags_setup,
+        )
 
     def test_lifecycle_filters_gallery_favorites_and_apply(self):
         self.run_qml(

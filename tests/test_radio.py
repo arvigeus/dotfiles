@@ -1,5 +1,6 @@
 """Radio discovery, persistence, playback ownership and failure behavior."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,81 @@ while True:
 
 
 class RadioTests(unittest.TestCase):
+    def test_catalogue_cache_retention_limits_age_entries_and_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / 'cache'
+            cache.mkdir()
+            backend = RadioBackend(root / 'config', root / 'data', cache)
+            now = time.time()
+
+            def saved(name, content, age):
+                digest = hashlib.sha256(name.encode()).hexdigest()
+                path = cache / (digest + '.json')
+                path.write_text(content)
+                os.utime(path, (now - age, now - age))
+                return path
+
+            expired = saved('expired', 'x' * 20, 8 * 86400)
+            oldest = saved('oldest', 'x' * 30, 3 * 86400)
+            middle = saved('middle', 'x' * 30, 2 * 86400)
+            newest = saved('newest', 'x' * 30, 86400)
+            unrelated = cache / 'keep-me.txt'
+            unrelated.write_text('not a Radio catalogue entry')
+
+            with (
+                patch('spaces.radio.backend.CACHE_RETENTION', 7 * 86400),
+                patch('spaces.radio.backend.CACHE_MAX_ENTRIES', 2),
+                patch('spaces.radio.backend.CACHE_MAX_BYTES', 80),
+            ):
+                backend.init()
+                self.assertFalse(expired.exists())
+                self.assertFalse(oldest.exists())
+                self.assertTrue(middle.exists())
+                self.assertTrue(newest.exists())
+                self.assertTrue(unrelated.exists())
+
+                with patch('spaces.radio.backend.CACHE_MAX_BYTES', 50):
+                    with backend._cache_lock:
+                        backend._prune_cache()
+                self.assertFalse(middle.exists())
+                self.assertTrue(newest.exists())
+
+    def test_successful_search_cache_is_bounded_and_recent_results_work_offline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / 'cache'
+            backend = RadioBackend(root / 'config', root / 'data', cache)
+            result = dict(items=[STATION], nextOffset=100)
+            queries = [dict(query=value) for value in ('first', 'second', 'third')]
+
+            def cache_path(args):
+                digest = hashlib.sha256(
+                    json.dumps(['browse', args], sort_keys=True).encode()
+                ).hexdigest()
+                return cache / (digest + '.json')
+
+            with (
+                patch('spaces.radio.backend.CACHE_MAX_ENTRIES', 2),
+                patch('spaces.radio.backend.CACHE_MAX_BYTES', 1024 * 1024),
+                patch.object(api, 'browse', return_value=result),
+            ):
+                for index, args in enumerate(queries):
+                    backend.cached('browse', args)
+                    path = cache_path(args)
+                    timestamp = time.time() - 10 + index
+                    os.utime(path, (timestamp, timestamp))
+
+            self.assertFalse(cache_path(queries[0]).exists())
+            self.assertTrue(cache_path(queries[1]).exists())
+            self.assertTrue(cache_path(queries[2]).exists())
+            with patch.object(api, 'browse', side_effect=api.RadioError('Offline')):
+                saved = backend.cached('browse', queries[2])
+                self.assertEqual(saved['items'][0]['name'], STATION['name'])
+                self.assertIn('Offline', saved['warning'])
+                with self.assertRaisesRegex(api.RadioError, 'Offline'):
+                    backend.cached('browse', queries[0])
+
     def test_genre_normalization_union_duplicate_pagination_and_combinatorial_bound(
         self,
     ):

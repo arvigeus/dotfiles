@@ -305,21 +305,21 @@ def workshop_folders():
     for root in library_paths():
         folder = root / 'steamapps/workshop/content/431960'
         if folder.is_dir():
-            yield folder
+            yield folder.resolve()
 
 
 def load_project(folder, child):
     """Return (project.json, metadata) for one installed item, or None."""
-    project = child / 'project.json'
     try:
-        if not project.resolve().is_relative_to(folder.resolve()):
+        project = (child / 'project.json').resolve(strict=True)
+        if not project.is_relative_to(folder):
             return None
         if project.stat().st_size > 1024 * 1024:
             return None
         metadata = json.loads(project.read_text())
     except (OSError, ValueError):
         return None
-    return (project.resolve(), metadata) if isinstance(metadata, dict) else None
+    return (project, metadata) if isinstance(metadata, dict) else None
 
 
 def projects():
@@ -333,8 +333,10 @@ def projects():
     return result
 
 
-def installed_project(identifier):
-    for folder in workshop_folders():
+def installed_project(identifier, folders=None):
+    if folders is None:
+        folders = workshop_folders()
+    for folder in folders:
         entry = load_project(folder, folder / identifier)
         if entry:
             return entry
@@ -381,15 +383,17 @@ def descriptor():
         PROVIDER['defaultFilters'],
         source='workshop' if workshop.api_key(config_dir()) else 'installed',
     )
+    return provider
+
+
+def installed_tag_options(installed):
     tags = {}
-    for _project, metadata in projects().values():
+    for _project, metadata in installed.values():
         for label in project_tags(metadata):
             tags.setdefault(label.casefold(), label)
-    installed_tags = next(f for f in provider['filters'] if f['key'] == 'tag')
-    installed_tags['options'].extend(
+    return [{'label': 'All tags', 'value': ''}] + [
         {'label': tags[key], 'value': key} for key in sorted(tags)[:500]
-    )
-    return provider
+    ]
 
 
 def item_for(identifier, installed, saved=None):
@@ -460,7 +464,8 @@ def browse(args):
     filters = args.get('filters') if isinstance(args.get('filters'), dict) else {}
     if filters.get('source') == 'workshop':
         rows, next_cursor, total = workshop.query(config_dir(), args)
-        installed = projects()
+        folders = list(workshop_folders())
+        installed = {}
         items = []
         for row in rows:
             if (
@@ -472,6 +477,8 @@ def browse(args):
             identifier = str(row.get('publishedfileid', ''))
             if not WORKSHOP_ID.fullmatch(identifier):
                 continue
+            if identifier not in installed:
+                installed[identifier] = installed_project(identifier, folders)
             raw_tags = row.get('tags', [])
             tags = (
                 [
@@ -521,7 +528,12 @@ def browse(args):
         key=lambda item: (item['title'].casefold(), item['id']),
         reverse=filters.get('sorting') == 'title_desc',
     )
-    return {'items': items, 'next': 0, 'total': len(items)}
+    return {
+        'items': items,
+        'next': 0,
+        'total': len(items),
+        'filterOptions': {'tag': installed_tag_options(installed)},
+    }
 
 
 def open_workshop(args):

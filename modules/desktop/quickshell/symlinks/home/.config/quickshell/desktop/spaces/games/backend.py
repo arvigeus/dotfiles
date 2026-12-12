@@ -817,7 +817,7 @@ class GamesBackend:
         self._library_updated = 0.0
         self._metadata_lock = threading.Lock()
         self._metadata_locks = {}
-        self._steam_appinfo = content.SteamAppInfo()
+        self._steam_appinfo = {}
         with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS cache (
@@ -956,8 +956,8 @@ class GamesBackend:
         cooldown = value if type(value) is int and value > 0 else OUTAGE_COOLDOWN
         return True, age < cooldown
 
-    def _mark_retry(self, key, cooldown):
-        self._cache_put(key + ':retry', cooldown)
+    def _mark_retry(self, key, cooldown, connection=None):
+        self._cache_put(key + ':retry', cooldown, connection)
 
     def _pause_provider(self, name):
         """Pause a provider after an outage; back off while outages continue."""
@@ -975,16 +975,16 @@ class GamesBackend:
             with self._db() as db:
                 db.execute('DELETE FROM cache WHERE key=?', (name + ':retry',))
 
-    def _cache_put(self, key, value):
+    def _cache_put(self, key, value, connection=None):
         encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-        with self._db() as db:
+        with nullcontext(connection) if connection is not None else self._db() as db:
             db.execute(
                 'INSERT OR REPLACE INTO cache(key,value,updated) VALUES(?,?,?)',
                 (key, encoded, self._clock()),
             )
 
-    def _game_by_id(self, game_id):
-        with self._db() as db:
+    def _game_by_id(self, game_id, connection=None):
+        with nullcontext(connection) if connection is not None else self._db() as db:
             row = db.execute(
                 'SELECT * FROM games WHERE id=?', (str(game_id),)
             ).fetchone()
@@ -1072,8 +1072,8 @@ class GamesBackend:
             )
         return external_id
 
-    def _store_overrides(self, game_id):
-        with self._db() as db:
+    def _store_overrides(self, game_id, connection=None):
+        with nullcontext(connection) if connection is not None else self._db() as db:
             rows = db.execute(
                 'SELECT store,external_id FROM store_matches WHERE game_id=?',
                 (str(game_id),),
@@ -1138,6 +1138,7 @@ class GamesBackend:
         favorite_ids = set()
         overrides = {}
         output = []
+        store_rows = []
         # One connection serves every snapshot read; listings never touch the network.
         with self._db() as db:
             state = self._library_state(db)
@@ -1170,18 +1171,40 @@ class GamesBackend:
                 ]
                 displayed['favorite'] = str(game.get('id', '')) in favorite_ids
                 if labels:
-                    displayed['content'] = self._content_labels(rows, connection=db)
+                    store_rows.append(rows)
                 output.append(displayed)
+            if labels:
+                local = self._steam_labels(store_rows)
+                for displayed, rows in zip(output, store_rows):
+                    displayed['content'] = self._content_labels(rows, local, db)
         return output
 
-    def _steam_local_label(self, app_id):
+    def _steam_caches(self):
+        # A native install and Flatpak can have different PICS snapshots.
         for root in self._steam_roots():
-            label = self._steam_appinfo.label(root / 'appcache/appinfo.vdf', app_id)
-            if label is not None:
-                return label
-        return None
+            path = root / 'appcache/appinfo.vdf'
+            if path not in self._steam_appinfo:
+                self._steam_appinfo[path] = content.SteamAppInfo()
+            yield path, self._steam_appinfo[path]
 
-    def _content_labels(self, rows, fetch=False, refresh=False, connection=None):
+    def _steam_labels(self, store_rows):
+        """Resolve the Steam roots once per batch, preserving client priority."""
+        ids = dict.fromkeys(
+            app_id
+            for rows in store_rows
+            for row in rows
+            if row['store'] == 'steam' and (app_id := _steam_id(row.get('externalId')))
+        )
+        if ids:
+            for path, cache in self._steam_caches():
+                for app_id, label in ids.items():
+                    if label is None:
+                        ids[app_id] = cache.label(path, app_id)
+                if None not in ids.values():
+                    break
+        return ids
+
+    def _content_labels(self, rows, local, connection, fetch=False):
         """Merge native labels for the matched store products.
 
         `pending` asks QML to classify a product; `awaiting` marks a product that
@@ -1201,9 +1224,9 @@ class GamesBackend:
                 continue
             if store == 'steam':
                 # The installed client's cache works offline and without requests.
-                local = self._steam_local_label(identifier)
-                if local is not None:
-                    labels.append(local)
+                label = local.get(identifier)
+                if label is not None:
+                    labels.append(label)
                     continue
             if store == 'gog':
                 label, due, attempted = self._gog_nsfw_label(identifier, connection)
@@ -1239,6 +1262,14 @@ class GamesBackend:
             'awaiting': awaiting and True not in labels,
         }
 
+    def _retry_steam_items(self, app_ids):
+        # Mark the entire batch attempted so an outage cannot hide its games.
+        with self._db() as db:
+            for app_id in app_ids:
+                self._mark_retry(
+                    f'native-content:v1:steam:{app_id}', OUTAGE_COOLDOWN, db
+                )
+
     def _steam_store_items(self, app_ids, refresh=False, limit=None, platforms=False):
         """Read store labels and platforms for apps lacking them, 100 per request.
 
@@ -1250,25 +1281,22 @@ class GamesBackend:
             )
         with lock:
             wanted = []
-            for app_id in dict.fromkeys(filter(None, map(_steam_id, app_ids))):
-                key = f'native-content:v1:steam:{app_id}'
-                if platforms:
-                    _, known = self._cache_get(
-                        f'steam-platforms:v1:{app_id}', LABEL_TTL
-                    )
-                else:
-                    label, fresh = self._cache_get(key, LABEL_TTL)
-                    known = fresh and type(label) is bool
-                if known or (not refresh and self._cooling(key)[1]):
-                    continue
-                wanted.append(app_id)
+            with self._db() as db:
+                for app_id in dict.fromkeys(filter(None, map(_steam_id, app_ids))):
+                    key = f'native-content:v1:steam:{app_id}'
+                    if platforms:
+                        _, known = self._cache_get(
+                            f'steam-platforms:v1:{app_id}', LABEL_TTL, connection=db
+                        )
+                    else:
+                        label, fresh = self._cache_get(key, LABEL_TTL, connection=db)
+                        known = fresh and type(label) is bool
+                    if known or (not refresh and self._cooling(key, db)[1]):
+                        continue
+                    wanted.append(app_id)
             wanted = wanted[:limit] if limit else wanted
             if wanted and self._cooling(CONTENT_PROVIDERS['steam'])[1]:
-                # Record the attempt so these products are shown while Steam is down.
-                for app_id in wanted:
-                    self._mark_retry(
-                        f'native-content:v1:steam:{app_id}', OUTAGE_COOLDOWN
-                    )
+                self._retry_steam_items(wanted)
                 return
             for start in range(0, len(wanted), STEAM_ITEMS_BATCH):
                 chunk = wanted[start : start + STEAM_ITEMS_BATCH]
@@ -1299,10 +1327,7 @@ class GamesBackend:
                         raise GamesError('Steam returned an unreadable store response.')
                 except GamesError:
                     self._pause_provider(CONTENT_PROVIDERS['steam'])
-                    for app_id in wanted[start:]:
-                        self._mark_retry(
-                            f'native-content:v1:steam:{app_id}', OUTAGE_COOLDOWN
-                        )
+                    self._retry_steam_items(wanted[start:])
                     return
                 self._resume_provider(CONTENT_PROVIDERS['steam'])
                 found = {
@@ -1310,17 +1335,20 @@ class GamesBackend:
                     for item in items
                     if isinstance(item, dict)
                 }
-                for app_id in chunk:
-                    key = f'native-content:v1:steam:{app_id}'
-                    record = content.steam_item(found.get(app_id), app_id)
-                    if record and record['nsfw'] is not None:
-                        self._cache_put(key, record['nsfw'])
-                    else:
-                        self._mark_retry(key, MISSING_COOLDOWN)
-                    if record and record['linux'] is not None:
-                        self._cache_put(
-                            f'steam-platforms:v1:{app_id}', {'linux': record['linux']}
-                        )
+                with self._db() as db:
+                    for app_id in chunk:
+                        key = f'native-content:v1:steam:{app_id}'
+                        record = content.steam_item(found.get(app_id), app_id)
+                        if record and record['nsfw'] is not None:
+                            self._cache_put(key, record['nsfw'], db)
+                        else:
+                            self._mark_retry(key, MISSING_COOLDOWN, db)
+                        if record and record['linux'] is not None:
+                            self._cache_put(
+                                f'steam-platforms:v1:{app_id}',
+                                {'linux': record['linux']},
+                                db,
+                            )
 
     def _gog_nsfw_label(self, product_id, connection=None):
         """Return (label, due, attempted) from the cached NSFW product set."""
@@ -1431,52 +1459,45 @@ class GamesBackend:
             else [str(value) for value in batch[:100]]
         )
         refresh = bool(request.get('refresh'))
-        state = self._library_state()
-        indexes = _library_indexes(state)
-        rows = []
-        for identifier in dict.fromkeys(identifiers):
-            found = self._game_by_id(identifier)
-            if not found:
-                if single:
-                    raise GamesError(
-                        'This catalogue game is no longer available. Search again.'
+        with self._db() as db:
+            state = self._library_state(db)
+            indexes = _library_indexes(state)
+            rows = []
+            for identifier in dict.fromkeys(identifiers):
+                found = self._game_by_id(identifier, db)
+                if not found:
+                    if single:
+                        raise GamesError(
+                            'This catalogue game is no longer available. Search again.'
+                        )
+                    continue
+                game = found[1]
+                rows.append(
+                    (
+                        game['id'],
+                        derive_store_state(
+                            game, state, self._store_overrides(game['id'], db), indexes
+                        ),
                     )
-                continue
-            game = found[1]
-            rows.append(
-                (
-                    game['id'],
-                    derive_store_state(
-                        game, state, self._store_overrides(game['id']), indexes
-                    ),
                 )
-            )
-        self._steam_store_items(
-            [
-                app_id
-                for _, store_rows in rows
-                for row in store_rows
-                if row['store'] == 'steam'
-                and (app_id := _steam_id(row.get('externalId')))
-                and self._steam_local_label(app_id) is None
-            ],
-            refresh,
-        )
+        local = self._steam_labels(store_rows for _, store_rows in rows)
+        missing = [app_id for app_id, label in local.items() if label is None]
+        if missing:
+            self._steam_store_items(missing, refresh)
         if any(
             row['store'] == 'gog' and gog.product_id(row.get('externalId'))
             for _, store_rows in rows
             for row in store_rows
         ):
             self._refresh_gog_nsfw(refresh)
-        items = [
-            {
-                'id': game_id,
-                'content': self._content_labels(
-                    store_rows, fetch=True, refresh=refresh
-                ),
-            }
-            for game_id, store_rows in rows
-        ]
+        with self._db() as db:
+            items = [
+                {
+                    'id': game_id,
+                    'content': self._content_labels(store_rows, local, db, fetch=True),
+                }
+                for game_id, store_rows in rows
+            ]
         return items[0] if single else {'items': items}
 
     def library_games(self, request):
@@ -1609,13 +1630,15 @@ class GamesBackend:
             for store in STORE_LABELS
             if (provider := state.get(store, {})).get('message')
         ]
+        with self._db() as db:
+            page = [
+                self._enrich_library_game(
+                    game, fetch=False, indexes=indexes, connection=db
+                )[0]
+                for game in records[offset : offset + PAGE_SIZE]
+            ]
         return {
-            'items': self._with_library_indicators(
-                [
-                    self._enrich_library_game(game, fetch=False, indexes=indexes)[0]
-                    for game in records[offset : offset + PAGE_SIZE]
-                ]
-            ),
+            'items': self._with_library_indicators(page),
             'next': offset + PAGE_SIZE if len(records) > offset + PAGE_SIZE else None,
             'setupRequired': False,
             'warning': '\n'.join(warnings),
@@ -1635,15 +1658,17 @@ class GamesBackend:
             + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         )
 
-    def _enrich_library_game(self, game, fetch=True, refresh=False, indexes=None):
+    def _enrich_library_game(
+        self, game, fetch=True, refresh=False, indexes=None, connection=None
+    ):
         """Keep store identities intact; fill descriptions/art without blocking the list.
 
         Listings use only saved data (`fetch=False`); the selected game's details
         fetch its Steam description and IGDB match.
         """
-        state = self._library_state()
+        state = self._library_state(connection)
         indexes = indexes or _library_indexes(state)
-        overrides = self._store_overrides(game['id'])
+        overrides = self._store_overrides(game['id'], connection)
         fallback = {}
         warning = ''
         # Prefer Epic's supplied portrait over Steam's generic CDN fallback.
@@ -1671,10 +1696,17 @@ class GamesBackend:
         app_id = steam_app_id(game, state, overrides.get('steam', ''), indexes['steam'])
         if app_id:
             key = f'steam-metadata:v2:{app_id}'
-            cached, fresh = self._cache_get(key, METADATA_TTL, allow_stale=True)
-            cooling = self._cooling(key)[1] or self._cooling(STEAM_DETAILS)[1]
-            needs_store = not fresh and not cooling
-            if fetch and (refresh or needs_store):
+            cached, fresh = self._cache_get(
+                key, METADATA_TTL, allow_stale=True, connection=connection
+            )
+            if fetch and (
+                refresh
+                or (
+                    not fresh
+                    and not self._cooling(key)[1]
+                    and not self._cooling(STEAM_DETAILS)[1]
+                )
+            ):
                 cached, warning = self._steam_metadata(app_id, refresh=refresh)
             fallback = store_metadata.fill_missing(fallback, cached or {})
             fallback = store_metadata.fill_missing(
@@ -1693,10 +1725,12 @@ class GamesBackend:
             and self.config_state()['configured']
         ):
             key = self._library_metadata_key(game, overrides)
-            cached, fresh = self._cache_get(key, LIBRARY_MATCH_TTL, allow_stale=True)
-            cooling, _ = self._cache_get(key + ':retry', 300)
-            needs_catalogue = not fresh and not cooling
-            if fetch and (refresh or needs_catalogue):
+            cached, fresh = self._cache_get(
+                key, LIBRARY_MATCH_TTL, allow_stale=True, connection=connection
+            )
+            if fetch and (
+                refresh or (not fresh and not self._cache_get(key + ':retry', 300)[0])
+            ):
                 try:
                     raw = self.catalogue.browse(game['title'], {}, 0, 50)
                     matches = []
@@ -2009,8 +2043,8 @@ class GamesBackend:
         record, _ = self._cache_get(f'steam-platforms:v1:{app_id}', allow_stale=True)
         if isinstance(record, dict) and type(record.get('linux')) is bool:
             return record['linux']
-        for root in self._steam_roots():
-            linux = self._steam_appinfo.linux(root / 'appcache/appinfo.vdf', app_id)
+        for path, cache in self._steam_caches():
+            linux = cache.linux(path, app_id)
             if linux is not None:
                 return linux
         return False

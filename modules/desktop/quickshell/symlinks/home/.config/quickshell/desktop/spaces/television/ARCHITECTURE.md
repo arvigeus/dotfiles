@@ -71,10 +71,9 @@ selects an existing channel/stream ID from the cached catalogue or a saved
 favorite, rather than accepting arbitrary command lines from QML. A stale stream
 selection fails explicitly.
 
-`player.py` owns a standard standalone mpv window. Embedding an external Wayland
-window into the shell's layer surface is avoided; successful Play hides the
-browser so the native mpv window is accessible. The instance retains its state
-and the drawer can restore it. The player uses the user's existing mpv config,
+`player.py` owns a standalone mpv window. Successful playback hides the browser
+only if the same visit is still active when mpv replies. The drawer restores
+the retained browser state. The player uses the user's existing mpv config,
 uosc, hardware decoding, shader and power-profile setup where installed. The
 quickshell module already provisions mpv and mpv-mpris; a fresh setup without the
 optional mpv module still uses mpv's standard controls. MPRIS uses the normal

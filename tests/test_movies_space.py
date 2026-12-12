@@ -41,6 +41,55 @@ def setup(root):
 class MoviesSpaceTests(unittest.TestCase):
     run_qml = support.run_qml
 
+    def test_local_posters_follow_visible_rail_and_grid_without_rescanning(self):
+        def local_setup(root):
+            setup(root)
+            (root / 'spaces/movies/backend.py').write_text("""import json,sys
+reads=0
+for line in sys.stdin:
+ r=json.loads(line); op=r['op']
+ if op=='init':result=dict(providers=[],episodeProviders=[],animeProviders=[],genres=[])
+ elif op=='local_titles':
+  reads+=1
+  result=dict(items=[dict(id=str(i),kind='movie',title='Film '+str(i),reads=reads) for i in range(200)])
+ elif op=='local_posters':
+  assert 0<len(r['titles'])<=8
+  result=[dict(id=t['id'],poster='file:///missing-poster-'+t['id']) for t in r['titles']]
+ elif op=='details':result=r['title']
+ elif op=='artwork':result=dict(title=r['title'],warnings=[])
+ elif op=='local_files':result=[]
+ else:result={}
+ print(json.dumps(dict(id=r['id'],result=result)),flush=True)
+""")
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "spaces/movies"
+FloatingWindow {
+ implicitWidth:1440;implicitHeight:900
+ MediaBrowser {id:page;anchors.fill:parent;active:true}
+ property int stage:0
+ Timer {interval:100;repeat:true;running:true;onTriggered:{try{
+  if(page.titles.length!==200||page.fetchingPosters)return;
+  if(page.titles[0].reads!==1)throw Error("duplicate initial library read");
+  if(stage===0){
+   if(!page.titles[1].poster)return;
+   if(page.titles[100].poster||page.posterAttempts.size>20)throw Error("offscreen work");
+   page.active=false;page.gridMode=true;page.catalogueFocus.positionViewAtEnd();stage++;
+  }else if(stage===1){
+   if(page.posterAttempts.has("199"))throw Error("hidden browser fetched posters");
+   page.active=true;page.catalogueFocus.positionViewAtEnd();stage++;
+  }else if(page.titles[199].poster){
+   if(page.titles[100].poster)throw Error("unseen poster loaded");
+   console.log("DISPLAY_PASS");Qt.quit();
+  }
+ }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
+ Timer {interval:5000;running:true;onTriggered:{console.error("DISPLAY_FAIL",stage,page.error,page.posterAttempts.size);Qt.quit();}}
+}""",
+            setup=local_setup,
+        )
+
     def test_release_note_only_shows_known_upcoming_dates(self):
         def release_setup(root):
             setup(root)

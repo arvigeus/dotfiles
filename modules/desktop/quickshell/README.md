@@ -3,7 +3,8 @@
 A Quickshell bar and drawers for apps, workspaces, devices, capture, calendar,
 notifications and system maintenance. **Win+R** opens application search;
 **Win+1 / Shift+Tab** opens Spaces; **Ctrl+Shift+Tab** opens Performance.
-In application search, **Ctrl+D** favorites the selected app.
+Search by full initials such as `vsc` for Visual Studio Code. **Ctrl+D** favorites
+the selected app.
 The [Steam Controller](../../hardware/peripherals/steam-controller/README.md)
 can browse Spaces and their controls without a mouse; hold **Y + stick left/right**
 to move between catalogues, toolbars and detail actions.

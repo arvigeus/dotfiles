@@ -701,6 +701,45 @@ class WallpaperEngineTests(unittest.TestCase):
         self.assertEqual(saved['title'], 'Clouds')
         self.assertEqual(saved['path'], '')
 
+    def test_provider_catalog_defers_metadata_and_workshop_reads_only_page_installs(
+        self,
+    ):
+        rows = [
+            {
+                'result': 1,
+                'consumer_appid': workshop.APP_ID,
+                'publishedfileid': identifier,
+                'title': 'Workshop result',
+                'tags': [],
+            }
+            for identifier in ('123456', '999999')
+        ]
+        with (
+            patch.object(engine, 'projects', side_effect=AssertionError('full scan')),
+            patch.object(workshop, 'query', return_value=(rows, 0, len(rows))),
+        ):
+            providers = pictures.run({'op': 'providers'})['providers']
+            descriptor = next(p for p in providers if p['id'] == 'wallpaper_engine')
+            tag_filter = next(f for f in descriptor['filters'] if f['key'] == 'tag')
+            self.assertEqual(
+                tag_filter['options'], [{'label': 'All tags', 'value': ''}]
+            )
+            result = engine.browse({'filters': {'source': 'workshop'}})
+        self.assertEqual([item['installed'] for item in result['items']], [True, False])
+        self.assertEqual(result['items'][0]['title'], 'Clouds')
+
+    def test_installed_browse_supplies_tag_options_for_deferred_filter(self):
+        self.project.write_text(json.dumps({'title': 'Clouds', 'tags': ['Relaxing']}))
+        result = engine.browse({})
+        self.assertEqual(pictures.run({'op': 'installedTags'}), result['filterOptions'])
+        self.assertEqual(
+            result['filterOptions']['tag'],
+            [
+                {'label': 'All tags', 'value': ''},
+                {'label': 'Relaxing', 'value': 'relaxing'},
+            ],
+        )
+
     def test_preview_traversal_and_symlink_projects_are_rejected(self):
         outside = self.root / 'outside.png'
         outside.write_bytes(b'outside')
@@ -749,7 +788,7 @@ class WallpaperEngineTests(unittest.TestCase):
             filters = {field['key']: field for field in descriptor['filters']}
             self.assertEqual(
                 [entry['value'] for entry in filters['tag']['options']],
-                ['', 'nature', 'relaxing'],
+                [''],
             )
             # Installed and Workshop catalogues are both reachable from the UI.
             self.assertEqual(
@@ -762,6 +801,13 @@ class WallpaperEngineTests(unittest.TestCase):
                     [entry['value'] for entry in filters['source']['options']],
                 )
             request = {'op': 'browse', 'provider': 'wallpaper_engine'}
+            self.assertEqual(
+                [
+                    entry['value']
+                    for entry in pictures.run(request)['filterOptions']['tag']
+                ],
+                ['', 'nature', 'relaxing'],
+            )
             self.assertEqual(
                 [
                     item['id']

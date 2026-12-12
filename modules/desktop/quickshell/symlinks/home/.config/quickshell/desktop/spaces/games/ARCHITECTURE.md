@@ -251,9 +251,12 @@ Steam labels come first from the installed client's PICS cache,
 `appcache/appinfo.vdf` under each Steam root. It holds `common/content_descriptors`
 for owned and viewed apps, and omits the section when an app declares none, as the
 store does. Only format v29 (magic
-`0x07564429`, string-table keys) is read, bounded to 128 MiB. The app index is
-rebuilt when the file's mtime or size changes, and each app's key/values are
-parsed on first use. Other apps, an app without `common` data, another format or a
+`0x07564429`, up to one million string-table keys) is read, bounded to 128 MiB.
+Each Steam root keeps a separate offset index, key table and decoded labels.
+The index walk skips app payloads. A lookup reads only the requested record
+and closes the file. File identity, size and timestamps invalidate the index,
+including when Steam replaces the file. A concurrent rewrite discards the read.
+Other apps, an app without `common` data, another format or a
 malformed file use `IStoreBrowseService/GetItems` on `api.steampowered.com`:
 `content_descriptorids` and `platforms` for up to 100 apps per request, without a
 key. Items must identify the requested app; other `success` values (unknown or
@@ -301,8 +304,10 @@ every five minutes. Products skipped during a pause are recorded as attempted. T
 library Refresh action clears the pauses and per-product cooldowns; known labels
 are not re-read before they expire.
 
-Listing reads cached and local labels without network locks, through one SQLite
-connection per listing; the library computes labels only for the returned page.
+Listings resolve Steam roots once per page and read cached and local labels
+without network locks. The library enriches only the returned page. Each phase
+shares one SQLite connection across games. Store requests run outside database
+transactions, then labels and platforms are committed together per response.
 `content_rating` takes up to 100 `gameIds` and returns `items`; QML sends up to 25
 queued games per request with two requests in flight while visible with filtering
 enabled. Each request makes at most one Steam store read per 100 apps; fetches

@@ -6,7 +6,7 @@ QtObject {
 
     // Runtime-owned local preference. No seed/managed copy can overwrite it.
     property url location: StandardPaths.writableLocation(StandardPaths.ConfigLocation) + "/quickshell/desktop/launcher.ini"
-    property var ids: []
+    property list<string> ids
     readonly property Settings preferences: Settings {
         location: root.location
         category: "Launcher"

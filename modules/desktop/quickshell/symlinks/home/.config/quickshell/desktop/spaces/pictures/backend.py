@@ -1112,6 +1112,10 @@ def run(request):
         return preferences(request.get('values'))
     if op == 'providers':
         return provider_catalog()
+    if op == 'installedTags':
+        return {
+            'tag': wallpaper_engine.installed_tag_options(wallpaper_engine.projects())
+        }
     if op == 'tagSearch':
         return search_wallhaven_tags(request)
     if op == 'browse':
@@ -1200,7 +1204,7 @@ def worker():
     try:
         serve(
             run,
-            latest=('browse', 'tagSearch', 'installationStatus'),
+            latest=('browse', 'installedTags', 'tagSearch', 'installationStatus'),
             controls=(
                 'favorite',
                 'set',

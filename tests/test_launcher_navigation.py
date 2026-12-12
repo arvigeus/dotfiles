@@ -149,8 +149,9 @@ emit(query+' complete',True)
             if(stage===0){
                 SpaceState.host=spaceTarget;
                 check(view.count===1,"ordinary apps missing");
-                field.text="/mov";field.submit();
+                field.text="/s";field.submit();
                 check(launcher.spaceMode && !launcher.spaceQuery.kind,"prefix was not opt in");
+                field.text="/mov";field.textEdited();
                 input.keyClick(Qt.Key_Tab);
                 check(field.text==="/movie ","Tab did not complete category");
                 field.text="/movie old";field.submit();

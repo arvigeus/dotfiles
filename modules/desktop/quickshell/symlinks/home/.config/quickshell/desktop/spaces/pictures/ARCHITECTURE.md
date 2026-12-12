@@ -130,7 +130,11 @@ Source filter defaults to Workshop when a Steam key is available. The optional
 `wallpaper_engine` configuration accepts `library_paths`, `proton_bin` and a
 Steam-key override. Otherwise Workshop reads the existing Games private
 `../games/games.json`; no Games process starts and no key crosses into QML.
-Provider IDs, Workshop IDs, manifest formats and data keys remain stable.
+Provider discovery reads no installed project metadata. Workshop pages look up
+only the distinct, valid IDs on that page, in library order. Installed browsing
+derives tag choices from the full scan before filtering. Switching the pending
+source to Installed requests those choices separately if needed so a tag can
+be selected before applying filters. Each Installed browse refreshes them.
 
 The runtime retains exclusive control leases, PID/start-time/owner markers,
 crash journals, native playback-policy restoration, bounded retries, fullscreen

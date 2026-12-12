@@ -29,8 +29,14 @@ importers reload. Restart after publication if the engine cached a missing type.
 and the user manager's ordinary umask. Helpers retain their parent's lifetime.
 The launcher passes desktop entry IDs to UWSM for field-code/working-directory
 handling. For IDs outside `[A-Za-z0-9_][A-Za-z0-9_.-]*`, `launcher/entry_path.py`
-resolves the winning XDG entry and passes its path. Enter/arrows/Ctrl+D flush a
-pending debounced query; catalogue/favorite changes preserve selection.
+resolves the winning XDG entry and passes its path.
+
+The launcher sorts by localized name and ID once per catalogue change. Each
+query groups that order by exact name, prefix, substring, full initials (two
+or more characters), then metadata. Favorites take priority only when browsing.
+Keep favorite IDs typed as `list<string>` so Qt Settings can restore them across
+processes. Enter, arrows, Ctrl+D and Tab flush the pending 32 ms debounce.
+Catalogue and favorite changes preserve the selection.
 
 ## Shared UI
 
@@ -125,6 +131,10 @@ scroll reveal, focus traversal and preservation of native text/list arrows.
 Native QObject lists use `ScriptModel`. Keyed snapshots use `KeyedModel` and
 `ui/Models.js`, preserving delegates/focus while updating moved records.
 Quickshell 0.3.2's `ScriptModel.objectProp` can leave moved `modelData` stale.
+Drawer snapshots and Space catalogues share the same row placement functions.
+They read each existing key once, remove contiguous gaps and search the remaining
+keys in JavaScript. Dynamic roles compare plain values recursively to avoid
+notifying delegates on unchanged snapshots. Native objects keep their identity.
 
 ## Spaces
 
@@ -970,6 +980,8 @@ uses native `send_shortcut`, never activation or Return. Imported text only copi
 Session shutdown saves audio-only capture and discards unfinished transcription.
 
 `WebcamService` uses V4L2 and revalidates device/control identity before writing.
+A device change discards queued controls and ignores the outgoing readback.
+The replacement refreshes as soon as the old helper stops.
 Preview stops on dismissal/device loss. Qt 6.12's FFmpeg camera enumeration opens
 X11 on the GUI thread and can block startup. The service sets both
 `QT_FFMPEG_DECODING_HW_DEVICE_TYPES` and `QT_FFMPEG_ENCODING_HW_DEVICE_TYPES` empty;

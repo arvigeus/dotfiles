@@ -105,15 +105,22 @@ ShellRoot {
   if(root.step===8){
    if(root.retained.commandPending)return;
    check(!root.retained.playback.playing,"stop failed");
-   SpaceState.open("movies",Quickshell.screens[0]);root.step++;return;
+   // Reopen before the asynchronous player replies to the previous visit.
+   root.retained.play(root.retained.channels[0]);
+   host.dismiss();SpaceState.open("television",Quickshell.screens[0]);root.step++;return;
   }
   if(root.step===9){
+   if(root.retained.commandPending)return;
+   check(root.retained.playback.playing&&host.opened,"late playback hid the reopened browser");
+   SpaceState.open("movies",Quickshell.screens[0]);root.step++;return;
+  }
+  if(root.step===10){
    if(!host.currentPage||SpaceState.currentId!=="movies")return;
    const movies=host.currentPage;SpaceState.close("television");input.wait(40);
    check(host.opened&&host.currentPage===movies&&!find(host.contentItem,"televisionToolbar"),"Television close disturbed Movies or retained controls");
    SpaceState.open("television",Quickshell.screens[0]);root.step++;return;
   }
-  if(root.step===10){
+  if(root.step===11){
    const fresh=host.currentPage;if(!fresh||!fresh.initialized||fresh.loading||fresh.refreshing)return;
    check(fresh!==root.retained&&fresh.favorites.length===1&&Object.keys(fresh.streamChoices).length===1,"fresh instance failed private restore");
    click(find(host.contentItem,"hideSpace"));check(!host.opened&&SpaceState.runningIds.includes("television"),"X did not hide");

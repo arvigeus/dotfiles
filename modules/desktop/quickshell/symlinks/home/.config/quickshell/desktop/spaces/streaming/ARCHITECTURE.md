@@ -12,7 +12,8 @@ outputs stack them. The same `MovieBackdrop` and directional scrims as Movies
 cover the whole Space. `StreamingDetails.qml` owns Overview, Summary, Chapters
 and Downloads tabs and a plain Watch action. mpv owns playback quality. Discover
 and Posts retain queries, results, selections, detail tabs and scroll positions
-in memory. The toolbar's right-side search queries YouTube
+in memory. Restoring a tab with an interrupted details request reissues that
+request while keeping the selected detail tab and answer. The toolbar's right-side search queries YouTube
 from Discover and filters Posts in its own view.
 Escape dismisses channels/notifications, detail tabs and search before hiding.
 Following uses the image gallery's `MovieStyle.background`, border and corner

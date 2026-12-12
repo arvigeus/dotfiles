@@ -6,9 +6,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from urllib.parse import quote
 
@@ -20,6 +23,10 @@ from spaces.pictures.mpv import MpvIpc
 from spaces.movies.worker import own_process_group, serve
 
 ROOT = 'quickshell/desktop/spaces/radio'
+CACHE_FILE = re.compile(r'^[a-f0-9]{64}\.json$')
+CACHE_RETENTION = 90 * 86400
+CACHE_MAX_ENTRIES = 128
+CACHE_MAX_BYTES = 32 * 1024 * 1024
 
 
 class RadioIpc(MpvIpc):
@@ -85,9 +92,53 @@ class RadioBackend:
         self.station = {}
         self.ipc_path = ''
         self.ipc = RadioIpc('radio', timeout=0.25)
+        self._cache_lock = threading.Lock()
+        self._cache_entries = None
+
+    def _prune_cache(self):
+        """Keep recent catalogue snapshots within explicit disk bounds."""
+        now = time.time()
+        if self._cache_entries is None:
+            try:
+                paths = list(self.cache.iterdir())
+            except OSError:
+                self._cache_entries = {}
+                return
+            self._cache_entries = {}
+            for path in paths:
+                if not CACHE_FILE.fullmatch(path.name):
+                    continue
+                try:
+                    info = path.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    self._cache_entries[path.name] = (info.st_mtime_ns, info.st_size)
+
+        total = 0
+        retained = {}
+        for name, (updated, size) in sorted(
+            self._cache_entries.items(), key=lambda item: item[1][0], reverse=True
+        ):
+            expired = now - updated / 1_000_000_000 > CACHE_RETENTION
+            over_budget = (
+                len(retained) >= CACHE_MAX_ENTRIES or size > CACHE_MAX_BYTES - total
+            )
+            if not expired and not over_budget:
+                retained[name] = (updated, size)
+                total += size
+                continue
+            try:
+                (self.cache / name).unlink(missing_ok=True)
+            except OSError:
+                retained[name] = (updated, size)
+                total += size
+        self._cache_entries = retained
 
     def init(self):
         self.config.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with self._cache_lock:
+            self._prune_cache()
         settings_path = self.config / 'radio-ui.json'
         settings = read_json(settings_path, {})
         if not isinstance(settings, dict):
@@ -141,12 +192,25 @@ class RadioBackend:
                     with api.browse_lock:
                         result = {'items': api.list_genres()}
             try:
-                atomic_json(path, result)
+                with self._cache_lock:
+                    atomic_json(path, result)
+                    info = path.stat()
+                    if self._cache_entries is not None:
+                        self._cache_entries[path.name] = (
+                            info.st_mtime_ns,
+                            info.st_size,
+                        )
+                    self._prune_cache()
             except OSError:
                 pass  # A full cache volume must not discard a valid network response.
             return result
         except api.RadioError:
-            result = read_json(path, None)
+            with self._cache_lock:
+                try:
+                    recent = time.time() - path.stat().st_mtime <= CACHE_RETENTION
+                except OSError:
+                    recent = False
+                result = read_json(path, None) if recent else None
             if not isinstance(result, dict):
                 raise
             result = dict(result, warning='Offline: showing saved stations.')

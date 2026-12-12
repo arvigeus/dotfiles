@@ -306,7 +306,7 @@ ShellRoot {
             } else if (stage === 8) {
                 const card = find(drawers.contentItem, "drawerCard");
                 check(card.x === 0 && card.width === Theme.drawerWidth && card.height === drawers.height, "flush left geometry");
-                check(find(drawers.contentItem, "drawerClose").activeFocus, "empty page focus fallback");
+                check(find(drawers.contentItem, "space:" + SpaceState.entries[0].id).activeFocus, "first Space lacks keyboard focus");
                 const wifi = find(bar.contentItem, "wifiButton");
                 const bluetooth = find(bar.contentItem, "bluetoothButton");
                 check(wifi.parent === bluetooth.parent && wifi.parent.parent.objectName === "systemIsland", "system island");
@@ -412,7 +412,7 @@ ShellRoot {
                     else if (previewKeys[stage - 21] === "capture")
                         check(find(drawers.contentItem, "captureScreenshot") && find(drawers.contentItem, "captureScreenshotOptions"), "capture controls missing");
                     else if (previewKeys[stage - 21] === "assistant")
-                        check(find(drawers.contentItem, "assistantComposer") && find(drawers.contentItem, "assistantOpenApp") && find(drawers.contentItem, "assistantOptions"), "assistant controls missing");
+                        check(find(drawers.contentItem, "assistantComposer") && find(drawers.contentItem, "assistantSend") && find(drawers.contentItem, "assistantOptions"), "assistant controls missing");
                     else if (previewKeys[stage - 21] === "sound")
                         check(find(drawers.contentItem, "audioOutputsEmpty") && find(drawers.contentItem, "audioScroll"), "playback controls missing");
                     else if (previewKeys[stage - 21] === "microphone")

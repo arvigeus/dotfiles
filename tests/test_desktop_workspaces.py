@@ -269,6 +269,25 @@ DesktopWorkspaces.step(1)
 assert(selected() == bottom.id)
 """)
 
+    def test_nearest_on_unsorted_outputs_and_stale_current(self):
+        self.run_policy("""
+add(30, nil, 1, 1)
+add(1, nil, 1, 1)
+add(11, nil, 2, 1)
+add(9, nil, 2, 1)
+add(14, nil, 1, 1)
+add(7, nil, 1, 1)
+focused.active_workspace = add(10, nil, 1, 1)
+DesktopWorkspaces.step(-1)
+assert(selected() == 7)
+DesktopWorkspaces.step(1)
+assert(selected() == 14)
+actions = {}
+table.remove(workspaces)
+DesktopWorkspaces.step(1)
+assert(#actions == 0)
+""")
+
     def test_empty_middle_allows_both_existing_neighbors(self):
         self.run_policy("""
 local top = add(1, nil, 1, 1)

@@ -200,6 +200,13 @@ matching accepts stored names and ISO codes. Active numeric bounds exclude
 unknown values; sorting places unknown values last. Reset restores the local
 inventory, and an empty filtered result is distinct from an empty library.
 
+The initial inventory doubles as the first local catalogue. One SQLite query
+resolves the inventory's aliases and cached metadata via `json_each`. File paths
+and torrent state always come from the local inventory. After scrolling settles,
+the visible grid or rail requests missing posters in batches of up to eight.
+Selection owns its own metadata requests. Only one poster batch runs per page,
+and each title is attempted once per browse. Hiding stops further batches.
+
 SQLite uses short transactions and per-request connections.
 Cache entries in the database are included with personal records; image caches,
 large media, sockets and generated OpenSubtitles sessions are not portable inputs.

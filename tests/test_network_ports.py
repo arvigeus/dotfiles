@@ -601,3 +601,38 @@ ShellRoot {
 """,
             setup,
         )
+
+    def test_public_lookup_clears_pending_state_when_curl_cannot_start(self):
+        def setup(root):
+            path = root / 'drawers/network/PublicIpService.qml'
+            source = path.read_text()
+            start = source.index('        command: [')
+            end = source.index('\n', start)
+            path.write_text(
+                source[:start]
+                + '        command: ['
+                + json.dumps(str(root / 'missing-curl'))
+                + ']'
+                + source[end:]
+            )
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "drawers/network"
+ShellRoot {
+ property int stage:0
+ function check(value,message){if(!value)throw Error(message);}
+ Timer{interval:60;running:true;repeat:true;onTriggered:{try{
+  if(stage===0){
+   PublicIpService.context="route-missing";PublicIpService.lookup();stage++;return;
+  }else if(stage===1){
+   if(PublicIpService.busy)return;
+   check(PublicIpService.failed&&PublicIpService.checkedAt>0,"failed start state: busy="+PublicIpService.busy+" failed="+PublicIpService.failed+" checkedAt="+PublicIpService.checkedAt+" request="+PublicIpService.requestContext+" context="+PublicIpService.context);
+   console.log("FEATURE_PASS");Qt.quit();return;
+  }
+ }catch(e){console.error("FEATURE_FAIL",stage,e.message);Qt.quit();}}}
+}
+""",
+            setup,
+        )

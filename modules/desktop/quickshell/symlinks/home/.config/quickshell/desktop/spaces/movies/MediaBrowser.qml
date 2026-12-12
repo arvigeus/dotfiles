@@ -76,6 +76,8 @@ FocusScope {
     property bool searchOpen: false
     property bool filtersOpen: false
     property int browseGeneration: 0
+    property var posterAttempts: new Set()
+    property bool fetchingPosters: false
     property int selectionGeneration: 0
     // Refresh supersedes only metadata hydration, not playback or tab requests.
     property int hydrationGeneration: 0
@@ -373,6 +375,10 @@ FocusScope {
         if (!active)
             return;
 
+        if (localMode) {
+            loadLocalPosters();
+            return;
+        }
         if (loading || error || !nextPage || favorites)
             return;
 
@@ -437,6 +443,54 @@ FocusScope {
         return values;
     }
 
+    function showLocalTitles(items) {
+        posterAttempts = new Set();
+        updateCatalogue(filteredLocalTitles(items), false);
+        if (titles.length) {
+            if (!keepLinkedSelection() && !titles.some(t => sameTitle(t, selected)))
+                selectTitle(titles[0]);
+        } else if (!keepLinkedSelection()) {
+            resetSelection({});
+        }
+        if (active)
+            pagination.restart();
+    }
+
+    // Inspect only instantiated posters intersecting the active viewport.
+    // One bounded batch at a time, even across searches and view changes.
+    function loadLocalPosters() {
+        if (fetchingPosters || loading || error || !titles.length)
+            return;
+        const view = catalogueFocus;
+        const batch = [];
+        for (const tile of view.contentItem.children) {
+            if (!(tile instanceof Poster) || !tile.visible || tile.x + tile.width <= view.contentX || tile.x >= view.contentX + view.width
+                    || tile.y + tile.height <= view.contentY || tile.y >= view.contentY + view.height)
+                continue;
+            const title = tile.title;
+            if (!title.id || title.poster || posterAttempts.has(title.id) || sameTitle(title, selected))
+                continue;
+            posterAttempts.add(title.id);
+            batch.push(title);
+            if (batch.length === 8)
+                break;
+        }
+        if (!batch.length)
+            return;
+        fetchingPosters = true;
+        const generation = browseGeneration;
+        service.fetch("local_posters", {titles: batch}, (posters, failure) => {
+            fetchingPosters = false;
+            if (generation === browseGeneration && localMode && !failure && posters?.length) {
+                const byId = new Map(posters.map(item => [item.id, item.poster]));
+                updateCatalogue(titles.map(item => !item.poster && byId.has(item.id)
+                    ? Object.assign({}, item, {poster: byId.get(item.id)}) : item), false);
+            }
+            if (active && localMode)
+                pagination.restart();
+        });
+    }
+
     function browse(append, keepSelection, refresh) {
         if (!append && !keepSelection)
             linkedTitleId = "";
@@ -457,34 +511,7 @@ FocusScope {
                     error = failure;
                     return;
                 }
-                updateCatalogue(filteredLocalTitles(result.items), false);
-                if (titles.some(t => {
-                    return !t.poster;
-                }))
-                    service.fetch("local_posters", {
-                        "kind": kind
-                    }, (posters, posterError) => {
-                        if (generation !== browseGeneration || !localMode || posterError || !posters)
-                            return;
-
-                        const byId = {};
-                        for (const item of posters)
-                            byId[item.id] = item.poster;
-                        updateCatalogue(titles.map(item => {
-                            return byId[item.id] ? Object.assign({}, item, {
-                                "poster": byId[item.id]
-                            }) : item;
-                        }), false);
-                    });
-
-                if (titles.length) {
-                    if (!keepLinkedSelection() && !titles.some(t => {
-                        return sameTitle(t, selected);
-                    }))
-                        selectTitle(titles[0]);
-                } else if (!keepLinkedSelection()) {
-                    resetSelection({});
-                }
+                showLocalTitles(result.items);
             });
             return;
         }
@@ -1077,14 +1104,20 @@ FocusScope {
             }
             initialized = true;
         });
+        const generation = ++browseGeneration;
         service.fetch("local_titles", {
             "kind": kind
         }, (result, failure) => {
-            if (linkedTitleId)
+            if (linkedTitleId || generation !== browseGeneration)
                 return;
 
             localMode = !failure && !!result && result.items.length > 0;
-            browse(false);
+            if (localMode) {
+                loading = false;
+                showLocalTitles(result.items);
+            } else {
+                browse(false);
+            }
         });
     }
 
@@ -1621,6 +1654,8 @@ FocusScope {
                         root.activateCatalogue(currentItem.title, event.isAutoRepeat);
                 }
                 onContentYChanged: pagination.restart()
+                onHeightChanged: if (root.active && root.localMode) pagination.restart()
+                onWidthChanged: if (root.active && root.localMode) pagination.restart()
 
                 WheelScroll {
                     objectName: "gridWheel"
@@ -2317,6 +2352,7 @@ FocusScope {
                         root.activateCatalogue(currentItem.title, event.isAutoRepeat);
                 }
                 onContentXChanged: pagination.restart()
+                onWidthChanged: if (root.active && root.localMode) pagination.restart()
 
                 WheelScroll {
                     view: rail

@@ -50,25 +50,27 @@ function DesktopWorkspaces.step(direction, monitorID, moveWindow)
     local window = moveWindow and hl.get_active_window() or nil
     if moveWindow and (not window or window.pinned or window.workspace ~= current) then return end
 
-    local workspaces, used = {}, {}
+    -- The compositor returns an unordered list. Track the closest neighbor on
+    -- this output, but reserve IDs across all outputs when extending the stack.
+    local used, found, selector = {}, false, nil
+    local origin = current.id
+    local nearest = math.huge
     for _, workspace in ipairs(hl.get_workspaces()) do
-        if workspace.id > 0 then
-            used[workspace.id] = true
-            if workspace.monitor == monitor then table.insert(workspaces, workspace) end
+        local id = workspace.id
+        if id > 0 then
+            used[id] = true
+            if workspace == current and workspace.monitor == monitor then
+                found = true
+            elseif workspace.monitor == monitor then
+                local distance = (id - origin) * direction
+                if distance > 0 and distance < nearest then
+                    nearest, selector = distance, id
+                end
+            end
         end
     end
-    table.sort(workspaces, function(a, b) return a.id < b.id end)
-
-    local index
-    for i, workspace in ipairs(workspaces) do
-        if workspace == current then index = i; break end
-    end
-    if not index then return end
-    local target = workspaces[index + direction]
-    local selector
-    if target then
-        selector = target.id
-    else
+    if not found then return end
+    if not selector then
         -- Empty workspaces allow returning to a neighbor, never further growth.
         if current.windows == 0 then return end
         selector = current.id + direction

@@ -341,7 +341,8 @@ ShellRoot {
    const playback=Array.from(page.data).find(item=>item.objectName==="musicPlayback");if(!playback.playerProcess)return;
    check(Array.from(playback.data).find(item=>item.objectName==="musicStatusTimer").running,"visible playback is not polled");
    host.dismiss();check(SpaceState.runningIds.includes("music")&&playback.playerProcess.running,"hide stopped playback");
-   check(!find(host.contentItem,"musicLoadingIndicator").running&&!Array.from(playback.data).find(item=>item.objectName==="musicStatusTimer").running,"hidden visual polling continued");
+   check(!find(host.contentItem,"musicLoadingIndicator").running,"hidden spinner continued");
+   check(Array.from(playback.data).find(item=>item.objectName==="musicStatusTimer").running,"hidden playback stopped updating MPRIS");
    SpaceState.open("music",Quickshell.screens[0]);check(host.currentPage===root.retained,"restore replaced Music");
    playback.stopPlayback();page.select(page.rows[0]);playback.stopPlayback();root.step++;return;
   }
@@ -927,7 +928,7 @@ ShellRoot {
   if(root.step===2){
    if(!playback.playerProcess||playback.preparing)return;
    root.sent=[];playback.playPrevious();
-   check(!playback.playerPaused&&root.sent.join()==="player-command:seek:0","Previous on the first song did not restart it: "+root.sent.join());
+   check(!playback.playerPaused&&root.sent.join()==="player-command:seek:0,mpris-state","Previous on the first song did not restart it: "+root.sent.join());
    root.sent=[];playback.playSongs(root.tracks.slice().reverse(),1);root.step++;return;
   }
   if(root.step===3){

@@ -44,6 +44,13 @@ TestCase {
             app("exact", "Firefox")];
         compare(ids(entries, " FiReFoX "), ["exact", "prefix", "substring", "metadata"]);
     }
+    function test_initials_follow_literal_names_before_metadata() {
+        const entries = [app("code", "Visual Studio Code"), app("literal", "VSC Tools"),
+            app("meta", "Editor", {keywords: ["vsc"]})];
+        compare(ids(entries, " VsC "), ["literal", "code", "meta"]);
+        compare(ids([entries[0]], "vs"), []);
+        compare(ids([app("bg", "Текстов  Редактор")], "тр"), ["bg"]);
+    }
     function test_all_words_and_metadata() {
         const entries = [app("editor", "Writer", {genericName: "Text editor",
             comment: "Edit documents", keywords: ["notes", "office"]}),
@@ -70,7 +77,7 @@ TestCase {
         const candidates = Search.catalogue([zulu, alpha]);
         compare(Search.matches(candidates, "")[0], alpha);
         compare(Search.matches(candidates, "zulu")[0], zulu);
-        compare(candidates[0].entry, zulu); // sorting leaves the cached catalogue alone
+        compare(candidates[0].entry, alpha); // cached name order survives filtering
         alpha.name = "Renamed";
         compare(ids([alpha, zulu], "alpha"), []);
         compare(Search.matches(Search.catalogue([alpha]), "renamed")[0], alpha);

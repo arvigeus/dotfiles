@@ -463,6 +463,48 @@ ShellRoot {
  }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
 }""")
 
+    def test_webcam_replacement_discards_old_readback_and_queued_writes(self):
+        def setup(root):
+            (root / 'drawers/capture/webcam.py').write_text("""import json,sys,time
+request=json.loads(sys.stdin.readline())
+if request['op']=='set':
+ time.sleep(.2)
+print(json.dumps(dict(ok=True,token=request['device'],controls=[])))
+""")
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "drawers/capture"
+ShellRoot {
+ property int stage:0
+ WebcamService {
+  id:camera
+  active:true
+  device:"first"
+  onStateChanged: if(device==="second" && state.token==="first"){
+   console.error("DISPLAY_FAIL stale device"); Qt.quit();
+  }
+ }
+ Timer {interval:40;repeat:true;running:true;onTriggered:{try{
+  if(stage===0 && camera.loaded && !camera.busy){
+   camera.setControl("brightness",12);
+   camera.setControl("contrast",10);
+   stage++;
+  }else if(stage===1){
+   camera.device="second";
+   if(camera.queue.length)throw Error("old control still queued");
+   stage++;
+  }else if(stage===2 && camera.loaded && !camera.busy){
+   if(camera.state.token!=="second")throw Error("replacement not refreshed");
+   console.log("DISPLAY_PASS");Qt.quit();
+  }
+ }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
+ Timer {interval:2000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout");Qt.quit();}}
+}""",
+            setup=setup,
+        )
+
     def test_webcam_slider_drag_commits_new_value_and_keeps_readback(self):
         self.run_qml("""import QtQuick
 import QtQuick.Controls

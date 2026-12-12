@@ -52,6 +52,23 @@ def setup(root):
     )
 
 
+def delayed_details_setup(root):
+    setup(root)
+    path = root / 'spaces/streaming/backend.py'
+    source = path.read_text()
+    source = source.replace(
+        '    backend.commands.details = details\n',
+        '    def delayed_details(identity):\n'
+        '        time.sleep(1.0 if identity == "fixture0001" else 0)\n'
+        '        result = details(identity)\n'
+        '        result["fixtureHydrated"] = True\n'
+        '        return result\n'
+        '    backend.commands.details = delayed_details\n',
+        1,
+    )
+    path.write_text(source)
+
+
 def pagination_setup(root):
     setup(root)
     path = root / 'spaces/streaming/backend.py'
@@ -346,6 +363,45 @@ ShellRoot {
  Timer{interval:12000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout stage "+stage);Qt.quit();}}
 }""",
             setup,
+        )
+
+    def test_returning_to_saved_tab_reloads_interrupted_details(self):
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ InteractionState{id:interactions}
+ SpaceHost{id:host;interactionState:interactions}
+ property int stage:0
+ function check(value,message){if(!value)throw Error(message);}
+ Timer{interval:80;repeat:true;running:true;onTriggered:{try{
+  if(stage===0){SpaceState.open("streaming",Quickshell.screens[0]);stage++;return;}
+  const page=host.currentPage;
+  if(!page||!page.initialized||page.loading||page.detailLoading)return;
+  if(stage===1){page.handleOpen({url:"fixture"});stage++;return;}
+  if(stage===2){
+   if(page.loading||page.videos.length!==23)return;
+   page.select(page.videos[1]);
+   page.detailTab="downloads";
+   check(page.detailLoading&&page.selected.id==="fixture0001","fixture details did not start");
+   page.switchTab("posts");stage++;return;
+  }
+  if(stage===3){
+   if(page.loading)return;
+   page.switchTab("feed");
+   check(page.selected.id==="fixture0001"&&page.detailLoading,
+    "restored tab did not rehydrate its pending video");
+   stage++;return;
+  }
+  check(!page.detailLoading&&page.selected.id==="fixture0001"&&page.selected.fixtureHydrated,
+   "restored video details were lost");
+  check(page.detailTab==="downloads","restoring details reset the saved detail tab");
+  SpaceState.close("streaming");console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",stage,String(error),error.stack);Qt.quit();}}}
+ Timer{interval:9000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",stage);Qt.quit();}}
+}""",
+            delayed_details_setup,
         )
 
 

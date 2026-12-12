@@ -1,6 +1,7 @@
 """Native content labels, identity isolation, caching and unsupported stores."""
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import struct
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import support
 
@@ -492,6 +493,67 @@ class ContentBackendTests(unittest.TestCase):
             {124: dict(common=dict(common, content_descriptors={'0': 4}))},
         )
         self.assertIs(self.listing(games[124])['nsfw'], True)
+
+    def test_batch_uses_each_steam_index_once_and_observes_replacements(self):
+        native = self.root / '.steam/steam'
+        flatpak = self.root / '.var/app/com.valvesoftware.Steam/.local/share/Steam'
+        for root in (native, flatpak):
+            (root / 'steamapps').mkdir(parents=True)
+        first = native / 'appcache/appinfo.vdf'
+        second = flatpak / 'appcache/appinfo.vdf'
+        ordinary = dict(common=dict(type='game', content_descriptors={'0': 2}))
+        restricted = dict(common=dict(type='game', content_descriptors={'0': 3}))
+        write_appinfo(first, {123: ordinary})
+        write_appinfo(second, {123: restricted, 124: restricted})
+        games = [self.game([('steam', str(app))]) for app in (123, 124)]
+        original = content.SteamAppInfo._load
+        with (
+            patch.object(
+                content.SteamAppInfo, '_load', autospec=True, side_effect=original
+            ) as load,
+            patch.object(
+                self.worker, '_steam_roots', wraps=self.worker._steam_roots
+            ) as roots,
+        ):
+            for _ in range(2):
+                result = self.worker._with_library_indicators(games)
+                self.assertEqual(
+                    [row['content']['nsfw'] for row in result], [False, True]
+                )
+            self.assertEqual(roots.call_count, 2)
+            self.assertEqual(load.call_count, 2)
+            # A replacement can preserve both byte count and modification time.
+            replacement = first.with_suffix('.new')
+            write_appinfo(replacement, {123: restricted})
+            stamp = first.stat().st_mtime_ns
+            os.utime(replacement, ns=(stamp, stamp))
+            replacement.replace(first)
+            self.assertTrue(self.listing(games[0])['nsfw'])
+            self.assertEqual(load.call_count, 3)
+        self.request.assert_not_called()
+
+    def test_cached_ratings_share_database_reads_and_store_results_share_writes(self):
+        games = [self.game([('steam', str(i))]) for i in range(100, 150)]
+        self.request.side_effect = None
+        self.request.return_value = steam_items(
+            *(steam_item(str(i)) for i in range(100, 150))
+        )
+        with patch.object(self.worker, '_db', wraps=self.worker._db) as opened:
+            self.assertEqual(len(self.ratings(games)), len(games))
+            self.assertLessEqual(opened.call_count, 6)
+            opened.reset_mock()
+            self.assertEqual(len(self.ratings(games)), len(games))
+            self.assertLessEqual(opened.call_count, 3)
+        self.request.assert_called_once()
+
+    def test_invalid_appinfo_string_table_is_not_used(self):
+        path = self.root / 'appinfo.vdf'
+        write_appinfo(path, {123: dict(common=dict(type='game'))})
+        data = bytearray(path.read_bytes())
+        offset = struct.unpack_from('<q', data, 8)[0]
+        struct.pack_into('<I', data, offset, 2**32 - 1)
+        path.write_bytes(data)
+        self.assertIsNone(content.SteamAppInfo().app(path, '123'))
 
     def test_unsupported_or_corrupt_steam_client_cache_is_unknown(self):
         path = self.root / '.steam/steam/appcache/appinfo.vdf'

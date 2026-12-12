@@ -1583,24 +1583,35 @@ class Backend:
         return dict(type='web', url=url)
 
     def local_titles(self, r):
-        items = []
-        for local in self.local.list(r.get('kind', 'movie')):
-            saved = self.get('title:' + self.canonical(local['id'])) or {}
-            items.append(
-                local
-                | saved
-                | {
-                    'local': True,
-                    'localPath': local['localPath'],
-                    'torrent': local['torrent'],
-                }
+        items = self.local.list(r.get('kind', 'movie'))
+        if not items:
+            return dict(items=[], next='')
+        # Resolve aliases and cached metadata together, without opening two
+        # SQLite connections per file or loading unrelated provider responses.
+        with self.db() as db:
+            saved = dict(
+                db.execute(
+                    'SELECT ids.value, c.value FROM json_each(?) ids '
+                    'LEFT JOIN aliases a ON a.alias = ids.value '
+                    "JOIN cache c ON c.key = 'title:' || COALESCE(a.id, ids.value)",
+                    (json.dumps([item['id'] for item in items]),),
+                )
             )
+        for index, local in enumerate(items):
+            if local['id'] in saved:
+                items[index] = (
+                    local
+                    | json.loads(saved[local['id']])
+                    | {
+                        'local': True,
+                        'localPath': local['localPath'],
+                        'torrent': local['torrent'],
+                    }
+                )
         return dict(items=items, next='')
 
     def local_posters(self, r):
-        missing = [
-            title for title in self.local_titles(r)['items'] if not title.get('poster')
-        ]
+        missing = [title for title in r['titles'] if not title.get('poster')]
 
         def enrich(title):
             try:

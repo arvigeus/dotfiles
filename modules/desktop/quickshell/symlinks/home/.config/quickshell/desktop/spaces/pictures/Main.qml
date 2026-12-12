@@ -44,6 +44,7 @@ Item {
     property bool favoriteSaving: false
     property string providerId: "wallhaven"
     property bool providerCatalogReady: false
+    property var wallpaperEngineTagOptions: null
     property var providerOptions: [
         {
             id: "wallhaven",
@@ -152,9 +153,14 @@ Item {
     function syncFilterControls() {
         pendingFilters = Object.assign({}, filters);
     }
+    function filterOptions(field) {
+        if (providerId === "wallpaper_engine" && field.key === "tag" && wallpaperEngineTagOptions)
+            return wallpaperEngineTagOptions;
+        return field.options || [];
+    }
     function filterIndex(field) {
         const value = pendingFilters[field.key];
-        const index = field.options.findIndex(option => option.value === value);
+        const index = filterOptions(field).findIndex(option => option.value === value);
         return Math.max(0, index);
     }
     function filterVisible(field) {
@@ -164,6 +170,12 @@ Item {
         const next = Object.assign({}, pendingFilters);
         next[key] = value;
         pendingFilters = next;
+        if (providerId === "wallpaper_engine" && key === "source" && value === "installed" && !wallpaperEngineTagOptions) {
+            service.request("installedTags", {}, (result, failure) => {
+                if (!failure && !root.wallpaperEngineTagOptions)
+                    root.updateDynamicFilterOptions("wallpaper_engine", result);
+            });
+        }
     }
     function searchWallhavenTags(query) {
         const clean = String(query || "").trim().slice(0, 100);
@@ -226,6 +238,12 @@ Item {
             if (initial)
                 browse(false);
         });
+    }
+
+    function updateDynamicFilterOptions(id, options) {
+        if (id !== "wallpaper_engine" || !options || !Array.isArray(options.tag))
+            return;
+        wallpaperEngineTagOptions = options.tag;
     }
 
     function focusCatalogue() {
@@ -304,6 +322,7 @@ Item {
                 error = failure;
                 return;
             }
+            root.updateDynamicFilterOptions(providerId, result.filterOptions);
             updateCatalogue(result.items || [], append);
             page = favoritesView ? 0 : (result.next || 0);
             if (!append) {
@@ -635,11 +654,12 @@ Item {
         id: choiceFilter
         MovieChoice {
             property var definition: null
+            objectName: "picturesFilter_" + (definition ? definition.key : "")
             width: definition?.width || 150
-            model: definition ? definition.options.map(option => option.label) : []
+            model: definition ? root.filterOptions(definition).map(option => option.label) : []
             currentIndex: definition ? root.filterIndex(definition) : 0
             Accessible.name: definition?.label || ""
-            onActivated: index => root.updatePendingFilter(definition.key, definition.options[index].value)
+            onActivated: index => root.updatePendingFilter(definition.key, root.filterOptions(definition)[index].value)
         }
     }
     Component {

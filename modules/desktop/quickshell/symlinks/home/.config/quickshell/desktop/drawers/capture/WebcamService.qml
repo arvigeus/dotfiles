@@ -12,6 +12,7 @@ Scope {
         })
     property string error: ""
     property var pending: null
+    property bool obsolete: false
     property var queue: []
     readonly property bool busy: worker.running || pending !== null
     property bool loaded: false
@@ -56,6 +57,10 @@ Scope {
             queue = [];
     }
     onDeviceChanged: {
+        // A status read or a control write can outlive the device it targeted.
+        obsolete = pending !== null;
+        queue = [];
+        error = "";
         state = {
             token: "",
             controls: []
@@ -79,6 +84,8 @@ Scope {
         }
         stdout: StdioCollector {
             onStreamFinished: {
+                if (root.obsolete)
+                    return;
                 try {
                     const result = JSON.parse(text);
                     if (result.ok) {
@@ -93,9 +100,19 @@ Scope {
             }
         }
         stderr: StdioCollector {}
-        onExited: {
-            root.pending = null;
-            Qt.callLater(root.pump);
+        // Failed starts also stop running, without emitting exited.
+        onRunningChanged: if (!running)
+            Qt.callLater(root.finish)
+    }
+    function finish(): void {
+        if (!pending || worker.running)
+            return;
+        pending = null;
+        if (obsolete) {
+            obsolete = false;
+            refresh();
+        } else {
+            pump();
         }
     }
 }

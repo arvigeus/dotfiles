@@ -1194,6 +1194,24 @@ class MediaTests(unittest.TestCase):
             {'favorite': True, 'note': 'Old', 'url': 'https://e.org/x'},
         )
 
+    def test_local_titles_resolve_aliases_in_one_read_and_keep_file_state(self):
+        saved = self.movie | dict(local=False, localPath='stale', torrent=False)
+        self.backend.put('title:tt123', saved)
+        with self.backend.db() as db:
+            db.execute("INSERT INTO aliases VALUES ('tmdb:movie:1','tt123')")
+        local = dict(id='tmdb:movie:1', local=True, localPath='movie.mkv', torrent=True)
+        other = dict(local, id='unknown')
+        with (
+            patch.object(self.backend.local, 'list', return_value=[local, other]),
+            patch.object(self.backend, 'db', wraps=self.backend.db) as reads,
+        ):
+            items = self.backend.local_titles({'kind': 'movie'})['items']
+        self.assertEqual(reads.call_count, 1)
+        self.assertEqual(
+            items,
+            [self.movie | dict(local=True, localPath='movie.mkv', torrent=True), other],
+        )
+
     def test_local_poster_enrichment_keeps_local_file(self):
         with patch.dict(
             os.environ, {'XDG_VIDEOS_DIR': str(self.backend.data / 'Videos')}
@@ -1211,7 +1229,9 @@ class MediaTests(unittest.TestCase):
                 'details',
                 return_value=self.movie | {'poster': 'https://example.org/poster'},
             ):
-                posters = self.backend.handle({'op': 'local_posters', 'kind': 'movie'})
+                posters = self.backend.handle(
+                    {'op': 'local_posters', 'titles': [self.movie]}
+                )
             self.assertEqual(
                 posters, [{'id': 'tt123', 'poster': 'https://example.org/poster'}]
             )

@@ -1,4 +1,5 @@
 .pragma library
+.import "../../ui/Models.js" as Models
 
 // Reconcile by identity, retaining delegates, decoded artwork and scroll position.
 function update(model, current, items, append, identity) {
@@ -15,18 +16,13 @@ function update(model, current, items, append, identity) {
         for (const item of additions) model.append({key: keyFor(item), payload: JSON.stringify(item)});
         return next;
     }
-    const wanted = new Set(next.map(keyFor));
-    for (let i = model.count - 1; i >= 0; --i)
-        if (!wanted.has(model.get(i).key)) model.remove(i);
+    const remaining = Models.retain(model, seen, "key");
     for (let i = 0; i < next.length; ++i) {
         const key = keyFor(next[i]), payload = JSON.stringify(next[i]);
-        if (i >= model.count || model.get(i).key !== key) {
-            let from = i + 1;
-            while (from < model.count && model.get(from).key !== key) ++from;
-            if (from < model.count) model.move(from, i, 1);
-            else model.insert(i, {key: key, payload: payload});
-        }
-        if (model.get(i).payload !== payload) model.setProperty(i, "payload", payload);
+        if (!Models.place(model, remaining, i, key))
+            model.insert(i, {key, payload});
+        else if (model.get(i).payload !== payload)
+            model.setProperty(i, "payload", payload);
     }
     return next;
 }

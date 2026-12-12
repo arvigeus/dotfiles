@@ -234,7 +234,7 @@ InteractionWindow {
                     placeholderText: qsTr("Search applications, or / for Spaces…")
                     leftPadding: Theme.spacingMedium
                     rightPadding: Theme.controlHeight + 4
-                    debounceInterval: 100
+                    debounceInterval: 32
                     background: Rectangle {
                         radius: Theme.controlRadius
                         color: Theme.background
@@ -259,10 +259,14 @@ InteractionWindow {
                             root.applyQuery();
                             root.activate(results.currentIndex, true);
                             event.accepted = true;
-                        } else if (event.key === Qt.Key_Tab && root.spaceMode && !root.spaceQuery.hasCriteria && !root.spaceQuery.error && root.spaceQuery.suggestions.length) {
-                            search.text = "/" + root.spaceQuery.suggestions[0].name + " ";
-                            search.submit();
-                            event.accepted = true;
+                        } else if (event.key === Qt.Key_Tab) {
+                            root.applyQuery();
+                            const command = root.spaceQuery;
+                            if (command && !command.hasCriteria && !command.error && command.suggestions.length) {
+                                search.text = "/" + command.suggestions[0].name + " ";
+                                search.submit();
+                                event.accepted = true;
+                            }
                         }
                     }
                 }

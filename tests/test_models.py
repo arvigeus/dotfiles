@@ -7,6 +7,37 @@ import support
 
 @unittest.skipUnless(support.QS, 'Quickshell is required')
 class ModelTests(unittest.TestCase):
+    def test_catalogue_mixed_reorder_removals_payload_and_append(self):
+        support.run_qml(
+            self,
+            """import QtQuick
+import Quickshell
+import "spaces/movies/Catalogue.js" as Catalogue
+ShellRoot {
+ ListModel { id: model }
+ property var current: []
+ function check(keys, expected, append=false) {
+  const items = keys.map((id, index) => ({id, index}));
+  current = Catalogue.update(model, current, items, append);
+  if (current.map(row => row.id).join("") !== expected || model.count !== expected.length)
+   throw Error("wrong snapshot: " + JSON.stringify(current));
+  for (let i=0; i<model.count; ++i) {
+   const row = model.get(i);
+   if (row.key !== expected[i] || row.payload !== JSON.stringify(current[i]))
+    throw Error("stale row " + i);
+  }
+ }
+ Timer { interval:1;running:true;onTriggered:{try{
+  check(["a","b","c","d","e","f","g","h"], "abcdefgh");
+  check(["x","g","c","y","b","c",""], "xgcyb");
+  check(["g","z","x","w"], "xgcybzw", true);
+  check(["w","z","b","y","c","g","x"], "wzbycgx");
+  check([], "");
+  console.log("DISPLAY_PASS");Qt.quit();
+ }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
+}""",
+        )
+
     def test_update_and_reorder_preserve_delegate_and_current_record(self):
         support.run_qml(
             self,
@@ -83,6 +114,8 @@ ShellRoot {
   try {
    const first = items.itemAt(0);
    first.forceActiveFocus();
+   // Ignore notifications emitted while the initial rows were inserted.
+   changes = 0;
    const before = evaluations;
    keyed.values = rows(["a", "b"], 1);
    keyed.values = rows(["a", "b"], 1).map(row => {

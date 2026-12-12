@@ -38,6 +38,20 @@ Singleton {
         busy = true;
         lookupProcess.running = true;
     }
+    function finish(code: int): void {
+        if (!busy)
+            return;
+        if (requestContext === context) {
+            const parts = output.split(".");
+            const valid = code === 0 && parts.length === 4 && parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+            address = valid ? output : "";
+            failed = !valid;
+            checkedAt = Date.now();
+        }
+        busy = false;
+        if (queued)
+            Qt.callLater(lookup);
+    }
     Process {
         id: lookupProcess
         command: ["curl", "--ipv4", "--fail", "--silent", "--show-error", "--max-time", "2", "--max-filesize", "64", "https://api.ipify.org"]
@@ -45,17 +59,15 @@ Singleton {
             onStreamFinished: root.output = text.trim()
         }
         stderr: StdioCollector {}
-        onExited: (code, status) => {
-            if (root.requestContext === root.context) {
-                const parts = root.output.split(".");
-                const valid = code === 0 && parts.length === 4 && parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
-                root.address = valid ? root.output : "";
-                root.failed = !valid;
-                root.checkedAt = Date.now();
-            }
-            root.busy = false;
-            if (root.queued)
-                Qt.callLater(root.lookup);
+        onExited: (code, status) => root.finish(code)
+        // Quickshell does not emit exited when a command cannot be started.
+        // Defer the check so a normal exit handler can finish first.
+        onRunningChanged: if (!running && root.busy) {
+            const context = root.requestContext;
+            Qt.callLater(() => {
+                if (root.busy && !lookupProcess.running && root.requestContext === context)
+                    root.finish(127);
+            });
         }
     }
     Timer {

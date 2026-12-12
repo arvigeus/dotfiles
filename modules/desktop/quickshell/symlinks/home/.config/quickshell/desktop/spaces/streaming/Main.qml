@@ -264,6 +264,7 @@ Item {
             scroll: grid.contentY,
             railScroll: rail.contentX,
             selected: selected,
+            detailsPending: detailLoading,
             answer: answer,
             answeredQuestion: answeredQuestion,
             detailTab: detailTab,
@@ -302,17 +303,22 @@ Item {
         else {
             pendingViewRestore = view;
             restoreView.restart();
+            if (view.detailsPending && selected)
+                select(selected, true);
         }
     }
-    function select(video) {
+    function select(video, preserveState) {
         const generation = ++detailGeneration;
         selected = video;
-        answer = "";
-        answeredQuestion = "";
-        details.resetQuestion();
+        if (!preserveState) {
+            answer = "";
+            answeredQuestion = "";
+            details.resetQuestion();
+        }
         detailLoading = true;
         detailError = "";
-        detailTab = "overview";
+        if (!preserveState)
+            detailTab = "overview";
         service.request("details", {
             videoId: video.id
         }, (result, failure) => {
