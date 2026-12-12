@@ -1291,6 +1291,12 @@ def instructions(behavior):
         'to play or open a result, call play_space_result with its returned ref. '
         'Only use refs returned by your tools. Use source URLs for web research.'
     )
+    text += (
+        '\n\nMusic song results may include metadata.playCount, the recorded '
+        "play count from the user's Subsonic library. Use it for listening-history "
+        'questions and familiarity-aware recommendations. A missing count is '
+        'unknown, while zero is a real count; other providers may not report it.'
+    )
     if 'research' in behavior.get('tools', []):
         text += '\n\n' + assistant.LYRICS_INSTRUCTIONS
     text += (

@@ -211,6 +211,8 @@ retain candidates already found.
 Results carry stable identity, category, availability, bounded metadata and an
 entity payload. Local copies win deduplication, then saved results, then online
 results; each request returns at most twelve cards (six by default for the assistant).
+Music song metadata retains the Subsonic `playCount` when available, including
+zero; a missing count remains unknown.
 `SpaceResultCard` is shared by launcher rows and assistant tool activities. Cards
 use provider posters/covers/thumbnails through the shared bounded artwork cache,
 decode at twice the small display size and fall back to bundled icons. Availability
@@ -653,10 +655,14 @@ spoken or paced-text output, including standalone speech.
 The window is a 460×640 transparent Top-layer surface with the character at its
 bottom centre. Home margins keep the character's centre 80 px inside the screen.
 Cards and the bubble are placed inside the visible part of the window. The input
-region is the character, plus the bubble while it offers **View reply** or
-recording controls and the card column while a card shows. While the menu or
+region is the character, plus the bubble while it offers **View reply** or a
+pending approval, and the card column while a card shows. While the menu or
 message box is open, the whole window takes input with `OnDemand` keyboard focus
 and a `HyprlandFocusGrab`. Clicking elsewhere clears the grab and closes them.
+
+Pending command and file-change approvals expand the speech bubble to show the
+operation preview, command directory and deadline, with explicit deny and
+approve buttons. Only the buttons decide; Pip's speech never approves an action.
 
 Wayland gives clients no pointer position outside their surfaces. While the
 pointer is in use, the companion asks Hyprland's request socket for `j/cursorpos`:

@@ -216,6 +216,7 @@ def card(kind, item, *, local=False, saved=False, episode=None):
                     'genres',
                     'rating',
                     'duration',
+                    'playCount',
                     'releaseDate',
                     'year',
                     'votes',
