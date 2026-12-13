@@ -143,15 +143,26 @@ def local_setup(root):
         ),
     )
     template = 'https://example.invalid/'
-    backend.config_path.write_text(
+    registry = backend.config_path.with_name('providers.json')
+    registry.touch(mode=0o600)
+    registry.write_text(
         json.dumps(
             dict(
                 providers=[
                     dict(
+                        id='episodes',
+                        adapter='playback',
                         name='Episodic',
-                        series_url=template + '{imdbId}/{season}/{episode}',
+                        settings=dict(
+                            series_url=template + '{imdbId}/{season}/{episode}'
+                        ),
                     ),
-                    dict(name='Page', series_url=template + 'show/{imdbId}'),
+                    dict(
+                        id='page',
+                        adapter='playback',
+                        name='Page',
+                        settings=dict(series_url=template + 'show/{imdbId}'),
+                    ),
                 ]
             )
         )

@@ -46,7 +46,14 @@ Popup {
     function reportError(title, message) {
         if (!message)
             return;
-        alerts = alerts.slice(-31).concat([{ job_id: "alert:" + ++nextAlertId, title: title, state: "failed", error: message }]);
+        alerts = alerts.slice(-31).concat([
+            {
+                job_id: "alert:" + ++nextAlertId,
+                title: title,
+                state: "failed",
+                error: message
+            }
+        ]);
         showActivity();
     }
 

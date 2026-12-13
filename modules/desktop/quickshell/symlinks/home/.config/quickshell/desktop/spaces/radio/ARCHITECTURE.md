@@ -133,3 +133,11 @@ up. Nextcloud Music sync also uses the shared `nextcloud.json` and
 `nextcloud-music-api-key`, shared by all consumers. They share
 the existing Nextcloud integration directory with the DAV app password; Radio has
 no separate account configuration.
+
+## Provider selection
+
+The [registry](../../integrations/ARCHITECTURE.md#space-providers) selects one
+native source per operation. `radio-browser` provides `stations` and `resolve`.
+Launcher and assistant searches and filter lookups use the same source selection
+and bounded cache as the Radio worker. Saved streams and cached results remain
+available during outages.

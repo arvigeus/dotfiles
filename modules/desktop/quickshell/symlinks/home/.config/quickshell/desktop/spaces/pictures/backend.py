@@ -604,10 +604,18 @@ def search_parameters(args, random_order=False):
 
 
 def selected_provider(args):
-    provider = str(args.get('provider') or 'wallhaven').strip().lower()
-    if provider not in PROVIDERS and provider not in command_providers.configured():
-        raise ValueError(f'Unknown wallpaper provider: {provider}')
-    return provider
+    key = str(args.get('provider') or 'wallhaven').strip().lower()
+    entry = command_providers.entries().get(key)
+    if not entry or 'browse' not in entry['capabilities']:
+        raise ValueError(f'Unknown wallpaper provider: {key}')
+    return entry
+
+
+def require_resolution(key):
+    if 'resolve' not in command_providers.entries().get(key, {}).get(
+        'capabilities', ()
+    ):
+        raise ValueError('This wallpaper provider cannot resolve images.')
 
 
 def item_search_text(item):
@@ -751,9 +759,10 @@ BROWSE_HANDLERS = {
 def browse(args):
     if args.get('favorites'):
         return browse_favorites(args)
-    provider = selected_provider(args)
+    entry = selected_provider(args)
+    provider = entry['id']
     if provider not in PROVIDERS:
-        return command_providers.browse(dict(args, provider=provider))
+        return command_providers.browse(entry, args)
     handler = BROWSE_HANDLERS.get(provider)
     if not handler:
         raise ValueError(f'{PROVIDERS[provider]["name"]} does not support browsing.')
@@ -780,7 +789,7 @@ RANDOM_HANDLERS = {'wallhaven': random_wallhaven, 'bing': random_bing}
 
 
 def random_wallpaper(args):
-    provider = selected_provider(args)
+    provider = selected_provider(args)['id']
     if provider not in PROVIDERS:
         raise ValueError('This wallpaper provider does not support random selection.')
     if not PROVIDERS[provider].get('random'):
@@ -796,28 +805,32 @@ def random_wallpaper(args):
 
 
 def provider_catalog():
+    entries = command_providers.entries()
     return {
         'providers': [
             wallpaper_engine.descriptor()
-            if value['id'] == 'wallpaper_engine'
-            else value
-            for value in PROVIDERS.values()
-        ]
-        + command_providers.descriptors(),
-        'currentProvider': current_wallpaper_provider(),
+            if key == 'wallpaper_engine'
+            else PROVIDERS[key]
+            if key in PROVIDERS
+            else command_providers.descriptor(entry)
+            for key, entry in entries.items()
+            if 'browse' in entry['capabilities']
+        ],
+        'currentProvider': current_wallpaper_provider(entries),
     }
 
 
-def current_wallpaper_provider():
+def current_wallpaper_provider(entries=None):
+    if entries is None:
+        entries = command_providers.entries()
     setting = wallpaper_engine.read_setting()
-    if setting.get('mode') == 'wallpaper_engine':
-        return 'wallpaper_engine'
-    if (
-        setting.get('provider') in PROVIDERS
-        or setting.get('provider') in command_providers.configured()
-    ):
-        return setting['provider']
-    return 'wallhaven'
+    selected = (
+        'wallpaper_engine'
+        if setting.get('mode') == 'wallpaper_engine'
+        else setting.get('provider')
+    )
+    visible = [k for k, p in entries.items() if 'browse' in p['capabilities']]
+    return selected if selected in visible else next(iter(visible), '')
 
 
 def load_favorites(include_disabled=False):
@@ -828,24 +841,18 @@ def load_favorites(include_disabled=False):
         return []
     if not isinstance(values, list):
         return []
-    # Read pictures.json once, and only when a command-provider favorite needs it.
-    catalog = {}
-
-    def providers():
-        if 'value' not in catalog:
-            catalog['value'] = command_providers.configured()
-        return catalog['value']
-
-    items = [
-        item
-        for raw in values
-        if (
-            item := clean_item(
-                raw, include_disabled=include_disabled, catalog=providers
-            )
-        )
-    ]
-    return items[:2000]
+    entries = command_providers.entries() if values else {}
+    items = []
+    for raw in values:
+        item = clean_item(raw, include_disabled=include_disabled, catalog=entries)
+        if not item:
+            continue
+        entry = entries.get(item['provider'])
+        if include_disabled or (entry and 'resolve' in entry['capabilities']):
+            items.append(item)
+            if len(items) == 2000:
+                break
+    return items
 
 
 def save_favorites(args):
@@ -907,6 +914,8 @@ def media_file(path, video):
 
 
 def download_wallpaper(item):
+    if item['provider'] in PROVIDERS:
+        require_resolution(item['provider'])
     path = wallpaper_file(item)
     video = item.get('kind') == 'video'
     if path.is_file() and path.stat().st_size:
@@ -1057,6 +1066,7 @@ def set_wallpaper(args):
     if args.get('target', 'shell') != 'shell':
         raise ValueError('Unknown wallpaper target.')
     if item['provider'] == 'wallpaper_engine':
+        require_resolution(item['provider'])
         return wallpaper_engine.apply(item)
     if item.get('kind') == 'video':
         video_wallpaper.requirements()
@@ -1117,6 +1127,7 @@ def run(request):
             'tag': wallpaper_engine.installed_tag_options(wallpaper_engine.projects())
         }
     if op == 'tagSearch':
+        selected_provider({'provider': 'wallhaven'})
         return search_wallhaven_tags(request)
     if op == 'browse':
         return browse(request)
@@ -1168,8 +1179,12 @@ def command_line():
         parser.error('use --random to apply a random wallpaper')
     try:
         random_providers = [
-            name for name, value in PROVIDERS.items() if value.get('random')
+            name
+            for name, p in command_providers.entries().items()
+            if name in RANDOM_HANDLERS and 'browse' in p['capabilities']
         ]
+        if not random_providers:
+            raise ValueError('No enabled provider supports random wallpapers.')
         provider = args.provider or random.choice(random_providers)
         request = {'provider': provider}
         if provider == 'wallhaven':

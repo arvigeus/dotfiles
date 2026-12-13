@@ -1203,7 +1203,9 @@ Item {
             objectName: "gameFiltersButton"
             iconName: "sliders-horizontal"
             text: "Filters"
-            highlighted: root.filtersOpen || !root.hideNsfw || (root.mode === "library" ? root.libraryFilter !== "all" : root.mode === "discover" && MovieStyle.filtersActive(root.filters, { sort: "-added" }))
+            highlighted: root.filtersOpen || !root.hideNsfw || (root.mode === "library" ? root.libraryFilter !== "all" : root.mode === "discover" && MovieStyle.filtersActive(root.filters, {
+                    sort: "-added"
+                }))
             onClicked: {
                 root.filtersOpen = !root.filtersOpen;
                 if (root.filtersOpen && root.mode === "discover" && root.catalogState.configured)
@@ -1711,9 +1713,9 @@ Item {
                                     spacing: 8
                                     MovieButton {
                                         visible: settingRow.modelData.store === "steam" && !settingRow.modelData.performanceReady || settingRow.modelData.store === "gog" && (!root.settingsState.heroicHud || !settingRow.modelData.performanceReady) || settingRow.modelData.store === "itch" && !root.settingsState.itchDirect
-                                        text: settingRow.modelData.store === "steam" ? "Enable Steam performance controls" : settingRow.modelData.store === "gog" ? root.settingsState.heroicHud ? "Enable GOG performance controls" : "Install MangoHud for Heroic" : "Update itch"
+                                        text: settingRow.modelData.store === "steam" ? "Enable Steam performance controls" : settingRow.modelData.store === "gog" ? root.settingsState.heroicHud ? "Enable GOG performance controls" : "Install MangoHud for Heroic" : "Update " + root.settingsState.itchManager
                                         enabled: !root.settingsSaving
-                                        onClicked: settingRow.modelData.store === "itch" ? root.openUrl("https://itch.io/app") : root.settingsAction(settingRow.modelData.store === "steam" ? "steam_setup" : root.settingsState.heroicHud ? "gog_setup" : "heroic_mangohud", settingRow.modelData.store)
+                                        onClicked: settingRow.modelData.store === "itch" ? root.openUrl(root.settingsState.itchInstallUrl) : root.settingsAction(settingRow.modelData.store === "steam" ? "steam_setup" : root.settingsState.heroicHud ? "gog_setup" : "heroic_mangohud", settingRow.modelData.store)
                                     }
                                     MovieButton {
                                         visible: !!settingRow.modelData.folder
@@ -1756,7 +1758,7 @@ Item {
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
                     color: MovieStyle.muted
-                    text: root.setupRequired ? root.catalogState.configError ? root.catalogState.configError + " My library still works." : "Add igdb_client_id and igdb_client_secret to " + (root.catalogState.configPath || "games.json") + ". My library works without catalogue credentials." : root.hideNsfw && root.allTitles.length ? "Games labelled NSFW, or still being classified, are hidden. Enable NSFW in Filters to show them." : root.mode === "library" ? "Install a Steam or itch.io game, sign in with legendary auth for Epic, or sign into GOG in Heroic, then refresh your libraries." : root.mode === "favorites" ? "Save games with the Favorite button." : "Try another search or change the filters."
+                    text: root.setupRequired ? root.catalogState.configError ? root.catalogState.configError + " My library still works." : "Set IGDB_CLIENT_ID and IGDB_CLIENT_SECRET for igdb in " + (root.catalogState.configPath || "providers.json") + ". My library works without catalogue credentials." : root.hideNsfw && root.allTitles.length ? "Games labelled NSFW, or still being classified, are hidden. Enable NSFW in Filters to show them." : root.mode === "library" ? "Install a game or sign in to a configured store, then refresh your libraries." : root.mode === "favorites" ? "Save games with the Favorite button." : "Try another search or change the filters."
                 }
                 MovieButton {
                     Layout.alignment: Qt.AlignHCenter

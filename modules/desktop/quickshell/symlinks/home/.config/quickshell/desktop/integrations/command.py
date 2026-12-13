@@ -8,7 +8,7 @@ import subprocess
 import threading
 import urllib.parse
 
-from spaces.pictures.provider_plugins import ProviderError
+from integrations.providers import ProviderError
 
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 
@@ -71,6 +71,8 @@ class CommandRunner:
     def call(self, provider, request):
         env = os.environ.copy()
         env.update(provider['env'])
+        if provider.get('settings'):
+            request = dict(request, settings=provider['settings'])
         process = None
         try:
             with self._lock:
@@ -88,7 +90,7 @@ class CommandRunner:
             try:
                 stdout, stderr = process.communicate(
                     (json.dumps(request, ensure_ascii=False) + '\n').encode(),
-                    timeout=self.timeout,
+                    timeout=min(self.timeout, provider.get('timeout', self.timeout)),
                 )
             except subprocess.TimeoutExpired:
                 self._kill(process)

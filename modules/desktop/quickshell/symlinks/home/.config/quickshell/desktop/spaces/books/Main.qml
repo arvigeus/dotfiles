@@ -33,7 +33,7 @@ Item {
     property var filters: ({})
     property string nextPage: ""
     property string error: ""
-    // books.json problems outlive catalogue errors until Retry rereads it.
+    // Provider setup errors outlive catalogue errors until Retry rereads it.
     property string setupError: ""
     property var deliverNotification: (title, body) => Quickshell.execDetached(["notify-send", "--app-name=Books", "--", title, String(body).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")])
     property string detailError: ""
@@ -68,6 +68,7 @@ Item {
     property string editionsError: ""
     property bool editionsLoading: false
     property var providerNames: []
+    property bool canDownloadOffers: false
     property var onlineOffers: []
     property bool offersChecked: false
     property bool offersLoading: false
@@ -684,7 +685,7 @@ Item {
         providerResolving = true;
         offersError = "";
         service.request("providerResolve", {
-            provider: offer.provider,
+            providerId: offer.providerId,
             ref: offer.ref,
             purpose: "read"
         }, (result, failure) => {
@@ -810,6 +811,7 @@ Item {
         service.request("init", {}, (result, failure) => {
             setupError = failure || "";
             providerNames = !failure && result && result.providers || [];
+            canDownloadOffers = !failure && !!result?.canDownload;
         });
     }
     Component.onCompleted: {
@@ -1036,7 +1038,9 @@ Item {
             iconName: "sliders-horizontal"
             text: "Book filters"
             enabled: !root.favorites && !root.localMode
-            highlighted: root.filtersOpen || (!root.favorites && !root.localMode && MovieStyle.filtersActive(root.filters, { sort: search.text.trim() ? "relevance" : "trending" }))
+            highlighted: root.filtersOpen || (!root.favorites && !root.localMode && MovieStyle.filtersActive(root.filters, {
+                    sort: search.text.trim() ? "relevance" : "trending"
+                }))
             onClicked: {
                 root.filtersOpen = !root.filtersOpen;
                 if (root.filtersOpen)
@@ -1368,7 +1372,7 @@ Item {
                         year: root.selected.firstPublishYear || "",
                         author: (root.selected.authors || [])[0] ? root.selected.authors[0].name : ""
                     })
-                    extraSearchEnabled: root.providerNames.length > 0
+                    extraSearchEnabled: root.canDownloadOffers
                     extraResults: root.findOffers
                     extraSearching: root.findOffersLoading
                     extraError: root.findOffersError

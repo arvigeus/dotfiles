@@ -5,7 +5,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
-from spaces.pictures.storage import read_settings
+from spaces.pictures.providers import entries
 
 APP_ID = 431960
 SORTS = {'popular': 0, 'newest': 1, 'trending': 3, 'relevance': 12}
@@ -25,34 +25,14 @@ TAGS = [
 ]
 
 
-def _key_sources(folder):
-    # Share the existing Games credential, without importing or starting Games.
-    return (
-        (folder / 'pictures.json', True),
-        (folder.parent / 'games/games.json', False),
-    )
-
-
-def _stored_key(path, nested):
-    """(key, ignored): a key in a settings file others can access is not used."""
-    try:
-        config, owner_only = read_settings(path)
-        if nested:
-            config = config.get('wallpaper_engine', {})
-        value = config.get('steam_api_key', '')
-    except (ValueError, AttributeError):
-        return '', False
-    if not isinstance(value, str) or not value.strip():
-        return '', False
-    return (value.strip(), False) if owner_only else ('', True)
-
-
 def api_key(folder):
-    for path, nested in _key_sources(folder):
-        key, _ = _stored_key(path, nested)
-        if key:
-            return key
-    return ''
+    return (
+        entries(folder)
+        .get('wallpaper_engine', {})
+        .get('env', {})
+        .get('STEAM_API_KEY', '')
+        .strip()
+    )
 
 
 def preview_url(value):
@@ -122,18 +102,9 @@ def full_preview(row):
 
 def query(folder, args):
     key = api_key(folder)
-    ignored = [
-        path.name
-        for path, nested in _key_sources(folder)
-        if not key and _stored_key(path, nested)[1]
-    ]
-    if ignored:
-        raise ValueError(
-            f'{ignored[0]} holds a Steam API key, so it must be private: run chmod 600 on it.'
-        )
     if not key:
         raise ValueError(
-            'Workshop search needs steam_api_key in games.json or wallpaper_engine.steam_api_key in pictures.json.'
+            'Workshop search needs STEAM_API_KEY for wallpaper_engine in providers.json.'
         )
     filters = args.get('filters') if isinstance(args.get('filters'), dict) else {}
     required_tags = ['Everyone']

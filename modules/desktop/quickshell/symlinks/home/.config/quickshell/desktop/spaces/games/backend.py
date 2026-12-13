@@ -12,7 +12,6 @@ import subprocess
 import sys
 import threading
 import time
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,6 +23,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from integrations import private
+from spaces.games.store_providers import (
+    GamesError,
+    STORES,
+    MANIFESTS,
+    STORE_LABELS,
+    _steam_id,
+    _epic_id,
+    _title_key,
+    _safe_text,
+    match_library_item,
+    configured,
+)
 from spaces.games import store_metadata
 from spaces.games.igdb import Client as IGDBClient
 from spaces.games.igdb import normalize as normalize_igdb_game
@@ -39,25 +50,12 @@ DATA = (
     Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share'))
     / 'quickshell/desktop/spaces/games'
 )
-# Credentials and the Proton that runs games need a private games.json.
-SENSITIVE_SETTINGS = (
-    'igdb_client_id',
-    'igdb_client_secret',
-    'steam_api_key',
-    'proton_path',
-)
 PROTONDB_SUMMARY = 'https://www.protondb.com/api/v1/reports/summaries/{}.json'
 PROTONDB_PAGE = 'https://www.protondb.com/app/{}'
 UMU_DATABASE = 'https://umu.openwinecomponents.org/umu_api.php'
 PAGE_SIZE = 50
 CACHE_RETENTION = 90 * 86400
 ALLOWED_PROTONDB_TIERS = {'platinum', 'gold', 'silver', 'bronze', 'borked', 'pending'}
-STORE_LABELS = {
-    'steam': 'Steam',
-    'epic': 'Epic Games Store',
-    'gog': 'GOG',
-    'itch': 'itch.io',
-}
 METADATA_TTL = 7 * 86400
 # An IGDB match for a launcher title rarely changes once found.
 LIBRARY_MATCH_TTL = 30 * 86400
@@ -84,55 +82,9 @@ _PROTONDB_LOCK = threading.Lock()
 _LAST_PROTONDB_REQUEST = 0.0
 
 
-class GamesError(RuntimeError):
-    pass
-
-
-def _safe_text(value, limit=200):
-    if not isinstance(value, str):
-        value = str(value or '')
-    return ''.join(char for char in value[:limit] if char >= ' ' and char not in '\x7f')
-
-
-def _steam_id(value):
-    text = str(value or '').strip()
-    return text if re.fullmatch(r'[1-9][0-9]{0,9}', text) else ''
-
-
-def _epic_id(value):
-    text = _safe_text(value, 160).strip()
-    return text if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,159}', text) else ''
-
-
 def protondb_url(app_id):
     valid = _steam_id(app_id)
     return PROTONDB_PAGE.format(valid) if valid else ''
-
-
-def _title_key(title):
-    """Compare titles while retaining edition words and sequel numbers."""
-    normalized = unicodedata.normalize('NFKC', str(title or ''))
-    # Catalogue and launcher names sometimes spell sequels differently (Alan
-    # Wake II / Alan Wake 2). Only standalone Roman numerals II–X qualify;
-    # edition and DLC words still have to match, and ambiguous matches fail.
-    roman_numbers = {
-        'II': '2',
-        'III': '3',
-        'IV': '4',
-        'V': '5',
-        'VI': '6',
-        'VII': '7',
-        'VIII': '8',
-        'IX': '9',
-        'X': '10',
-    }
-    normalized = re.sub(
-        r'\b(?:VIII|VII|III|VI|IV|II|IX|V|X)\b',
-        lambda match: roman_numbers[match[0].upper()],
-        normalized,
-        flags=re.IGNORECASE,
-    ).casefold()
-    return ' '.join(re.findall(r'[\w]+', normalized, flags=re.UNICODE))
 
 
 def _library_indexes(libraries):
@@ -158,69 +110,6 @@ def _library_indexes(libraries):
     return indexes
 
 
-def match_library_item(game, store, library_items, override='', index=None):
-    """Match by an intentional override, an exact store ID, then unique exact title."""
-    references = [
-        str(reference.get('externalId', ''))
-        for reference in (game.get('storeReferences') or [])
-        if reference.get('store') == store and reference.get('externalId')
-    ]
-    by_id = (
-        index['ids']
-        if index is not None
-        else {
-            str(item.get('externalId', '')): item
-            for item in library_items
-            if item.get('externalId')
-        }
-    )
-    if override:
-        if store == 'itch' and itch.store_url(override):
-            matches = [item for item in library_items if item.get('slug') == override]
-            return (matches[0], 'override') if len(matches) == 1 else (None, '')
-        return (by_id[override], 'override') if override in by_id else (None, '')
-    for external_id in references:
-        if external_id in by_id:
-            return by_id[external_id], 'store-id'
-        if store in {'gog', 'itch'}:
-            matching = (
-                index['slugs'].get(external_id, [])
-                if index is not None
-                else [item for item in library_items if item.get('slug') == external_id]
-            )
-            if len(matching) == 1:
-                return matching[0], 'store-id'
-    # A Steam AppID is the same identity used by local manifests; falling back
-    # from a failed explicit ID risks selecting another edition. Epic catalog
-    # product IDs may differ from Legendary's app names, so an exact title can
-    # still help unless the user supplied a deliberate override.
-    # Library records carry launcher IDs, so they need no catalogue fallback.
-    # In particular, an ambiguous title split into separate rows must not gain
-    # another store's game just because that store has one title match.
-    if (
-        (store == 'steam' and references)
-        or (store == 'gog' and any(gog.product_id(value) for value in references))
-        or (store == 'itch' and any(itch.game_id(value) for value in references))
-        or game.get('catalogProvider') == 'library'
-    ):
-        return None, ''
-
-    key = _title_key(game.get('title', ''))
-    if not key:
-        return None, ''
-    matching = (
-        index['titles'].get(key, [])
-        if index is not None
-        else [
-            item for item in library_items if _title_key(item.get('title', '')) == key
-        ]
-    )
-    # Edition names are intentionally not stripped; duplicate exact-title entries are ambiguous.
-    if len(matching) == 1:
-        return matching[0], 'exact-title'
-    return None, ''
-
-
 def steam_app_id(game, libraries, override='', index=None):
     """Resolve ProtonDB identity only from an explicit ID or a centralized library match."""
     override = _steam_id(override)
@@ -241,12 +130,18 @@ def steam_app_id(game, libraries, override='', index=None):
     return _steam_id((match or {}).get('externalId', ''))
 
 
-def derive_store_state(game, libraries, overrides=None, indexes=None):
+def derive_store_state(
+    game, libraries, overrides=None, indexes=None, *, providers=MANIFESTS
+):
     """Return store availability and user actions without exposing launcher internals to QML."""
     overrides = overrides or {}
     references = game.get('storeReferences') or []
     rows = []
-    for store in STORE_LABELS:
+    for store, entry in providers.items():
+        if store not in STORES:
+            continue
+        capabilities = entry['capabilities']
+        manager = STORES[store].manager
         reference_ids = [
             str(value.get('externalId', ''))
             for value in references
@@ -275,7 +170,8 @@ def derive_store_state(game, libraries, overrides=None, indexes=None):
         elif provider.get('ownershipKnown') and identity_ids:
             owned_status = 'not-owned'
         installed = bool(match and match.get('installed'))
-        launchable = bool(installed and match.get('launchable'))
+        available_to_play = bool(installed and match.get('launchable'))
+        launchable = available_to_play and 'launch' in capabilities
         actions = []
         action_id = (
             matched_id
@@ -291,6 +187,12 @@ def derive_store_state(game, libraries, overrides=None, indexes=None):
                     'store': store,
                 }
             )
+        if (
+            available_to_play
+            and action_id
+            and not manager
+            and 'install' in capabilities
+        ):
             actions.append(
                 {
                     'id': f'{store}:uninstall:{action_id}',
@@ -299,7 +201,12 @@ def derive_store_state(game, libraries, overrides=None, indexes=None):
                     'store': store,
                 }
             )
-        elif owned_status == 'owned' and not installed and provider.get('available'):
+        elif (
+            'install' in capabilities
+            and owned_status == 'owned'
+            and not installed
+            and provider.get('available')
+        ):
             install_candidates = (
                 (override,) if override else (matched_id, *reference_ids)
             )
@@ -328,8 +235,10 @@ def derive_store_state(game, libraries, overrides=None, indexes=None):
             if linked and installation_known
             else 'No matching install found'
         )
-        if installed and not launchable:
+        if installed and not available_to_play:
             installation_label = 'Installed · launcher unavailable'
+        elif installed and not launchable:
+            installation_label = 'Installed · launch disabled'
         if not installation_known:
             installation_label = 'Installation state unavailable'
         if owned_status == 'owned':
@@ -386,7 +295,9 @@ def derive_store_state(game, libraries, overrides=None, indexes=None):
                 'type': 'disabled',
                 'label': 'Unavailable',
                 'enabled': False,
-                'tooltip': provider.get('message')
+                'tooltip': 'Launch disabled in providers.json'
+                if 'launch' not in capabilities
+                else provider.get('message')
                 or 'This launcher cannot currently manage this installation.',
             }
             status_label = 'Installed'
@@ -429,28 +340,20 @@ def derive_store_state(game, libraries, overrides=None, indexes=None):
         )
         if provider.get('message'):
             status_tooltip += '\n' + _safe_text(provider['message'], 240)
-        if store in {'gog', 'itch'} and provider.get('available'):
-            actions = [action for action in actions if action['type'] != 'uninstall']
-            actions.append(
-                {
-                    'id': f'{store}:manage',
-                    'type': 'manage',
-                    'label': 'Manage in Heroic…'
-                    if store == 'gog'
-                    else 'Manage in itch…',
-                    'store': store,
-                }
-            )
-            if primary_action.get('type') in {'play', 'install'}:
-                primary_action['tooltip'] += (
-                    '\nOpens '
-                    + ('Heroic' if store == 'gog' else 'itch')
-                    + (
-                        "'s installation prompt."
-                        if primary_action['type'] == 'install'
-                        else ' to launch the game.'
+        if manager and provider.get('available'):
+            if 'install' in capabilities:
+                actions.append(
+                    dict(
+                        id=f'{store}:manage',
+                        type='manage',
+                        label=f'Manage in {manager}…',
+                        store=store,
                     )
                 )
+            if primary_action['type'] == 'install':
+                primary_action['tooltip'] += f"\nOpens {manager}'s installation prompt."
+            elif primary_action['type'] == 'play':
+                primary_action['tooltip'] += f'\nOpens {manager} to launch the game.'
 
         rows.append(
             {
@@ -812,9 +715,12 @@ class GamesBackend:
         self._config = {}
         self._config_error = ''
         self._config_version = None
+        self.stores = {key: adapter(self) for key, adapter in STORES.items()}
+        self._providers = {}
         self._library_lock = threading.Lock()
         self._library_snapshot = None
         self._library_updated = 0.0
+        self.config(force=True)
         self._metadata_lock = threading.Lock()
         self._metadata_locks = {}
         self._steam_appinfo = {}
@@ -861,28 +767,35 @@ class GamesBackend:
             connection.close()
 
     def config(self, force=False):
-        """games.json, which may link into a private checkout; reread on change.
-
-        Credentials and proton_path make the whole file owner-only (0600), like
-        Movies' media.json; a file others can access is not used.
-        """
+        """Reload preferences, registry and shared credentials when any change."""
         with self._config_lock:
-            try:
-                info = self.config_path.stat()
-                # chmod changes neither mtime nor size, so mode and owner count too.
-                version = (
-                    info.st_ino,
-                    info.st_size,
-                    info.st_mtime_ns,
-                    info.st_mode,
-                    info.st_uid,
+
+            def stamp(path):
+                try:
+                    info = path.stat()
+                    return (
+                        info.st_ino,
+                        info.st_size,
+                        info.st_mtime_ns,
+                        info.st_mode,
+                        info.st_uid,
+                    )
+                except OSError:
+                    return None
+
+            root = self.config_path.parent
+            version = tuple(
+                stamp(path)
+                for path in (
+                    self.config_path,
+                    root / 'providers.json',
+                    root.parent.parent / 'providers/credentials.json',
                 )
-            except OSError:
-                version = None
+            )
             if force or version != self._config_version:
                 try:
                     loaded, opened = {}, None
-                    if version is not None:
+                    if version[0] is not None:
                         text, opened = private.read(
                             self.config_path, follow_symlinks=True
                         )
@@ -891,19 +804,41 @@ class GamesBackend:
                         raise ValueError('configuration root must be an object')
                     if (
                         opened is not None
-                        and any(loaded.get(key) for key in SENSITIVE_SETTINGS)
+                        and loaded.get('proton_path')
                         and not private.owner_only(opened)
                     ):
                         raise ValueError(
-                            'games.json holds credentials or a Proton path: '
+                            'games.json holds a Proton path: '
                             'it must be owned by you with mode 0600.'
                         )
+                    previous = self._providers
+                    self._providers = configured(root)
+                    if any(
+                        previous.get(key) != self._providers.get(key) for key in STORES
+                    ):
+                        self._library_snapshot = None
+                    for key, fields in [
+                        ('igdb', ('igdb_client_id', 'igdb_client_secret')),
+                        ('steam', ('steam_api_key',)),
+                    ]:
+                        provider = self._providers.get(key, {})
+                        for field in fields:
+                            loaded[field] = provider.get('env', {}).get(
+                                field.upper(), ''
+                            )
+                    loaded['steam_id'] = (
+                        self._providers.get('steam', {})
+                        .get('settings', {})
+                        .get('steam_id', '')
+                    )
                     self._config = loaded
                     self._config_error = ''
                 except FileNotFoundError:
                     self._config, self._config_error = {}, ''
                 except (OSError, UnicodeError, ValueError) as error:
                     self._config = {}
+                    self._providers = {}
+                    self._library_snapshot = None
                     self._config_error = str(error)
                 self._config_version = version
             return self._config
@@ -913,12 +848,12 @@ class GamesBackend:
         valid = bool(config.get('igdb_client_id') and config.get('igdb_client_secret'))
         return {
             'configured': valid,
-            'configPath': str(self.config_path),
+            'configPath': str(self.config_path.with_name('providers.json')),
             'configError': self._config_error,
             'message': ''
             if valid
             else self._config_error
-            or 'Add igdb_client_id and igdb_client_secret to games.json to browse games.',
+            or 'Set IGDB_CLIENT_ID and IGDB_CLIENT_SECRET for igdb in providers.json to browse games.',
         }
 
     @staticmethod
@@ -1048,14 +983,7 @@ class GamesBackend:
                     (str(game_id), store),
                 )
             return ''
-        if store == 'steam':
-            external_id = _steam_id(external_id)
-        elif store == 'gog':
-            external_id = gog.product_id(external_id)
-        elif store == 'itch':
-            external_id = itch.game_id(external_id) or itch.store_url(external_id)
-        else:
-            external_id = _epic_id(external_id)
+        external_id = STORES[store].validate_reference(external_id)
         if not external_id:
             raise GamesError(
                 'Enter a valid Steam AppID, Epic app name, GOG product ID or itch.io game ID/link.'
@@ -1127,11 +1055,13 @@ class GamesBackend:
         return found
 
     def _library_state(self, connection=None):
-        return (
+        state = (
             self._library_snapshot
             or self._cache_get('libraries:v1', 86400, connection=connection)[0]
             or {}
         )
+
+        return {k: v for k, v in state.items() if k in self._providers}
 
     def _with_library_indicators(self, items, labels=True):
         ids = [str(game.get('id', '')) for game in items if game.get('id')]
@@ -1160,7 +1090,7 @@ class GamesBackend:
                     ]
             for game in items:
                 displayed = dict(game)
-                rows = derive_store_state(
+                rows = self._available_stores(
                     game, state, overrides.get(game.get('id', ''), {}), indexes
                 )
                 displayed['installedBy'] = [
@@ -1475,7 +1405,7 @@ class GamesBackend:
                 rows.append(
                     (
                         game['id'],
-                        derive_store_state(
+                        self._available_stores(
                             game, state, self._store_overrides(game['id'], db), indexes
                         ),
                     )
@@ -2450,6 +2380,7 @@ class GamesBackend:
 
     def libraries(self, force=False, max_age=60):
         """Launcher state; `force` also re-reads Epic ownership over the network."""
+        self.config()
         with self._library_lock:
             if (
                 not force
@@ -2458,10 +2389,9 @@ class GamesBackend:
             ):
                 return self._library_snapshot
             snapshot = {
-                'steam': self._steam_state(),
-                'epic': self._epic_state(refresh=force),
-                'gog': gog.read(self.env, self._which, self._runner),
-                'itch': itch.read(self.env, self._which),
+                key: self.stores[key].library(force)
+                for key in self._providers
+                if key in STORES
             }
             self._library_snapshot = snapshot
             self._library_updated = self._clock()
@@ -2500,20 +2430,6 @@ class GamesBackend:
             }
         )
         return settings
-
-    def _itch_direct(self):
-        command = itch.command(self.env, self._which)
-        try:
-            version = (
-                (command[0], Path(command[0]).stat().st_mtime_ns) if command else None
-            )
-        except OSError:
-            version = None
-        cached = getattr(self, '_itch_direct_cache', None)
-        if cached is None or cached[0] != version:
-            cached = (version, itch.direct_command(self.env, self._which, self._runner))
-            self._itch_direct_cache = cached
-        return cached[1]
 
     def _heroic_hud(self, state=None):
         state = state or gog.read(self.env, self._which, self._runner)
@@ -2583,22 +2499,26 @@ class GamesBackend:
     def settings(self, request):
         current = self._launch_settings()
         roots, libraries = self._steam_libraries()
-        heroic = gog.read(self.env, self._which, self._runner)
-        heroic_hud, extension = self._heroic_hud(heroic)
+        enabled = [key for key in self._providers if key in STORES]
+        heroic = self.stores['gog'].library() if 'gog' in enabled else {}
+        heroic_hud, extension = self._heroic_hud(heroic) if heroic else (False, '')
         return {
             'defaults': current,
             'runners': launch.runners(self.env, roots, libraries, current['proton']),
             'mangohud': bool(self._which('mangohud')),
             'umu': bool(self._which('umu-run')),
             'protonplus': bool(self._protonplus_command()),
-            'itch': bool(itch.command(self.env, self._which)),
+            'storeSections': [dict(id=key, name=STORE_LABELS[key]) for key in enabled],
+            'itch': 'itch' in enabled and bool(self.stores['itch'].command()),
             'steam': bool(self._which('steam')),
             'epic': bool(self._which('legendary')),
             'terminal': bool(self._which('xdg-terminal-exec')),
             'heroic': bool(heroic.get('command')),
             'heroicHud': heroic_hud,
             'heroicExtension': extension,
-            'itchDirect': bool(self._itch_direct()),
+            'itchManager': self.stores['itch'].manager,
+            'itchInstallUrl': self.stores['itch'].install_url,
+            'itchDirect': 'itch' in enabled and bool(self.stores['itch'].direct()),
         }
 
     def _game_setting_items(self, game_id):
@@ -2606,7 +2526,7 @@ class GamesBackend:
         state = self.libraries()
         overrides = self._store_overrides(game_id)
         result = []
-        for store in STORE_LABELS:
+        for store in state:
             item, _ = match_library_item(
                 game,
                 store,
@@ -2755,12 +2675,19 @@ class GamesBackend:
 
     def settings_action(self, request):
         action = request.get('action')
+        self.config()
+        store = {
+            'epic_auth': 'epic',
+            'steam_setup': 'steam',
+            'gog_setup': 'gog',
+            'heroic_mangohud': 'gog',
+        }.get(action, action)
+        if store in STORES and store not in self._providers:
+            raise GamesError('This store is disabled.')
         if action == 'protonplus':
             command = self._protonplus_command()
-        elif action == 'itch':
-            command = itch.command(self.env, self._which)
-        elif action == 'steam':
-            command = [self._which('steam')] if self._which('steam') else []
+        elif action in STORES:
+            command = self.stores[action].command()
         elif action == 'epic_auth':
             terminal, legendary = (
                 self._which('xdg-terminal-exec'),
@@ -2820,15 +2747,9 @@ class GamesBackend:
                 raise GamesError('Choose a supported store.')
             with self._library_lock:
                 state = dict(self._library_state())
-                state[store] = (
-                    self._steam_state()
-                    if store == 'steam'
-                    else self._epic_state(refresh=True)
-                    if store == 'epic'
-                    else gog.read(self.env, self._which, self._runner)
-                    if store == 'gog'
-                    else itch.read(self.env, self._which)
-                )
+                if store not in self._providers:
+                    raise GamesError('This store is disabled.')
+                state[store] = self.stores[store].library(refresh=True)
                 self._library_snapshot = state
                 self._library_updated = self._clock()
                 self._cache_put('libraries:v1', state)
@@ -2858,8 +2779,6 @@ class GamesBackend:
             ):
                 raise GamesError('The game installation folder is unavailable.')
             command = [executable, path.as_uri()]
-        elif action == 'gog':
-            command = gog.read(self.env, self._which, self._runner).get('command')
         else:
             raise GamesError('Unknown settings action.')
         if not command:
@@ -2904,6 +2823,11 @@ class GamesBackend:
             'Sign into Steam once before configuring performance controls.'
         )
 
+    def _available_stores(self, game, state, overrides, indexes=None):
+        return derive_store_state(
+            game, state, overrides, indexes, providers=self._providers
+        )
+
     def availability(self, request):
         game_id = str(request.get('gameId', ''))
         _, game = self._catalog_id(game_id)
@@ -2911,7 +2835,7 @@ class GamesBackend:
         state = self.libraries(max_age=5 if request.get('refresh') else 60)
         overrides = self._store_overrides(game_id)
         return {
-            'stores': derive_store_state(game, state, overrides),
+            'stores': self._available_stores(game, state, overrides),
             'preferredStore': self._preferred_store(game_id),
         }
 
@@ -3194,195 +3118,10 @@ class GamesBackend:
             )
         kind, store = action['type'], action['store']
         external_id = action_id.rsplit(':', 1)[-1]
-        state = self.libraries()[store]
-        if store == 'itch':
-            current = itch.read(self.env, self._which)
-            command = current.get('command')
-            if not command:
-                raise GamesError('The itch desktop app is not installed.')
-            if kind == 'manage':
-                url = 'itch://library/installed'
-            elif kind == 'install':
-                identifier = itch.game_id(external_id)
-                if identifier not in current['ownedIds'] or any(
-                    item['externalId'] == identifier and item['installed']
-                    for item in current['items']
-                ):
-                    raise GamesError(
-                        'Refresh your itch library before installing this game.'
-                    )
-                url = f'itch://install?game_id={identifier}'
-            else:
-                identifier = itch.game_id(external_id)
-                item = next(
-                    (
-                        item
-                        for item in current['items']
-                        if item['externalId'] == identifier and item['launchable']
-                    ),
-                    None,
-                )
-                if kind != 'play' or not item:
-                    raise GamesError(
-                        'itch no longer reports this game as installed. Refresh Games.'
-                    )
-                preferences = self._effective_launch('itch', identifier)
-                direct = self._itch_direct()
-                if direct:
-                    env = dict(self.env)
-                    args = [*direct, identifier]
-                    if launch.performance_environment(env, preferences):
-                        mangohud = self._which('mangohud')
-                        if not mangohud:
-                            raise GamesError('MangoHud is not installed.')
-                        args.insert(0, mangohud)
-                    self._spawn_detached(
-                        args, 'itch could not launch this game.', env=env
-                    )
-                    return {'started': True, 'message': 'itch launch started.'}
-                if preferences['overlay'] != 'off' or preferences['fpsLimit']:
-                    raise GamesError(
-                        'Update itch to a version with direct game launches to use performance controls.'
-                    )
-                url = f'itch://install?game_id={identifier}&launch'
-            self._spawn_detached([*command, url], 'itch could not be opened.')
-            return {'started': True, 'handoff': True, 'message': 'Opened itch.'}
-        if store == 'gog':
-            current = gog.read(self.env, self._which, self._runner)
-            command = current.get('command')
-            if not command:
-                raise GamesError('Heroic Games Launcher is not available.')
-            if kind == 'manage':
-                self._spawn_detached(command, 'Heroic could not be opened.')
-            else:
-                identifier = gog.product_id(external_id)
-                match, _ = match_library_item(
-                    game,
-                    'gog',
-                    current.get('items', []),
-                    self._store_overrides(game_id).get('gog', ''),
-                )
-                if not identifier or not match or match.get('externalId') != identifier:
-                    raise GamesError(
-                        "GOG's library changed. Refresh Games and try again."
-                    )
-                if kind == 'play' and not match.get('launchable'):
-                    raise GamesError(
-                        'Heroic no longer reports this GOG game as installed and launchable.'
-                    )
-                if kind == 'play':
-                    preferences = self._effective_launch('gog', identifier)
-                    root = current.get('configRoot')
-                    if root and (
-                        preferences['overlay'] != 'off'
-                        or preferences['fpsLimit']
-                        or launcher_setup.heroic_managed(root, identifier)
-                        or any(
-                            value != 'inherit'
-                            for key, value in self._launch_settings(
-                                'gog:' + identifier
-                            ).items()
-                            if key in launch.PERFORMANCE_KEYS
-                        )
-                    ):
-                        if not self._heroic_hud(current)[0]:
-                            raise GamesError(
-                                'Install MangoHud for Heroic from Games settings → GOG before using performance controls.'
-                            )
-                        launcher_setup.heroic_performance(
-                            root,
-                            identifier,
-                            preferences,
-                            configure=not launcher_setup.running(
-                                {'heroic', 'Heroic', 'heroic-run'}
-                            ),
-                        )
-                if kind == 'install' and (
-                    not current.get('ownershipKnown')
-                    or identifier not in current.get('ownedIds', [])
-                    or not current.get('installationKnown')
-                    or match.get('installed')
-                ):
-                    raise GamesError(
-                        'Refresh GOG ownership and installations in Heroic before installing.'
-                    )
-                self._spawn_detached(
-                    [*command, f'heroic://launch/gog/{identifier}'],
-                    f'Heroic could not start the {kind}.',
-                )
-            return {
-                'started': True,
-                'handoff': True,
-                'message': 'Opened GOG in Heroic.',
-            }
-        if store == 'steam':
-            app_id = _steam_id(external_id)
-            executable = state.get('executable') or self._which('steam')
-            if not app_id or not executable:
-                raise GamesError('Steam is not available for this game.')
-            if kind == 'play':
-                installation = next(
-                    (
-                        item
-                        for item in state['items']
-                        if item.get('externalId') == app_id
-                    ),
-                    None,
-                )
-                if not installation or not installation.get('launchable'):
-                    raise GamesError(
-                        'Steam no longer reports this game as installed and launchable.'
-                    )
-                preferences = self._effective_launch('steam', app_id)
-                if (
-                    preferences['overlay'] != 'off' or preferences['fpsLimit']
-                ) and not self._steam_ready(app_id):
-                    raise GamesError(
-                        'Enable performance controls in Games settings → Steam before launching with an overlay or frame limit.'
-                    )
-                self._spawn_detached(
-                    [executable, '-applaunch', app_id],
-                    'Steam could not launch this game.',
-                )
-                return {'started': True, 'message': 'Steam launch started.'}
-            self._spawn_detached(
-                [executable, f'steam://{kind}/{app_id}'],
-                f'Steam could not start the {kind}.',
-            )
-            return {'started': True, 'message': f'Steam {kind} prompt opened.'}
-        if kind == 'play':
-            match, _ = match_library_item(
-                game,
-                'epic',
-                state.get('items', []),
-                self._store_overrides(game_id).get('epic', ''),
-            )
-            if (
-                not match
-                or match.get('externalId') != external_id
-                or not match.get('installed')
-            ):
-                raise GamesError('Legendary no longer reports this game as installed.')
-            return self._launch_epic(game_id, game, external_id)
-        if not _epic_id(external_id):
-            raise GamesError('Legendary returned an invalid Epic app name.')
-        if kind == 'install' and (
-            not state.get('ownershipKnown')
-            or external_id not in state.get('ownedIds', [])
-        ):
-            raise GamesError(
-                'Sign in with Legendary and refresh Epic ownership before installing.'
-            )
-        executable = self._which('legendary')
-        if not executable:
-            raise GamesError('Legendary is not installed.')
-        if kind == 'install':
-            return self._install_epic(game, executable, external_id)
-        self._spawn_detached(
-            [executable, '--yes', kind, external_id],
-            f'Legendary could not start the {kind}.',
-        )
-        return {'started': True, 'message': f'Epic {kind} started in Legendary.'}
+        state = self.libraries().get(store)
+        if state is None:
+            raise GamesError('This store is no longer enabled.')
+        return self.stores[store].execute(game, game_id, kind, external_id, state)
 
     def handle(self, request):
         op = request.get('op')
@@ -3421,7 +3160,7 @@ class GamesBackend:
         if op == 'catalog_filters':
             if not self.config_state()['configured']:
                 raise GamesError(
-                    'Add the game catalogue API key in games.json to load filter options.'
+                    'Add the game catalogue API key in providers.json to load filter options.'
                 )
             return self._filter_options()
         if op == 'set_favorite':

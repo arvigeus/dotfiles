@@ -22,7 +22,7 @@ def dispatch(args):
         return dict(playlist=_fixture_playlist,songs=[dict(_fixture_song,title="Playlist track")])
     if op == "genres": return [dict(id="1",name="Rock")]
     if op == "lyrics": return dict(available=True,lyrics="Fixture lyrics",provider="Fixture")
-    if op == "download-capabilities": return dict(track=False,album=False)
+    if op == "download-capabilities": return dict(track=[],album=[])
     if op == "play":
         import time
         time.sleep(.15)
@@ -229,6 +229,58 @@ ShellRoot {
  Timer { interval: 7000; running: true; onTriggered: { console.error("DISPLAY_FAIL timeout",step); Qt.quit(); } }
 }""",
             setup=legacy_settings,
+        )
+
+    def test_menu_and_direct_download_forward_the_selected_provider(self):
+        def fixture(root):
+            setup(root)
+            path = root / 'spaces/music/backend.py'
+            path.write_text(
+                path.read_text().replace(
+                    '    if op == "download-capabilities": return dict(track=[],album=[])',
+                    """    if op == "download-capabilities":
+        return dict(track=[dict(id="first",name="First"),dict(id="second",name="Second")],album=[dict(id="only",name="Only")])
+    if op == "download_start":
+        return JOBS.start(args["providerId"], lambda: {})""",
+                )
+            )
+
+        self.run_qml(
+            """import QtQuick
+import QtTest
+import Quickshell
+import "ui"
+ShellRoot {
+ id: root
+ InteractionState{id:interactions}
+ SpaceHost{id:host;interactionState:interactions}
+ property int step:0
+ function check(value,message){if(!value)throw Error(message);}
+ function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
+ Timer{interval:100;repeat:true;running:true;onTriggered:{try{
+  if(step===0){SpaceState.open("music",Quickshell.screens[0]);step++;return;}
+  const page=host.currentPage;if(!page||!page.initialized||page.loading)return;
+  const menu=Array.from(page.data).find(item=>item.objectName==="musicDownloadMenu");
+  const service=Array.from(page.data).find(item=>item.objectName==="musicService");
+  if(step===1){page.changeSection("discover");step++;return;}
+  const button=find(page,"musicDownload:0");
+  if(step===2){if(!button?.visible)return;button.clicked();step++;return;}
+  if(step===3){
+    check(menu.visible&&menu.count===2&&!service.jobs.length,"expected a menu without starting a job");
+    check(menu.itemAt(1).text==="Second","wrong provider order");
+    menu.itemAt(1).click();step++;return;
+  }
+  const ids=Object.values(service.jobRequests).map(entry=>entry.args.providerId);
+  if(step===4){if(!ids.includes("second"))return;
+    check(!ids.includes("first"),"wrong provider started");
+    page.download({source:"apple",kind:"album",title:"Album"},button);step++;return;}
+  if(!ids.includes("only"))return;
+  check(!menu.visible&&ids.length===2,"single provider opened menu or started duplicate jobs");
+  SpaceState.close("music");console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",String(error));Qt.quit();}}}
+ Timer{interval:9000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",step);Qt.quit();}}
+}""",
+            setup=fixture,
         )
 
     def test_transfer_start_failure_uses_notifications(self):
@@ -893,6 +945,53 @@ ShellRoot {
 @unittest.skipUnless(support.QS, 'Quickshell required')
 class MusicQueueTests(unittest.TestCase):
     run_qml = support.run_qml
+
+    def test_playback_advances_sources_then_tracks_without_repeat_loop(self):
+        self.run_qml("""import QtQuick
+import Quickshell
+import "spaces/music"
+ShellRoot {
+ id: root
+ property int step: 0
+ property var attempts: []
+ property var cleaned: []
+ property var songs: [{id:"a",title:"A"},{id:"b",title:"B"},{id:"c",title:"C"}]
+ function recordKey(track){return track.id;}
+ function songScopeKey(){return "fixture";}
+ function check(value,message){if(!value)throw new Error(message);}
+ QtObject {
+  id:service
+  signal workerEvent(var payload)
+  function request(op,args,callback) {
+   let result={};
+   if(op==="play"){
+    const id=args.track.id+args.providerIndex;
+    root.attempts=root.attempts.concat([id]);
+    if (id==="b0") result={unavailable:"No matches"};
+    else result={command:id==="c0"&&root.step===1?["sleep","30"]:["false"],ipcPath:id,nextProvider:id==="a0"?1:0};
+   }
+   if(op==="player-cleanup") root.cleaned=root.cleaned.concat([args.ipcPath]);
+   Qt.callLater(()=>callback(result,""));
+  }
+ }
+ MusicPlayback {id:playback;active:false;service:service;controller:root}
+ Timer{interval:100;repeat:true;running:true;onTriggered:{try{
+  if(step===0){
+   playback.repeatAllEnabled=true;playback.shuffleEnabled=false;
+   step++;playback.playSongs(songs,0);return;
+  }
+  if(step===1){
+   if(!playback.playerProcess||playback.currentTrack.id!=="c")return;
+   check(attempts.join()==="a0,a1,b0,c0","wrong fallback order "+attempts);
+   check(cleaned.join()==="a0,a1","failed tickets not released "+cleaned);
+   playback.stopPlayback();attempts=[];step++;playback.playSongs(songs,0);return;
+  }
+  if(!playback.playFailed)return;
+  check(!playback.playerProcess&&!playback.preparing&&attempts.join()==="a0,a1,b0,c0","repeat loop or early stop "+attempts);
+  console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",String(error));Qt.quit();}}}
+ Timer{interval:7000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",root.step,root.attempts.join(),playback.playMessage);Qt.quit();}}
+}""")
 
     def test_failed_start_previous_repeat_and_replaced_queue_positions(self):
         self.run_qml(

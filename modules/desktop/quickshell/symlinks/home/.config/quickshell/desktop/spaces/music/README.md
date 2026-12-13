@@ -35,9 +35,11 @@ improve a lossy source. Downloads try configured sources in order when a source
 cannot match or save a song; songs already saved are reused.
 
 My Library uses the shared Nextcloud account, Music API key and rclone remote.
-Browse needs `music.json` with a catalogue token; full-track playback and downloads
-also require a configured provider. An Apple Music subscription alone does not
-configure that provider.
+For Browse, set the Apple Music catalogue token in
+`~/.config/quickshell/desktop/spaces/music/providers.json` (mode 0600).
+Playback tries providers in order, then skips unavailable songs.
+Choose one download source for a song or album. If some tracks fail, choose
+another source to retry the missing tracks.
 
 Music never evicts cached songs or propagates filesystem deletions. Server errors
 keep local edits; overwritten server versions are retained in `Music-history`.

@@ -255,34 +255,32 @@ provider matching, downloads and player IPC. `records.py` normalizes provider
 identities and requires confident ISRC or artist/title matches. Public metadata
 reads use the bounded SQLite cache in `cache.py`; tokens/stream URLs are excluded.
 
-`music.json` accepts `catalog_token` or a token endpoint, two-letter `storefront`,
-optional `default_playlist` and `providers`. Lyrics providers use the shared
-`~/.config/audio-tools/lyrics.json` and `/usr/local/lib/audio-tools/audio_lyrics.py`
-owned by [Audio tools](../../../../../../../../../media/tools/audio/ARCHITECTURE.md#lyrics).
-Providers specify `search_url`, `stream_url`, optional headers/result mappings,
-and `download.track`/`download.album` URL templates or `stream`. Templates escape
-metadata. Secrets remain in private configuration and sanitized worker errors.
-Provider order defines preference. HTTP providers can set `timeout` (1–60
-seconds, default 24); an endpoint error immediately advances to the next provider
-instead of repeating searches against the same failed endpoint, including a
-connection dropped while reading the reply. Empty results still try ISRC,
-artist/title and title-only queries with the same match threshold; titles match
-whole words. Playback resolution stops after 35 seconds, below the QML request
-timeout. A catalogue token rejected with HTTP 401 is fetched once more.
-Stream downloads try every eligible provider in order for each song, including
-after an unreadable or failed audio transfer. Failed attempts revoke their stream
-and remove partial output before retrying. Cancellation and local filesystem
-errors propagate without switching sources. Album progress counts completed songs,
-independently of provider attempts. A catalogue song already saved in Music is
-reused, including by retries; numbered names only separate different songs.
+`music.json` contains `storefront` and optional `default_playlist`.
+The [registry](../../integrations/ARCHITECTURE.md#space-providers) supplies
+`apple-music` with `env.CATALOG_TOKEN` (token or endpoint). A rejected token is
+fetched once more. Lyrics use the shared Audio tools configuration.
 
-A provider can instead use `command` (a direct argument array) or `plugin` (a
-directory relative to Music's configuration directory, containing an API-v1
-`manifest.json`). These use the shared command-package loader, literal `env` and
-`env_file`, bounded runner and process-group cleanup. Their configuration and
-adapters can live entirely outside the public checkout. Command providers declare
-the same `download` capabilities as HTTP providers. No shell evaluates commands.
-The worker sends one JSON request on stdin and expects one JSON object on stdout:
+Only `playback` providers participate in automatic playback fallback. Search tries
+ISRC, artist/title and title-only queries. Endpoint failures skip the remaining
+queries for that provider. The worker gives each resolution request a
+35-second budget. If it needs more time for later providers, it returns
+the next position in the enabled playback list. A failed mpv stream releases
+its gateway ticket before retrying from that position. Missing players and
+configuration errors stop immediately. When all sources for a song fail,
+the queue skips to the next unplayed song without wrapping, even in Repeat All.
+A successful completion restores normal shuffle and repeat behavior.
+The per-command
+timeout is the smaller of the runner limit and `settings.timeout` (1–60 seconds,
+default 24). The backend keeps credentials and signed URLs out of QML.
+
+`download.track` and `download.album` save locally via search and resolve.
+`open.track` and `open.album` open a browser via an `open` request with `kind`
+and `item`, returning a web URL. A provider can advertise one action per kind.
+The UI gets ordered lists of ID, name and external status. Zero choices hide the
+button, one starts directly, and multiple choices open a menu. The worker checks
+the ID and kind again. All tracks in a job use that provider. A user can retry
+failed tracks with another provider without saving completed tracks again.
+Nextcloud cache actions never use this list.
 
 - `{"op":"search","query":"artist title","limit":30}` returns
   `{"success":true,"results":[{"id":"opaque","title":"Song","artist":"Artist","artistNames":["Artist"],"isrc":"","ref":{}}]}`.
@@ -290,7 +288,10 @@ The worker sends one JSON request on stdin and expects one JSON object on stdout
   resolution; candidate lists and references are never persisted or sent to QML.
 - `{"op":"resolve","ref":{}}` returns
   `{"success":true,"url":"https://example.test/audio","headers":{}}`.
-  Only HTTP(S) media URLs are accepted. Static and resolved headers stay inside
+  A provider that requires a session for all tracks can instead return
+  `{"success":true,"unavailable":"session_required"}`. Playback tries the next
+  source. A pinned download stops and retains any completed tracks.
+  Only HTTP(S) media URLs are accepted. Resolved headers stay inside
   Python's existing stream gateway. Command errors become generic Music errors;
   provider stderr and private locations are not presented by Music.
 
@@ -351,7 +352,7 @@ and keeps completed media files.
 ## Persistent state
 
 Persistent state consists of
-`music.json`, `music-ui.json`, the local `music-playback.ini`, and the data
+`music.json`, `providers.json`, `music-ui.json`, the local `music-playback.ini`, and the data
 `library.sqlite` with local associations and cache baselines. Nextcloud credentials
 and `rclone.conf` are shared integrations.
 Private files use 0600 and leaf directories use 0700. Metadata

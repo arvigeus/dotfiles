@@ -1050,7 +1050,7 @@ Scope {
     Timer {
         id: bubbleReset
         onTriggered: if (root.phase !== "thinking" && !root.approval) {
-            root.bubbleText = ""
+            root.bubbleText = "";
             root.bubbleReply = false;
         }
     }

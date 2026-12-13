@@ -216,21 +216,22 @@ large media, sockets and generated OpenSubtitles sessions are not portable input
 Private files are stored alongside their owning Space under the current shell's
 XDG namespace:
 
-- `~/.config/quickshell/desktop/spaces/movies/media.json`: metadata API keys, named playback
-  templates, region, player argv, optional anime adapters and OpenSubtitles account.
-  It may link into a private checkout. `paths.media_config()` reads it through
-  `integrations/private.py` (regular file, at most 64 KiB, non-blocking) and,
-  like `torrents.json`, refuses it unless owner-only when it holds API keys, the
-  OpenSubtitles password, a player command or an anime provider command.
+- `media.json` holds the region and optional player argv. A player requires mode 0600.
+- The [registry](../../integrations/ARCHITECTURE.md#space-providers) supplies
+  `tmdb`, `omdb`, `mdblist`, `watchmode` (each uses `env.API_KEY`), `mal`
+  (`env.CLIENT_ID`) and `opensubtitles` (`env.API_KEY`, `env.USERNAME`,
+  `env.PASSWORD`, `settings.languages`). Each playback template has its own
+  ID, name, `adapter` of `playback`, and `settings.movie_url` or `settings.series_url`.
+  Multiple anime sources use the `anime` adapter with individual settings.
 - `~/.config/quickshell/desktop/spaces/movies/media-ui.ini`: view preferences.
   `Settings.value()` returns INI booleans as `"true"`/`"false"` strings once read
   from disk, so restore them by comparing with `"true"`.
 - `~/.local/share/quickshell/desktop/spaces/movies/library.sqlite`: personal/library state.
 
-An `anime_sources` entry can use `strategy: "command"` with a `name`, a
+The anime adapter settings can use `strategy: "command"` with a
 `command` argument array and optional `audio_mode` (`sub` by default, or `dub`).
 The worker starts the command only for a playback request, without a shell.
-`{config_dir}` expands to the directory containing the resolved `media.json`
+`{config_dir}` expands to the directory containing the resolved `providers.json`
 target. The command reads one JSON object with `op: "resolve"`, `malId`,
 `episode` (defaults to 1 for a film) and `mode`. It returns one JSON object
 with `success: true`, an HTTPS `url`, and optional HTTPS `referer` and

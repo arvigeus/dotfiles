@@ -584,18 +584,10 @@ class GamesBackendTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.config = self.root / 'config/games.json'
         self.config.parent.mkdir(parents=True)
-        # Credentials need an owner-only games.json; rewrites keep the mode.
-        self.config.touch(mode=0o600)
-        self.config.write_text(
-            json.dumps(
-                {
-                    'igdb_client_id': '',
-                    'igdb_client_secret': '',
-                    'steam_api_key': '',
-                    'steam_id': '',
-                }
-            )
-        )
+        self.registry = self.config.with_name('providers.json')
+        self.registry.touch(mode=0o600)
+        self.write_providers()
+        self.config.write_text('{}')
         self.calls = []
         self.backend = games.GamesBackend(
             config=self.config,
@@ -647,13 +639,31 @@ class GamesBackendTests(unittest.TestCase):
         state = self.backend.libraries(force=True)['steam']
         self.assertEqual([item['externalId'] for item in state['items']], ['12345'])
 
-    def test_credentials_require_a_private_games_json_and_chmod_is_noticed(self):
-        self.config.write_text(
+    def write_providers(self, client='', secret='', steam_id='', key=''):
+        self.registry.write_text(
             json.dumps(
-                {'igdb_client_id': 'test-client', 'igdb_client_secret': 'test-secret'}
+                dict(
+                    providers=[
+                        dict(
+                            id='igdb',
+                            env=dict(IGDB_CLIENT_ID=client, IGDB_CLIENT_SECRET=secret),
+                        ),
+                        dict(
+                            id='steam',
+                            env=dict(STEAM_API_KEY=key),
+                            settings=dict(steam_id=steam_id),
+                        ),
+                        dict(id='epic'),
+                        dict(id='gog'),
+                        dict(id='itch'),
+                    ]
+                )
             )
         )
-        self.config.chmod(0o644)
+
+    def test_credentials_require_a_private_registry_and_chmod_is_noticed(self):
+        self.write_providers(client='test-client', secret='test-secret')
+        self.registry.chmod(0o644)
         state = self.backend.config_state()
         self.assertFalse(state['configured'])
         self.assertIn('mode 0600', state['configError'])
@@ -664,12 +674,10 @@ class GamesBackendTests(unittest.TestCase):
         self.assertEqual(result['catalog']['configError'], state['configError'])
         self.assertEqual(self.calls, [])
         # Fixing only the mode leaves mtime alone; the next read still sees it.
-        self.config.chmod(0o600)
+        self.registry.chmod(0o600)
         self.assertTrue(self.backend.config_state()['configured'])
         self.assertEqual(self.backend.config_state()['configError'], '')
-        # Settings without credentials need no particular mode.
-        self.config.write_text(json.dumps({'steam_id': '76561198000000000'}))
-        self.config.chmod(0o644)
+        self.write_providers(steam_id='76561198000000000')
         self.assertEqual(self.backend.config()['steam_id'], '76561198000000000')
 
     def test_missing_default_catalog_key_provides_setup_state_without_network(self):
@@ -677,15 +685,11 @@ class GamesBackendTests(unittest.TestCase):
         self.backend.config(force=True)
         result = self.backend.handle({'op': 'browse', 'query': ''})
         self.assertTrue(result['setupRequired'])
-        self.assertIn('igdb_client_id', result['warning'])
+        self.assertIn('IGDB_CLIENT_ID', result['warning'])
         self.assertEqual(self.calls, [])
 
     def configure_igdb(self, responder):
-        self.config.write_text(
-            json.dumps(
-                {'igdb_client_id': 'test-client', 'igdb_client_secret': 'test-secret'}
-            )
-        )
+        self.write_providers(client='test-client', secret='test-secret')
         self.backend.config(force=True)
 
         def request(url, method='GET', headers=None, body=None, *args):
@@ -1024,6 +1028,68 @@ class GamesBackendTests(unittest.TestCase):
         )
         self.assertNotIn('steam', self.backend._store_overrides(game['id']))
 
+    def test_install_and_play_permissions_are_independent(self):
+        game = dict(
+            title='Game', storeReferences=[dict(store='steam', externalId='123')]
+        )
+        state = dict(
+            steam=dict(
+                available=True,
+                items=[
+                    dict(
+                        externalId='123', title='Game', installed=True, launchable=True
+                    )
+                ],
+            )
+        )
+        for capability, action in [('install', 'uninstall'), ('launch', 'play')]:
+            with self.subTest(capability=capability):
+                rows = games.derive_store_state(
+                    game,
+                    state,
+                    providers={'steam': dict(capabilities=['library', capability])},
+                )
+                self.assertEqual([v['type'] for v in rows[0]['actions']], [action])
+                self.assertEqual(rows[0]['launchable'], capability == 'launch')
+                self.assertEqual(
+                    rows[0]['primaryAction']['enabled'], capability == 'launch'
+                )
+
+    def test_only_enabled_stores_are_scanned_and_library_only_cannot_launch(self):
+        self.registry.write_text(
+            json.dumps(dict(providers=[dict(id='steam', capabilities=['library'])]))
+        )
+        game = self.save_game([{'store': 'steam', 'externalId': '123'}])
+        state = dict(
+            available=True,
+            items=[
+                dict(
+                    store='steam',
+                    externalId='123',
+                    title=game['title'],
+                    installed=True,
+                    launchable=True,
+                )
+            ],
+        )
+        with (
+            patch.object(self.backend, '_steam_state', return_value=state),
+            patch.object(
+                self.backend, '_epic_state', side_effect=AssertionError('disabled')
+            ),
+        ):
+            self.assertEqual(list(self.backend.libraries(force=True)), ['steam'])
+            rows = self.backend.availability(dict(gameId=game['id']))['stores']
+            self.assertEqual([row['store'] for row in rows], ['steam'])
+            self.assertFalse(rows[0]['actions'])
+            self.assertFalse(rows[0]['primaryAction']['enabled'])
+            with self.assertRaises(games.GamesError):
+                self.backend.action(dict(gameId=game['id'], actionId='steam:play:123'))
+        self.registry.write_text(
+            json.dumps(dict(providers=[dict(id='steam', capabilities=['launch'])]))
+        )
+        self.assertIn('library', self.backend.config_state()['configError'])
+
     def test_steam_launch_uses_structured_applaunch_arguments(self):
         game = self.save_game([{'store': 'steam', 'externalId': '123'}])
         self.backend._library_snapshot = {
@@ -1212,14 +1278,7 @@ class GamesBackendTests(unittest.TestCase):
             )
 
     def test_steam_public_api_private_visibility_stays_unknown(self):
-        self.config.write_text(
-            json.dumps(
-                {
-                    'steam_api_key': 'local-test-key',
-                    'steam_id': '76561198000000000',
-                }
-            )
-        )
+        self.write_providers(key='local-test-key', steam_id='76561198000000000')
         self.backend.config(force=True)
         self.backend._request = lambda *args, **kwargs: {
             'response': {'players': [{'communityvisibilitystate': 1}]}
@@ -1230,9 +1289,7 @@ class GamesBackendTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 0)
 
     def test_steam_api_key_without_steamid64_requests_the_missing_id(self):
-        self.config.write_text(
-            json.dumps({'steam_api_key': 'local-test-key', 'steam_id': ''})
-        )
+        self.write_providers(key='local-test-key', steam_id='')
         self.backend.config(force=True)
         state = self.backend._steam_owned_state()
         self.assertFalse(state['configured'])
@@ -1240,14 +1297,7 @@ class GamesBackendTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_steam_api_without_a_games_array_is_not_evidence_of_no_ownership(self):
-        self.config.write_text(
-            json.dumps(
-                {
-                    'steam_api_key': 'local-test-key',
-                    'steam_id': '76561198000000000',
-                }
-            )
-        )
+        self.write_providers(key='local-test-key', steam_id='76561198000000000')
         self.backend.config(force=True)
         responses = iter(
             [

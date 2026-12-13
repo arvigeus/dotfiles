@@ -8,71 +8,51 @@ import re
 import signal
 from pathlib import Path
 
-from spaces.pictures.command_provider import CommandRunner, safe_url
-from spaces.pictures.provider_plugins import ProviderError, configured_providers
-from spaces.pictures.storage import read_settings
+from integrations.command import CommandRunner, safe_url
+from integrations.providers import invoke, ProviderError, native, registry
+
 
 runner = CommandRunner(label='Pictures')
 atexit.register(runner.close)
-RESERVED = {'wallhaven', 'bing', 'wallpaper_engine'}
 
 
 def configuration_file():
     root = Path(os.environ.get('XDG_CONFIG_HOME', '~/.config')).expanduser()
     if not root.is_absolute():
         root = Path.home() / '.config'
-    return root / 'quickshell/desktop/spaces/pictures/pictures.json'
+    return root / 'quickshell/desktop/spaces/pictures/providers.json'
+
+
+BUILTINS = {
+    'wallhaven': native('Wallhaven', 'browse', 'resolve'),
+    'bing': native('Bing', 'browse', 'resolve'),
+    'wallpaper_engine': native('Wallpaper Engine', 'browse', 'resolve'),
+}
+
+
+def entries(folder=None):
+    return registry(
+        folder or configuration_file().parent, BUILTINS, packages=('browse', 'resolve')
+    )
 
 
 def configured():
-    path = configuration_file()
-    try:
-        config, owner_only = read_settings(path)
-    except ValueError as error:
-        raise ValueError('Cannot read pictures.json.') from error
-    if not isinstance(config, dict):
-        raise ValueError('pictures.json must contain an object.')
-    # Provider entries execute commands and may carry their secrets.
-    if config.get('providers') and not owner_only:
-        raise ValueError(
-            'pictures.json runs provider commands: it must be owned by you with mode 0600.'
-        )
-    result = {}
-    try:
-        commands = configured_providers(config, path.parent)
-        for row, command in zip(config.get('providers', []), commands, strict=True):
-            identifier = row.get('id', '')
-            if (
-                not isinstance(identifier, str)
-                or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', identifier)
-                or identifier in RESERVED
-                or identifier in result
-            ):
-                raise ValueError(
-                    'Pictures providers need unique IDs distinct from built-in providers.'
-                )
-            result[identifier] = dict(command, id=identifier)
-    except ProviderError as error:
-        raise ValueError(str(error)) from error
-    return result
+    return {k: p for k, p in entries().items() if k not in BUILTINS}
 
 
-def descriptors():
-    return [
-        {
-            'id': p['id'],
-            'name': p['name'],
-            'search': True,
-            'random': False,
-            'defaultFilters': {},
-            'filters': [],
-        }
-        for p in configured().values()
-    ]
+def descriptor(p):
+    return dict(
+        id=p['id'],
+        name=p['name'],
+        search=True,
+        random=False,
+        defaultFilters={},
+        filters=[],
+    )
 
 
 def clean_item(raw, include_disabled=False, catalog=None):
-    """catalog() may supply configured() already read for a whole page or list."""
+    """Reuse the registry already read for a whole page or list."""
     if not isinstance(raw, dict):
         return None
     provider_id = raw.get('provider')
@@ -80,8 +60,8 @@ def clean_item(raw, include_disabled=False, catalog=None):
         r'[a-z][a-z0-9_-]{0,63}', provider_id
     ):
         return None
-    provider = (catalog or configured)().get(provider_id)
-    if not provider and include_disabled and provider_id not in RESERVED:
+    provider = (configured() if catalog is None else catalog).get(provider_id)
+    if not provider and include_disabled and provider_id not in BUILTINS:
         provider = {
             'id': provider_id,
             'name': str(raw.get('providerName') or provider_id),
@@ -130,13 +110,12 @@ def clean_item(raw, include_disabled=False, catalog=None):
 
 def call(provider, request):
     try:
-        return runner.call(provider, request)
+        return invoke(runner, provider, request)
     except ProviderError as error:
         raise ValueError(str(error)) from error
 
 
-def browse(args):
-    provider = configured()[args['provider']]
+def browse(provider, args):
     payload = call(
         provider,
         {
@@ -155,7 +134,7 @@ def browse(args):
     page_catalog = {provider['id']: provider}
     for row in rows:
         item = (
-            clean_item(dict(row, provider=provider['id']), catalog=lambda: page_catalog)
+            clean_item(dict(row, provider=provider['id']), catalog=page_catalog)
             if isinstance(row, dict)
             else None
         )
@@ -170,7 +149,7 @@ def browse(args):
 
 def resolve(item):
     provider = configured().get(item['provider'])
-    if not provider:
+    if not provider or 'resolve' not in provider['capabilities']:
         raise ValueError('This wallpaper provider is no longer configured.')
     payload = call(provider, {'op': 'resolve', 'ref': item['ref']})
     url = safe_url(payload.get('url'))

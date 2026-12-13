@@ -89,14 +89,29 @@ class BookProviderTests(unittest.TestCase):
 
     def configure(self, rows=None, **extra):
         self.backend.config_path.write_text(
-            json.dumps(
-                {
-                    'contact': 'reader@example.org',
-                    'providers': rows if rows is not None else [self.provider],
-                    **extra,
-                }
-            )
+            json.dumps(dict(contact='reader@example.org', **extra))
         )
+        self.registry = self.root / 'providers.json'
+        self.registry.touch(mode=0o600)
+        entries = [dict(id='open-library')]
+        for index, row in enumerate([self.provider] if rows is None else rows):
+            key = row.get('id', f'fixture-{index}')
+            if 'id' not in row:
+                package = self.root / 'providers' / key
+                package.mkdir(parents=True, exist_ok=True)
+                (package / 'manifest.json').write_text(
+                    json.dumps(
+                        dict(
+                            api_version=1,
+                            id=key,
+                            name=row['name'],
+                            command=row['command'],
+                            capabilities=['offers', 'download'],
+                        )
+                    )
+                )
+            entries.append(dict(id=key, env=row.get('env', {})))
+        self.registry.write_text(json.dumps(dict(providers=entries)))
 
     def editions(self, isbns):
         self.backend.put_cache(
@@ -105,30 +120,58 @@ class BookProviderTests(unittest.TestCase):
         )
 
     def plugin(self):
-        package = self.root / 'provider plugin'
+        package = self.root / 'providers' / 'packaged'
         package.mkdir()
         shutil.copyfile(FIXTURE, package / 'provider.py')
         (package / 'manifest.json').write_text(
             json.dumps(
                 {
                     'api_version': 1,
+                    'id': 'packaged',
+                    'name': 'Packaged provider',
+                    'capabilities': ['offers', 'download'],
                     'command': [sys.executable, '{plugin_dir}/provider.py'],
                 }
             )
         )
-        return package, {'name': 'Packaged provider', 'plugin': package.name}
+        return package, {'name': 'Packaged provider', 'id': package.name}
 
     def search(self, **extra):
         return self.backend.handle(
             {'op': 'providerSearch', 'query': 'Example', **extra}
         )
 
+    def test_read_and_download_capabilities_are_independent(self):
+        for capability in ('offers', 'download'):
+            self.registry.write_text(
+                json.dumps(
+                    dict(
+                        providers=[
+                            dict(id='open-library'),
+                            dict(id='fixture-0', capabilities=[capability]),
+                        ]
+                    )
+                )
+            )
+            status = self.backend.handle({'op': 'init'})
+            self.assertEqual(status['canDownload'], capability == 'download')
+            self.assertEqual(bool(status['providers']), capability == 'offers')
+            self.assertEqual(bool(self.search()['items']), capability == 'download')
+            self.assertEqual(
+                bool(self.backend.provider_offers({'book': self.book})['items']),
+                capability == 'offers',
+            )
+            with self.assertRaises(BooksError):
+                self.backend.provider_for(
+                    'fixture-0', 'offers' if capability == 'download' else 'download'
+                )
+
     def test_optional_configuration_preserves_contact_and_omits_private_fields(self):
         self.configure(rows=[])
         self.assertEqual(self.backend.handle({'op': 'init'})['providers'], [])
         self.assertEqual(self.backend.contact(), 'reader@example.org')
         self.assertEqual(self.backend._request_interval(), 0.36)
-        self.backend.config_path.write_text('{"contact":"reader@example.org"}')
+        self.registry.unlink()
         self.assertEqual(self.search()['items'], [])
         self.configure()
         initialized = self.backend.handle({'op': 'init'})
@@ -152,7 +195,7 @@ class BookProviderTests(unittest.TestCase):
         ]
         for rows in invalid:
             with self.subTest(rows=rows):
-                self.backend.config_path.write_text(json.dumps({'providers': rows}))
+                self.registry.write_text(json.dumps({'providers': rows}))
                 with self.assertRaises(BooksError):
                     self.backend.handle({'op': 'init'})
 
@@ -199,7 +242,7 @@ class BookProviderTests(unittest.TestCase):
         self.assertEqual([offer['format'] for offer in offers], ['epub', 'pdf'])
         self.assertEqual(offers[0]['provider'], row['name'])
         response = self.backend.provider_resolve(
-            {'provider': row['name'], 'ref': offers[1]['ref'], 'purpose': 'read'}
+            {'providerId': row['id'], 'ref': offers[1]['ref'], 'purpose': 'read'}
         )
         self.assertEqual(response['url'], 'https://example.org/read?token=short-lived')
         self.assertEqual(
@@ -211,42 +254,6 @@ class BookProviderTests(unittest.TestCase):
             job = self.finish_download(self.download(offers[1]))
         self.assertEqual(job['state'], 'finished', job)
         self.assertTrue(Path(job['result']['path']).is_file())
-
-    def test_plugin_env_file_is_literal_merged_reloaded_and_redacted(self):
-        package, row = self.plugin()
-        settings = package / 'settings.env'
-        key = 'FIXTURE_' + uuid.uuid4().hex.upper()
-        marker = self.root / 'must-not-exist'
-        literal = '$(touch ' + str(marker) + ')'
-        settings.write_text(
-            f'# private settings\nexport {key}="{literal}"\nFIXTURE_ENV_KEY={key}\nFIXTURE_MODE=echo\nEMPTY=\nLITERAL=word#part\\end\nVARIABLE=$NAME # ignored comment\n'
-        )
-        row['env_file'] = 'settings.env'
-        self.configure([row])
-        with patch.dict(os.environ, {key: 'inherited'}):
-            self.assertEqual(self.search()['items'][0]['ref']['env'], literal)
-        self.assertFalse(marker.exists())
-        self.assertEqual(self.backend.providers()[0]['env']['EMPTY'], '')
-        self.assertEqual(
-            self.backend.providers()[0]['env']['LITERAL'], 'word#part\\end'
-        )
-        self.assertEqual(self.backend.providers()[0]['env']['VARIABLE'], '$NAME')
-        settings.write_text(
-            f'{key}="new private value"\nFIXTURE_ENV_KEY={key}\nFIXTURE_MODE=echo\n'
-        )
-        self.assertEqual(self.search()['items'][0]['ref']['env'], 'new private value')
-        row['env'] = {key: 'explicit override'}
-        self.configure([row])
-        self.assertEqual(self.search()['items'][0]['ref']['env'], 'explicit override')
-        row.pop('env')
-        settings.write_text(
-            f'{key}="new private value"\nFIXTURE_ENV_KEY={key}\nFIXTURE_MODE=private-error\n'
-        )
-        self.configure([row])
-        warning = self.search()['warning']
-        self.assertIn('Cannot connect', warning)
-        self.assertNotIn('new private value', warning)
-        self.assertNotIn('short-lived', warning)
 
     def test_plugin_rejects_invalid_manifests_and_settings_without_exposing_values(
         self,
@@ -266,37 +273,10 @@ class BookProviderTests(unittest.TestCase):
                     self.backend.handle({'op': 'init'})
         (package / 'manifest.json').unlink()
         self.configure([row])
-        with self.assertRaisesRegex(BooksError, 'plugin manifest'):
-            self.backend.handle({'op': 'init'})
-        (package / 'manifest.json').write_text(
-            '{"api_version":1,"command":["python3","{plugin_dir}/provider.py"]}'
-        )
-        self.configure([row | {'command': ['python3']}])
-        with self.assertRaisesRegex(BooksError, 'either'):
-            self.backend.handle({'op': 'init'})
-        self.configure([row | {'env_file': 'settings.env'}])
-        for value in (
-            'PRIVATE="secret value',
-            'PRIVATE=secret unquoted value',
-            'bad-key=private',
-            'private without assignment',
-        ):
-            (package / 'settings.env').write_text(value)
-            with self.subTest(value=value), self.assertRaises(BooksError) as error:
-                self.backend.handle({'op': 'init'})
-            self.assertNotIn('secret', str(error.exception))
-            self.assertIn('line 1', str(error.exception))
-        (package / 'settings.env').unlink()
-        with self.assertRaisesRegex(BooksError, 'environment file'):
+        with self.assertRaisesRegex(BooksError, 'manifest.json'):
             self.backend.handle({'op': 'init'})
 
-    def test_command_env_file_is_relative_to_config_and_plugin_timeout_uses_owned_runtime(
-        self,
-    ):
-        settings = self.root / 'private.env'
-        settings.write_text('FIXTURE_MODE=failure\n')
-        self.configure([self.provider | {'env_file': settings.name}])
-        self.assertIn('Search unavailable', self.search()['warning'])
+    def test_plugin_timeout_uses_owned_runtime(self):
         package, row = self.plugin()
         row['env'] = {'FIXTURE_MODE': 'timeout', 'FIXTURE_ROOT': str(self.root)}
         self.configure([row])
@@ -395,7 +375,7 @@ class BookProviderTests(unittest.TestCase):
         ]
         for ref in refs:
             response = self.backend.handle(
-                {'op': 'providerResolve', 'provider': self.provider['name'], 'ref': ref}
+                {'op': 'providerResolve', 'providerId': 'fixture-0', 'ref': ref}
             )
             self.assertEqual(
                 response['url'], 'https://example.org/read?token=short-lived'
@@ -449,7 +429,7 @@ class BookProviderTests(unittest.TestCase):
     def test_resolution_rejects_removed_provider_missing_ref_and_unsafe_urls(self):
         for args in (
             {'provider': 'Missing', 'ref': {}},
-            {'provider': self.provider['name']},
+            {'providerId': 'fixture-0'},
         ):
             with self.assertRaises(BooksError):
                 self.backend.handle({'op': 'providerResolve', **args})
@@ -465,9 +445,7 @@ class BookProviderTests(unittest.TestCase):
             self.provider['env'] = {'FIXTURE_URL': url}
             self.configure()
             with self.assertRaisesRegex(BooksError, 'invalid web URL'):
-                self.backend.provider_resolve(
-                    {'provider': self.provider['name'], 'ref': {}}
-                )
+                self.backend.provider_resolve({'providerId': 'fixture-0', 'ref': {}})
 
     def test_timeout_kills_command_and_its_children(self):
         self.provider['env'] = {
@@ -611,7 +589,7 @@ class BookProviderTests(unittest.TestCase):
         self.assertEqual(self.backend.local.files(self.book | {'kind': 'book'}), [])
 
     def test_offer_fields_are_typed_for_display_and_identity_stays_opaque(self):
-        provider = {'name': 'Personal provider'}
+        provider = {'name': 'Personal provider', 'id': 'fixture-0'}
         offer = normalize_result(
             {
                 'id': {'opaque': [1]},
@@ -644,6 +622,7 @@ class BookProviderTests(unittest.TestCase):
                 'size_bytes': 2048,
                 'source': 'provider',
                 'provider': 'Personal provider',
+                'providerId': 'fixture-0',
                 'title': 'Book',
                 'authors': ['Writer'],
                 'cover_url': '',
@@ -656,8 +635,8 @@ class BookProviderTests(unittest.TestCase):
                 normalize_result({'title': 'B', 'ref': 0, 'year': value}, provider),
             )
 
-    def test_provider_commands_require_an_owner_only_books_json(self):
-        self.backend.config_path.chmod(0o640)
+    def test_provider_commands_require_an_owner_only_providers_json(self):
+        self.registry.chmod(0o640)
         for op in ('init', 'providerSearch'):
             with self.assertRaisesRegex(BooksError, 'mode 0600'):
                 self.backend.handle({'op': op, 'query': 'Example'})
@@ -667,9 +646,8 @@ class BookProviderTests(unittest.TestCase):
             self.backend, 'request', return_value={'num_found': 0, 'docs': []}
         ):
             self.assertEqual(self.backend.browse({})['items'], [])
-        self.backend.config_path.write_text('{"contact":"reader@example.org"}')
+        self.registry.unlink()
         self.assertEqual(self.backend.handle({'op': 'init'})['providers'], [])
-        self.backend.config_path.chmod(0o600)
         self.configure()
         self.assertEqual(
             self.backend.handle({'op': 'init'})['providers'], ['Personal provider']
@@ -798,10 +776,9 @@ class BookProviderTests(unittest.TestCase):
         }
         config_root = self.root / 'config/quickshell/desktop/spaces/books'
         config_root.mkdir(parents=True)
-        (config_root / 'books.json').touch(mode=0o600)
-        (config_root / 'books.json').write_text(
-            json.dumps({'providers': [self.provider]})
-        )
+        self.configure()
+        shutil.copy(self.registry, config_root / 'providers.json')
+        shutil.copytree(self.root / 'providers', config_root / 'providers')
         env = dict(
             os.environ,
             XDG_CONFIG_HOME=str(self.root / 'config'),

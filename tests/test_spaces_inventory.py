@@ -10,7 +10,7 @@ def use_generated_space_assets(root):
     config = json.loads((support.REPO / 'user-configuration.json').read_text())
     prefix = 'home/.config/quickshell/desktop/'
     installed = {
-        item['target'][len(prefix):]
+        item['target'][len(prefix) :]
         for kind in ('files', 'symlinks')
         for item in config.get('extra', {}).get(kind, [])
         if item['target'].startswith(prefix)

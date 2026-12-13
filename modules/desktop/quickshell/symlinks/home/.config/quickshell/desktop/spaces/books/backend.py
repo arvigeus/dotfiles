@@ -33,7 +33,7 @@ from spaces.movies.local import (
     destination,
 )
 from spaces.books.jobs import Jobs, check_cancelled, progress
-from spaces.pictures.provider_plugins import ProviderError, configured_providers
+from integrations.providers import ProviderError, native, registry
 from spaces.movies.worker import serve
 
 ROOT = (
@@ -414,17 +414,26 @@ class BooksBackend:
     def config(self):
         return self._settings()[0]
 
-    def providers(self):
-        config, info = self._settings()
-        # Provider entries execute commands and may carry their secrets.
-        if config.get('providers') and not private.owner_only(info):
-            raise BooksError(
-                'books.json runs provider commands: it must be owned by you with mode 0600.'
-            )
+    def registry(self):
         try:
-            return configured_providers(config, self.config_path.parent)
+            return registry(
+                self.config_path.parent,
+                {'open-library': native('Open Library', 'catalogue')},
+                packages=('offers', 'download'),
+            )
         except ProviderError as error:
             raise BooksError(str(error)) from None
+
+    def providers(self, capability):
+        return [p for p in self.registry().values() if capability in p['capabilities']]
+
+    def provider_for(self, key, capability):
+        provider = self.registry().get(key) if isinstance(key, str) else None
+        if not provider:
+            raise BooksError('This Books provider is no longer configured.')
+        if capability not in provider['capabilities']:
+            raise BooksError('This provider does not support the requested action.')
+        return provider
 
     def contact(self):
         config = self.config()
@@ -442,6 +451,8 @@ class BooksBackend:
     def request(self, path, params=None):
         if self._request_override:
             return self._request_override(path, params or {})
+        if 'open-library' not in self.registry():
+            raise BooksError('Open Library is disabled in providers.json.')
         contact = self.contact()
         _pace(self._request_interval(contact))
         url = BASE + path
@@ -854,7 +865,7 @@ class BooksBackend:
             raise BooksError('Enter a Books provider search query.')
         page = max(0, int(request.get('page') or 0))
         limit = min(100, max(1, int(request.get('limit') or 10)))
-        return self._search_providers(self.providers(), [query], page, limit)
+        return self._search_providers(self.providers('download'), [query], page, limit)
 
     def _search_providers(self, providers, queries, page=0, limit=10, matches=None):
         def search(provider):
@@ -946,7 +957,7 @@ class BooksBackend:
     def provider_offers(self, request):
         """Match only the selected Work, never discovery pages or provider IDs."""
         selected_work_id(request)
-        providers = self.providers()
+        providers = self.providers('offers')
         if not providers:
             return {'items': [], 'warning': ''}
         book, isbns, match, warnings = self._offer_matcher(request['book'])
@@ -967,15 +978,12 @@ class BooksBackend:
         return result
 
     def provider_resolve(self, request):
-        provider = next(
-            (row for row in self.providers() if row['name'] == request.get('provider')),
-            None,
+        purpose = request.get('purpose')
+        provider = self.provider_for(
+            request.get('providerId'), 'download' if purpose == 'download' else 'offers'
         )
-        if provider is None:
-            raise BooksError('This Books provider is no longer configured.')
         if 'ref' not in request:
             raise BooksError('This offer has no provider reference.')
-        purpose = request.get('purpose')
         if purpose not in (None, 'read', 'download'):
             raise BooksError('Choose read or download for the provider offer.')
         try:
@@ -1004,7 +1012,7 @@ class BooksBackend:
 
         # Store a separate local identity, never an external ID in the Work namespace.
         key = json.dumps(
-            [offer['provider'], offer.get('id') or offer['ref']], sort_keys=True
+            [offer['providerId'], offer.get('id') or offer['ref']], sort_keys=True
         )
         return {
             'kind': 'book',
@@ -1027,11 +1035,7 @@ class BooksBackend:
         row = request.get('offer')
         if not isinstance(row, dict) or row.get('source') != 'provider':
             raise BooksError('Select a Books provider offer to download.')
-        provider = next(
-            (p for p in self.providers() if p['name'] == row.get('provider')), None
-        )
-        if provider is None:
-            raise BooksError('This Books provider is no longer configured.')
+        provider = self.provider_for(row.get('providerId'), 'download')
         try:
             offer = normalize_result(row, provider)
         except ProviderError as error:
@@ -1170,10 +1174,16 @@ class BooksBackend:
             return self.local.files(request['title'])
         if op == 'init':
             contact = self.contact()
+            sources = self.registry().values()
             return {
                 'pageSize': PAGE_SIZE,
                 'contactConfigured': bool(contact),
-                'providers': [row['name'] for row in self.providers()],
+                'providers': [
+                    row['name'] for row in sources if 'offers' in row['capabilities']
+                ],
+                'canDownload': any(
+                    'download' in row['capabilities'] for row in sources
+                ),
             }
         if op == 'providerSearch':
             return self.provider_search(request)

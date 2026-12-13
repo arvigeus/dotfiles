@@ -175,7 +175,6 @@ class MusicTests(unittest.TestCase):
 
     def test_dropped_provider_connections_fall_back_to_the_next_provider(self):
         import http.client
-        import io
 
         for failure in (
             http.client.RemoteDisconnected('closed'),
@@ -189,26 +188,17 @@ class MusicTests(unittest.TestCase):
             ):
                 music.request_body('https://fixture.invalid/search')
         wanted = {'kind': 'song', 'id': '1', 'artist': 'Artist', 'title': 'Song'}
-        providers = [
-            {
-                'search_url': 'https://' + host + '.invalid/search?q={query}',
-                'stream_url': 'https://' + host + '.invalid/{id}',
-            }
-            for host in ('first', 'second')
-        ]
-
-        def urlopen(request, timeout):
-            if 'first.invalid' in request.full_url:
-                raise http.client.RemoteDisconnected('closed')
-            return io.BytesIO(
-                json.dumps(
-                    dict(tracks=[dict(id='7', title='Song', artist='Artist')])
-                ).encode()
-            )
-
-        with patch.object(music.urllib.request, 'urlopen', side_effect=urlopen):
+        with patch.object(
+            music.COMMANDS,
+            'call',
+            side_effect=[
+                music.ProviderError('offline'),
+                {'results': [dict(id='7', title='Song', artist='Artist')]},
+                {'url': 'https://second.invalid/7'},
+            ],
+        ):
             resolved = music.resolve_track(
-                wanted, providers=providers, local_first=False
+                wanted, providers=[{}, {}], local_first=False
             )
         self.assertEqual(resolved['url'], 'https://second.invalid/7')
 
@@ -232,177 +222,59 @@ class MusicTests(unittest.TestCase):
             'artist': 'Radiohead',
             'title': 'Everything in Its Right Place',
         }
-        provider = {
-            'search_url': 'https://fixture.invalid/search',
-            'stream_url': 'https://fixture.invalid/{id}',
-        }
+        provider = dict(id='fixture', capabilities=['playback'])
         wrong = {'id': '2', 'artist': 'Other artist', 'title': wanted['title']}
         right = {'id': '3', 'artist': 'Radiohead', 'title': wanted['title']}
-        with patch.object(
-            music, 'provider_results', side_effect=[[], [wrong, right]]
-        ) as search:
+        with (
+            patch.object(
+                music.COMMANDS,
+                'call',
+                return_value={'url': 'https://fixture.invalid/3'},
+            ),
+            patch.object(
+                music, 'provider_results', side_effect=[[], [wrong, right]]
+            ) as search,
+        ):
             resolved = music.resolve_track(
                 wanted, providers=[provider], local_first=False
             )
             self.assertEqual(resolved['url'], 'https://fixture.invalid/3')
-            self.assertEqual(search.call_args.args[2], wanted['title'])
+            self.assertEqual(search.call_args.args[1], wanted['title'])
         with patch.object(music, 'provider_results', side_effect=[[], [wrong]]):
             with self.assertRaisesRegex(music.MusicError, 'confident match'):
                 music.resolve_track(wanted, providers=[provider], local_first=False)
 
-    def test_download_capabilities_are_independent(self):
-        cases = (
-            ({}, {'track': False, 'album': False}),
-            (
-                {'track': 'https://example.test/tracks/{id}'},
-                {'track': True, 'album': False},
+    def test_download_capabilities_and_job_selection(self):
+        providers = [
+            dict(
+                id='a',
+                name='One',
+                capabilities=['download.track'],
+                env={'KEY': 'secret'},
             ),
-            (
-                {'album': 'https://example.test/albums/{id}'},
-                {'track': False, 'album': True},
-            ),
-            (
-                {
-                    'track': 'https://example.test/tracks/{id}',
-                    'album': 'https://example.test/albums/{id}',
-                },
-                {'track': True, 'album': True},
-            ),
-        )
-        for download, expected in cases:
-            with (
-                self.subTest(download=download),
-                patch.object(
-                    music,
-                    'music_config',
-                    return_value={'providers': [{'download': download}]},
-                ),
-            ):
-                self.assertEqual(music.download_capabilities(), expected)
-
-        with patch.object(
-            music,
-            'music_config',
-            return_value={
-                'providers': [
-                    {
-                        'search_url': 'https://example.test/search',
-                        'stream_url': 'https://example.test/{id}',
-                        'download': {'track': 'stream'},
-                    },
-                    {
-                        'search_url': 'https://example.test/search',
-                        'stream_url': 'https://example.test/{id}',
-                        'download': {'album': 'stream'},
-                    },
-                ]
-            },
+            dict(id='b', name='Two', capabilities=['open.album', 'download.track']),
+        ]
+        with (
+            patch.object(music, 'music_config', return_value={'providers': providers}),
+            patch.object(music, 'save_stream_download') as save,
         ):
+            options = music.download_capabilities()
             self.assertEqual(
-                music.download_capabilities(), {'track': True, 'album': True}
+                options['track'],
+                [
+                    dict(id='a', name='One', external=False),
+                    dict(id='b', name='Two', external=False),
+                ],
             )
             self.assertEqual(
-                music.download_provider('album')['download'], {'album': 'stream'}
+                options['album'], [dict(id='b', name='Two', external=True)]
             )
-
-    def test_download_templates_expand_catalog_metadata(self):
-        provider = {
-            'base_url': 'https://example.test',
-            'download': {
-                'track': '{base_url}/tracks/{id}?artist={artist}&title={title}&isrc={isrc}',
-                'album': '{base_url}/albums/{album_id}?name={title}',
-            },
-        }
-        with patch.object(
-            music, 'music_config', return_value={'providers': [provider]}
-        ):
-            self.assertEqual(
-                music.download_url(
-                    'track',
-                    {
-                        'id': 'song/42',
-                        'title': 'Blue & Gold',
-                        'artist': 'A/B',
-                        'isrc': 'US123',
-                    },
-                ),
-                'https://example.test/tracks/song%2F42?artist=A%2FB&title=Blue%20%26%20Gold&isrc=US123',
-            )
-            self.assertEqual(
-                music.download_url('album', {'id': 'album 7', 'title': 'Blue & Gold'}),
-                'https://example.test/albums/album%207?name=Blue%20%26%20Gold',
-            )
-
-    def test_download_template_errors_do_not_expose_url(self):
-        for template, item in (
-            ('https://example.test/{isrc}', {'id': '1', 'title': 'Song'}),
-            ('https://example.test/{unexpected}', {'id': '1'}),
-            ('file:///tmp/{id}', {'id': '1'}),
-            ('https://example.test:bad/{id}', {'id': '1'}),
-        ):
-            with (
-                self.subTest(template=template),
-                patch.object(
-                    music,
-                    'music_config',
-                    return_value={'providers': [{'download': {'track': template}}]},
-                ),
-            ):
-                with self.assertRaises(music.MusicError) as error:
-                    music.download_url('track', item)
-                self.assertNotIn('example.test', str(error.exception))
-
-        with patch.object(
-            music,
-            'music_config',
-            return_value={
-                'providers': [{'download': {'album': 'https://example.test/{id}'}}]
-            },
-        ):
-            with self.assertRaisesRegex(music.MusicError, 'missing'):
-                music.download_url(
-                    'album', {'id': 'name:unknown album', 'title': 'Unknown Album'}
-                )
-
-    def test_existing_provider_config_remains_valid(self):
-        with tempfile.TemporaryDirectory() as root:
-            path = Path(root) / 'music' / 'music.json'
-            path.parent.mkdir()
-            path.write_text(
-                json.dumps(
-                    {
-                        'providers': [
-                            {
-                                'search_url': 'https://example.test/search',
-                                'stream_url': 'https://example.test/{id}',
-                            }
-                        ]
-                    }
-                )
-            )
-            with (
-                patch.object(music, 'CONFIG', path.parent),
-                patch.object(music, '_music_config', None),
-            ):
-                self.assertEqual(
-                    music.download_capabilities(), {'track': False, 'album': False}
-                )
-
-    def test_stream_download_requires_search_and_stream_templates(self):
-        with tempfile.TemporaryDirectory() as root:
-            path = Path(root) / 'music' / 'music.json'
-            path.parent.mkdir()
-            path.write_text(
-                json.dumps({'providers': [{'download': {'track': 'stream'}}]})
-            )
-            with (
-                patch.object(music, 'CONFIG', path.parent),
-                patch.object(music, '_music_config', None),
-            ):
-                with self.assertRaisesRegex(
-                    music.MusicError, 'search_url and stream_url'
-                ):
-                    music.music_config()
+            for key in ('a', 'missing', None):
+                with self.assertRaises(music.MusicError):
+                    music.open_download(dict(kind='album', item={}, providerId=key))
+            save.assert_not_called()
+            music.open_download(dict(kind='track', item={}, providerId='b'))
+            save.assert_called_once_with('track', {}, providers[1])
 
     @unittest.skipUnless(
         shutil.which('ffmpeg'), 'ffmpeg is needed for the stream save test'
@@ -435,7 +307,8 @@ class MusicTests(unittest.TestCase):
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
             provider = {
-                'download': {'track': 'stream'},
+                'id': 'test',
+                'capabilities': ['download.track'],
                 'headers': {'X-Music-Test': 'ok'},
             }
             song = {
@@ -455,17 +328,21 @@ class MusicTests(unittest.TestCase):
                     'resolve_track',
                     return_value={
                         'url': f'http://127.0.0.1:{server.server_port}/source.wav',
-                        'headers': {},
+                        'headers': {'X-Music-Test': 'ok'},
                     },
                 ) as resolve,
                 patch.dict(os.environ, {'XDG_MUSIC_DIR': str(destination)}),
             ):
-                result = music.open_download({'kind': 'track', 'item': song})
+                result = music.open_download(
+                    {'providerId': 'test', 'kind': 'track', 'item': song}
+                )
                 # The same catalogue song is reused, never saved twice.
-                again = music.open_download({'kind': 'track', 'item': song})
+                again = music.open_download(
+                    {'providerId': 'test', 'kind': 'track', 'item': song}
+                )
                 # Another song with the same name keeps both files.
                 second = music.open_download(
-                    {'kind': 'track', 'item': song | {'id': '43'}}
+                    {'providerId': 'test', 'kind': 'track', 'item': song | {'id': '43'}}
                 )
             self.assertEqual(result['saved'], 1)
             self.assertEqual(again['path'], result['path'])
@@ -561,21 +438,29 @@ class MusicTests(unittest.TestCase):
             )
         self.assertEqual(request.call_count, 2)
 
-    def test_download_open_failure_uses_music_error(self):
+    @patch.object(
+        music.COMMANDS, 'call', return_value={'url': 'https://example.test/7'}
+    )
+    def test_download_open_failure_uses_music_error(self, call):
         with (
             patch.object(
                 music,
                 'music_config',
                 return_value={
-                    'providers': [{'download': {'album': 'https://example.test/{id}'}}]
+                    'providers': [dict(id='test', capabilities=['open.album'])]
                 },
             ),
             patch.object(music.subprocess, 'Popen', side_effect=OSError('missing')),
         ):
             with self.assertRaisesRegex(music.MusicError, 'Could not open'):
-                music.open_download({'kind': 'album', 'item': {'id': '7'}})
+                music.open_download(
+                    {'providerId': 'test', 'kind': 'album', 'item': {'id': '7'}}
+                )
 
-    def test_download_uses_the_music_browser_override(self):
+    @patch.object(
+        music.COMMANDS, 'call', return_value={'url': 'https://example.test/7'}
+    )
+    def test_download_uses_the_music_browser_override(self, call):
         config = self.config / 'quickshell/desktop/browser.json'
         config.parent.mkdir(parents=True)
         config.write_text(
@@ -587,13 +472,15 @@ class MusicTests(unittest.TestCase):
                 music,
                 'music_config',
                 return_value={
-                    'providers': [{'download': {'album': 'https://example.test/{id}'}}]
+                    'providers': [dict(id='test', capabilities=['open.album'])]
                 },
             ),
             patch.object(music.subprocess, 'Popen') as launch,
         ):
             self.assertEqual(
-                music.open_download({'kind': 'album', 'item': {'id': '7'}}),
+                music.open_download(
+                    {'providerId': 'test', 'kind': 'album', 'item': {'id': '7'}}
+                ),
                 {'started': True},
             )
         self.assertEqual(
@@ -706,18 +593,22 @@ class MusicWorkerCloseTests(unittest.TestCase):
             root = Path(temporary)
             config = root / 'config/quickshell/desktop/spaces/music'
             config.mkdir(parents=True)
-            (config / 'music.json').write_text(
+            package = config / 'providers/test'
+            package.mkdir(parents=True)
+            (package / 'manifest.json').write_text(
                 json.dumps(
-                    {
-                        'providers': [
-                            {
-                                'search_url': 'https://fixture.invalid/search',
-                                'stream_url': 'https://fixture.invalid/{id}',
-                                'download': {'track': 'stream'},
-                            }
-                        ]
-                    }
+                    dict(
+                        id='test',
+                        name='Test',
+                        api_version=1,
+                        capabilities=['download.track'],
+                        command=['false'],
+                    )
                 )
+            )
+            (config / 'providers.json').touch(mode=0o600)
+            (config / 'providers.json').write_text(
+                json.dumps(dict(providers=[dict(id='test')]))
             )
             executable = root / 'ffmpeg'
             executable.write_text(
@@ -759,6 +650,7 @@ class MusicWorkerCloseTests(unittest.TestCase):
                         {
                             'id': 1,
                             'op': 'download_start',
+                            'providerId': 'test',
                             'kind': 'track',
                             'item': {
                                 'id': '1',

@@ -6,6 +6,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from spaces.movies.worker import own_process_group, serve
+from integrations.providers import registry, native, require, ProviderError
 from spaces.television.catalogue import Catalogue, stream_record, text
 from spaces.television.player import Player
 from spaces.television.storage import TelevisionError, atomic_json, http_url, read_json
@@ -135,7 +136,19 @@ class TelevisionBackend:
         if op == 'init':
             return self.init()
         if op == 'refresh':
-            return self.catalogue.refresh()
+            try:
+                sources = registry(
+                    self.config,
+                    {
+                        'iptv-org': native(
+                            'IPTV-org', 'channels', implementation=self.catalogue
+                        )
+                    },
+                )
+                source = require(sources, 'channels')
+            except ProviderError as error:
+                raise TelevisionError(str(error)) from None
+            return source.refresh()
         if op == 'browse':
             return self.catalogue.browse(request, self.favorites())
         if op == 'settings-save':

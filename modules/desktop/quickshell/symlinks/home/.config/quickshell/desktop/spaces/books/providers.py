@@ -1,7 +1,7 @@
 """Generic JSON command providers owned by the Books worker."""
 
-from spaces.pictures.command_provider import CommandRunner, safe_url
-from spaces.pictures.provider_plugins import ProviderError
+from integrations.command import CommandRunner, safe_url
+from integrations.providers import invoke, ProviderError
 
 
 TEXT_FIELDS = ('format', 'language', 'publisher', 'size', 'description')
@@ -45,6 +45,7 @@ def normalize_result(row, provider):
     result.update(
         source='provider',
         provider=provider['name'],
+        providerId=provider['id'],
         title=row['title'],
         authors=authors,
     )
@@ -58,8 +59,10 @@ class CommandProviders(CommandRunner):
         super().__init__(label='Books')
 
     def search(self, provider, query, page=0, limit=10):
-        payload = self.call(
-            provider, {'op': 'search', 'query': query, 'page': page, 'limit': limit}
+        payload = invoke(
+            self,
+            provider,
+            {'op': 'search', 'query': query, 'page': page, 'limit': limit},
         )
         if not isinstance(payload.get('results'), list):
             raise ProviderError('Search response must contain a results list.')
@@ -69,7 +72,7 @@ class CommandProviders(CommandRunner):
         request = {'op': 'resolve', 'ref': ref}
         if purpose:
             request['purpose'] = purpose
-        payload = self.call(provider, request)
+        payload = invoke(self, provider, request)
         url = safe_url(payload.get('url'))
         if not url:
             raise ProviderError('Provider returned an invalid web URL.')

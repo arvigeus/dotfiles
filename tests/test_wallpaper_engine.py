@@ -886,10 +886,18 @@ class WallpaperEngineTests(unittest.TestCase):
     ):
         folder = engine.config_dir()
         folder.mkdir(parents=True)
-        (folder.parent / 'games').mkdir(exist_ok=True)
-        (folder.parent / 'games/games.json').touch(mode=0o600)
-        (folder.parent / 'games/games.json').write_text(
-            '{"steam_api_key":"private-test-key"}'
+        (folder / 'providers.json').touch(mode=0o600)
+        (folder / 'providers.json').write_text(
+            json.dumps(
+                dict(
+                    providers=[
+                        dict(
+                            id='wallpaper_engine',
+                            env=dict(STEAM_API_KEY='private-test-key'),
+                        )
+                    ]
+                )
+            )
         )
         data = {
             'response': {
@@ -970,35 +978,38 @@ class WallpaperEngineTests(unittest.TestCase):
         control.assert_not_called()
         spawn.assert_not_called()
 
-    def test_workshop_key_in_pictures_json_requires_a_private_file(self):
+    def test_workshop_explicit_shared_credential_requires_private_files(self):
         folder = engine.config_dir()
         folder.mkdir(parents=True, exist_ok=True)
-        settings = folder / 'pictures.json'
-        settings.write_text('{"wallpaper_engine":{"steam_api_key":"pictures-key"}}')
+        settings = folder / 'providers.json'
+        settings.write_text(
+            json.dumps(
+                dict(
+                    providers=[
+                        dict(
+                            id='wallpaper_engine',
+                            env=dict(STEAM_API_KEY={'credential': 'STEAM_API_KEY'}),
+                        )
+                    ]
+                )
+            )
+        )
         settings.chmod(0o644)
-        self.assertEqual(workshop.api_key(folder), '')
-        with patch.object(workshop, 'urlopen') as http:
-            with self.assertRaisesRegex(ValueError, 'chmod 600'):
-                workshop.query(folder, {})
-            http.assert_not_called()
-        games = folder.parent / 'games/games.json'
-        games.parent.mkdir(exist_ok=True)
-        games.write_text('{"steam_api_key":"games-key"}')
-        games.chmod(0o644)
-        with self.assertRaisesRegex(ValueError, 'pictures.json holds a Steam API key'):
-            workshop.query(folder, {})
-        settings.unlink()
-        with self.assertRaisesRegex(ValueError, 'games.json holds a Steam API key'):
-            workshop.query(folder, {})
-        games.chmod(0o600)
-        self.assertEqual(workshop.api_key(folder), 'games-key')
-        settings.write_text('{"wallpaper_engine":{"steam_api_key":"pictures-key"}}')
+        with self.assertRaisesRegex(ValueError, 'mode 0600'):
+            workshop.api_key(folder)
         settings.chmod(0o600)
-        self.assertEqual(workshop.api_key(folder), 'pictures-key')
+        path = folder.parent.parent / 'providers/credentials.json'
+        path.parent.mkdir()
+        path.write_text(json.dumps(dict(STEAM_API_KEY='shared-key')))
+        path.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'mode 0600'):
+            workshop.api_key(folder)
+        path.chmod(0o600)
+        self.assertEqual(workshop.api_key(folder), 'shared-key')
 
     def test_workshop_missing_key_errors_are_redacted_and_previews_are_restricted(self):
         with patch.object(workshop, 'urlopen') as http:
-            with self.assertRaisesRegex(ValueError, 'steam_api_key'):
+            with self.assertRaisesRegex(ValueError, 'STEAM_API_KEY'):
                 engine.browse({'filters': {'source': 'workshop'}})
             http.assert_not_called()
         for value in (

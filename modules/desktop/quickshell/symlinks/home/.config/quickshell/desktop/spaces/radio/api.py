@@ -10,7 +10,7 @@ from functools import lru_cache
 from itertools import product
 from typing import Any, TypedDict
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 
 PAGE_SIZE = 100
@@ -64,7 +64,7 @@ GENRE_LABELS = {
 }
 
 
-class RadioError(Exception):
+class RadioError(ValueError):
     pass
 
 
@@ -334,3 +334,7 @@ def browse(args):
     if len(tag_filters) == 1:
         return station_search(query, country, offset, tag_filters[0])
     return browse_union(query, country, tag_filters, offset)
+
+
+def station_url(identity):
+    return api_get('/json/url/' + quote(identity, safe=''))

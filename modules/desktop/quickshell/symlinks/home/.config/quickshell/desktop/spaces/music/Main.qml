@@ -73,8 +73,8 @@ Item {
     property int artistGeneration: 0
     property bool checkingLocal: false
     property var capabilities: ({
-            track: false,
-            album: false
+            track: [],
+            album: []
         })
 
     ListModel {
@@ -350,7 +350,9 @@ Item {
             browse(false);
             observeFiles();
             service.request("download-capabilities", {}, (value, failure) => {
-                if (!failure)
+                if (failure)
+                    error = failure;
+                else
                     capabilities = value;
             });
         });
@@ -853,7 +855,15 @@ Item {
                 });
         });
     }
-    function download(item) {
+    function downloadLabel(kind, title) {
+        const options = capabilities[kind];
+        if (options.length > 1)
+            return "Choose download provider for " + title;
+        if (options[0]?.external)
+            return "Open download page for " + title;
+        return "Download " + title;
+    }
+    function download(item, button) {
         if (["nextcloud", "music-local"].includes(item.source)) {
             const cache = songs => cacheService.startJob("file-job", {
                     action: "cache-collection",
@@ -875,14 +885,42 @@ Item {
             });
             return;
         }
+        const options = capabilities[item.kind === "album" ? "album" : "track"];
+        if (options.length === 1)
+            startDownload(item, options[0].id);
+        else if (options.length > 1) {
+            downloadMenu.item = item;
+            downloadMenu.options = options;
+            downloadMenu.popup(button, 0, button.height);
+        }
+    }
+    function startDownload(item, providerId) {
         service.startJob("download_start", {
+            providerId: providerId,
             kind: item.kind === "album" ? "album" : "track",
             item: item,
             title: "Save " + item.title
         });
         activity.showActivity();
     }
+    Menu {
+        id: downloadMenu
+        objectName: "musicDownloadMenu"
+        property var item
+        property var options: []
+        Instantiator {
+            model: downloadMenu.options
+            delegate: MenuItem {
+                required property var modelData
+                text: modelData.name + (modelData.external ? " (opens browser)" : "")
+                onTriggered: root.startDownload(downloadMenu.item, modelData.id)
+            }
+            onObjectAdded: (index, object) => downloadMenu.insertItem(index, object)
+            onObjectRemoved: (index, object) => downloadMenu.removeItem(object)
+        }
+    }
     function closeMenus() {
+        downloadMenu.close();
         genreMenu.close();
         categoryChoice.popup.close();
         picker.close();
@@ -896,7 +934,7 @@ Item {
             activity.close();
             return true;
         }
-        if (genreMenu.visible || categoryChoice.popup.visible || picker.visible) {
+        if (downloadMenu.visible || genreMenu.visible || categoryChoice.popup.visible || picker.visible) {
             closeMenus();
             return true;
         }
@@ -1244,10 +1282,10 @@ Item {
                 }
             }
             MovieIconButton {
-                visible: root.entity?.kind === "album" && (root.entity?.source === "nextcloud" || root.capabilities.album)
+                visible: root.entity?.kind === "album" && (root.entity?.source === "nextcloud" || root.capabilities.album.length > 0)
                 iconName: "download"
-                text: "Download album locally"
-                onClicked: root.download(root.entity)
+                text: root.entity?.source === "nextcloud" ? "Cache album in Music" : root.downloadLabel("album", "album")
+                onClicked: root.download(root.entity, this)
             }
         }
         RowLayout {
@@ -1434,10 +1472,10 @@ Item {
                             MovieIconButton {
                                 objectName: "musicDownload:" + row.index
                                 anchors.fill: parent
-                                visible: row.record.source === "nextcloud" ? !row.record.local : row.record.source === "apple" && (row.record.kind === "song" ? !!root.capabilities.track : row.record.kind === "album" && !!root.capabilities.album)
+                                visible: row.record.source === "nextcloud" ? !row.record.local : row.record.source === "apple" && (row.record.kind === "song" ? root.capabilities.track.length > 0 : row.record.kind === "album" && root.capabilities.album.length > 0)
                                 iconName: "download"
-                                text: row.record.source === "nextcloud" ? "Cache song in Music" : "Download locally: " + row.record.title
-                                onClicked: row.record.source === "nextcloud" ? root.fileAction("download", row.record) : root.download(row.record)
+                                text: row.record.source === "nextcloud" ? "Cache song in Music" : root.downloadLabel(row.record.kind === "album" ? "album" : "track", row.record.title)
+                                onClicked: row.record.source === "nextcloud" ? root.fileAction("download", row.record) : root.download(row.record, this)
                             }
                         }
                     }

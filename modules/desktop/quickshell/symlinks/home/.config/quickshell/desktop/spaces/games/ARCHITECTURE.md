@@ -383,11 +383,18 @@ User configuration and state:
 - `~/.config/quickshell/desktop/spaces/games/games-ui.ini`
 - `~/.local/share/quickshell/desktop/spaces/games/library.sqlite`
 
-The JSON game's keys are `igdb_client_id`, `igdb_client_secret`, optional
-`steam_api_key`, `steam_id` and `proton_path`. With any credential or
-`proton_path` set, the file (or the private-checkout file it links to) must be
-owned by the user with mode 0600, as Movies requires for `media.json`;
-otherwise the whole file is unused and `configError` replaces the setup hint.
+The [registry](../../integrations/ARCHITECTURE.md#space-providers) enables
+`igdb` with `env.IGDB_CLIENT_ID` and `env.IGDB_CLIENT_SECRET`. Steam ownership
+uses `steam.env.STEAM_API_KEY` and `steam.settings.steam_id`. `games.json`
+holds the optional private `proton_path`.
+
+`store_providers.py` declares the Steam, Epic, GOG and itch.io adapters.
+A store owns reference validation, library acquisition and action execution.
+The launcher is internal to the store. Switching launchers must preserve
+`store:externalId` identities. The worker merges snapshots and applies store
+preferences. Stores require `library`. The `install` capability covers installation,
+uninstall and launcher management. The separate `launch` capability controls Play.
+Store rows and settings sections follow registry order.
 The reader keys its cache on mode and owner as well as mtime, so `chmod` takes
 effect at once. qBittorrent connection settings
 are shared by all Spaces at `~/.config/quickshell/desktop/integrations/torrents.json`

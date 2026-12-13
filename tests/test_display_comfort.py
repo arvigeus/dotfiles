@@ -284,15 +284,23 @@ class ComfortTests(unittest.TestCase):
                     with self.subTest(awake=awake, sleep=sleep, locking=locking):
                         self.awake(enabled=awake)
                         self.controller.action(dict(op='pause-sleep', enabled=sleep))
-                        self.controller.action(dict(op='pause-locking', enabled=locking))
-                        self.assertEqual(comfort.idle_action('allow-sleep'), int(sleep or awake))
-                        self.assertEqual(comfort.idle_action('allow-lock'), int(locking or awake))
+                        self.controller.action(
+                            dict(op='pause-locking', enabled=locking)
+                        )
+                        self.assertEqual(
+                            comfort.idle_action('allow-sleep'), int(sleep or awake)
+                        )
+                        self.assertEqual(
+                            comfort.idle_action('allow-lock'), int(locking or awake)
+                        )
                         with patch.object(comfort.backend, 'command') as command:
                             self.assertEqual(comfort.idle_action('blank'), 0)
                         target = (
                             'hl.dsp.dpms({action="off",monitor='
-                            + comfort.backend.lua_string('DP-1') + '})'
-                            if awake else 'hl.dsp.dpms({action="off"})'
+                            + comfort.backend.lua_string('DP-1')
+                            + '})'
+                            if awake
+                            else 'hl.dsp.dpms({action="off"})'
                         )
                         command.assert_called_once_with('dispatch', target)
 

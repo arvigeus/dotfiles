@@ -24,22 +24,7 @@ MovieStyle.Panel {
             name: "Performance",
             icon: "gauge"
         },
-        {
-            id: "steam",
-            name: "Steam"
-        },
-        {
-            id: "epic",
-            name: "Epic Games"
-        },
-        {
-            id: "gog",
-            name: "GOG"
-        },
-        {
-            id: "itch",
-            name: "itch.io"
-        },
+        ...(root.state.storeSections || []),
         {
             id: "tools",
             name: "Tools",
@@ -308,10 +293,10 @@ MovieStyle.Panel {
                 spacing: Theme.spacingMedium
                 MovieButton {
                     objectName: "gamesStoreOpen:" + root.section
-                    text: root.section === "steam" ? "Open Steam" : root.section === "gog" ? "Open Heroic" : root.state.itch ? "Open itch" : "Get the itch app"
+                    text: root.section === "steam" ? "Open Steam" : root.section === "gog" ? "Open Heroic" : root.state.itch ? "Open " + root.state.itchManager : "Get the " + root.state.itchManager + " app"
                     iconName: "arrow-right"
                     enabled: !root.busy && (root.section === "steam" ? !!root.state.steam : root.section === "gog" ? !!root.state.heroic : true)
-                    onClicked: root.section === "itch" && !root.state.itch ? root.urlRequested("https://itch.io/app") : root.actionRequested(root.section, root.section)
+                    onClicked: root.section === "itch" && !root.state.itch ? root.urlRequested(root.state.itchInstallUrl) : root.actionRequested(root.section, root.section)
                 }
                 MovieButton {
                     text: "Refresh library"

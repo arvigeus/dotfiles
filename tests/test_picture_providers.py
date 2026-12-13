@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from spaces.pictures import backend, providers, video_wallpaper
 from spaces.pictures import wallpaper_engine as engine
-from spaces.pictures.command_provider import CommandRunner
+from integrations.command import CommandRunner
 from spaces.pictures.wallpaper import current_image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,8 +48,8 @@ class ProviderTests(unittest.TestCase):
         self.config.parent.mkdir(parents=True)
         # Provider commands require an owner-only pictures.json; rewrites keep the mode.
         self.config.touch(mode=0o600)
-        self.package = self.config.parent / 'plugin with spaces'
-        self.package.mkdir()
+        self.package = self.config.parent / 'providers' / 'personal'
+        self.package.mkdir(parents=True)
         (self.package / 'provider.py').write_text(
             (ROOT / 'tests/fixtures/picture-provider.py').read_text()
         )
@@ -57,16 +57,15 @@ class ProviderTests(unittest.TestCase):
             json.dumps(
                 {
                     'api_version': 1,
+                    'id': 'personal',
+                    'name': 'Personal provider',
+                    'capabilities': ['browse', 'resolve'],
                     'command': [sys.executable, '{plugin_dir}/provider.py'],
                 }
             )
         )
         (self.root / 'server.port').write_text('12345')
-        self.row = {
-            'id': 'personal',
-            'name': 'Personal provider',
-            'plugin': 'plugin with spaces',
-        }
+        self.row = {'id': 'personal'}
         self.configure([self.row])
         self.runner = CommandRunner(timeout=0.3)
         self.addCleanup(self.runner.close)
@@ -83,7 +82,9 @@ class ProviderTests(unittest.TestCase):
         }
 
     def configure(self, rows):
-        self.config.write_text(json.dumps({'providers': rows}))
+        self.config.write_text(
+            json.dumps({'providers': [dict(id='wallhaven'), dict(id='bing'), *rows]})
+        )
 
     def requests(self):
         return [
@@ -91,15 +92,32 @@ class ProviderTests(unittest.TestCase):
             for line in (self.root / 'provider-requests.jsonl').read_text().splitlines()
         ]
 
-    def test_provider_commands_require_an_owner_only_pictures_json(self):
+    def test_provider_commands_require_an_owner_only_providers_json(self):
         self.config.chmod(0o644)
         with self.assertRaisesRegex(ValueError, 'mode 0600'):
             providers.configured()
-        self.config.write_text('{}')
+        self.config.unlink()
         self.assertEqual(providers.configured(), {})
-        self.config.chmod(0o600)
+        self.config.touch(mode=0o600)
         self.configure([self.row])
         self.assertEqual(list(providers.configured()), ['personal'])
+
+    def test_disabled_builtins_preserve_favorites_without_resolution(self):
+        raw = dict(
+            provider='wallhaven',
+            id='abc123',
+            path='https://w.wallhaven.cc/full/ab/wallhaven-abc123.png',
+        )
+        backend.save_favorites(dict(wallpaper=raw, favorite=True))
+        self.config.write_text('{"providers":[]}')
+        self.assertEqual(
+            backend.provider_catalog(), dict(providers=[], currentProvider='')
+        )
+        self.assertEqual(backend.load_favorites(), [])
+        with self.assertRaises(ValueError):
+            backend.set_wallpaper(dict(wallpaper=raw))
+        self.configure([])
+        self.assertEqual(backend.load_favorites()[0]['id'], 'abc123')
 
     def test_manifest_is_lazy_and_substitution_handles_spaces(self):
         catalog = backend.provider_catalog()
@@ -125,13 +143,13 @@ class ProviderTests(unittest.TestCase):
 
     def test_rejects_reserved_duplicate_or_unsafe_provider_ids(self):
         for rows in (
-            [dict(self.row, id='wallhaven')],
+            [dict(id='wallhaven'), dict(id='wallhaven')],
             [dict(self.row, id='../provider')],
-            [self.row, dict(self.row, name='Another')],
+            [self.row, self.row],
         ):
             with self.subTest(rows=rows):
                 self.configure(rows)
-                with self.assertRaisesRegex(ValueError, 'unique IDs'):
+                with self.assertRaisesRegex(ValueError, 'unique lowercase IDs'):
                     providers.configured()
 
     def test_item_rejects_invalid_urls_dimensions_and_kind(self):
@@ -308,14 +326,12 @@ class ProviderTests(unittest.TestCase):
                 'call',
                 return_value={'success': True, 'items': rows, 'next': 0},
             ),
-            patch.object(
-                providers, 'configured', wraps=providers.configured
-            ) as configured,
+            patch.object(providers, 'entries', wraps=providers.entries) as configured,
         ):
             items = backend.browse({'provider': 'personal'})['items']
             self.assertEqual(len(items), 50)
-            # Provider lookup and command selection; not once per row.
-            self.assertEqual(configured.call_count, 2)
+            # Selection and invocation share one registry snapshot.
+            self.assertEqual(configured.call_count, 1)
             backend.atomic_write(
                 backend.favorite_file(),
                 json.dumps([dict(item, provider='personal') for item in items]),

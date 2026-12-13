@@ -12,7 +12,7 @@ if ((EUID == 0)); then
     exit 1
 fi
 
-if pgrep -u "$EUID" -x blender >/dev/null; then
+if pgrep -u "$EUID" -x blender > /dev/null; then
     if [[ $mode == --install ]]; then
         echo 'Save your work and close Blender before applying its configuration.' >&2
         exit 1

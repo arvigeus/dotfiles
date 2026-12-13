@@ -152,6 +152,22 @@ class ProviderStreamTests(unittest.TestCase):
         self.assertNotIn('fixture-header-secret', serialized)
         self.assertNotIn('Authorization', serialized)
 
+    def test_missing_local_file_uses_private_gateway_for_provider_fallback(self):
+        result = backend.start_player(
+            dict(
+                track=dict(
+                    self.song, source='local', localPath=str(self.root / 'missing.flac')
+                )
+            )
+        )
+        try:
+            self.assert_private(result)
+            self.assertNotEqual(result['command'][-1], self.url)
+            self.assertTrue(self.broker.tickets)
+        finally:
+            backend.cleanup_player(dict(ipcPath=result['ipcPath']))
+        self.assertFalse(self.broker.tickets)
+
     def test_real_mpv_plays_authenticated_hls_without_secrets_in_command(self):
         result = backend.start_player(dict(track=self.song))
         self.assert_private(result)

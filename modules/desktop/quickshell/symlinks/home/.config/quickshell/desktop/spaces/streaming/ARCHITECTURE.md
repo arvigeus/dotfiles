@@ -203,3 +203,7 @@ The key, settings, library and resume directory use 0600 files with
 caches and media payloads stay outside source assets. Media payloads and caches
 require independent storage. Removing local files updates availability
 without changing Nextcloud.
+
+## Provider selection
+
+The [registry](../../integrations/ARCHITECTURE.md#space-providers) selects one native source per operation. `youtube` supplies `catalogue`, `playback` and `download`. Online transfers need catalogue details. Local playback bypasses provider selection.

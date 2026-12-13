@@ -324,7 +324,9 @@ PanelWindow {
             canLook: window.companion.selectedChatModel?.vision !== false
             canShowReply: !!window.companion.lastReply && !window.companion.approval
             canReset: window.companion.phase === "idle" && !!window.companion.history.length
-            onSubmitted: (text, files) => window.companion.ask(text, files.length ? {files} : undefined)
+            onSubmitted: (text, files) => window.companion.ask(text, files.length ? {
+                    files
+                } : undefined)
             onDismissed: window.companion.composing = false
             onConversationRequested: window.companion.listen("auto")
             onReadRequested: text => window.companion.read(text)

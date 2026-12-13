@@ -37,7 +37,7 @@ the current secondary view before hiding Books.
 Selection, details, author and editions requests have separate generations.
 Refresh supersedes only details hydration, so favorite and local-file replies for
 the same selection still apply; a stale-copy warning stays out of the book record.
-A `books.json` error reported by `init` stays beside catalogue errors until Retry
+A setup error reported by `init` stays beside catalogue errors until Retry
 rereads it. Subject chips filter Browse, switching out of My Library/Favorites.
 
 ## Providers, workers and local files
@@ -76,19 +76,13 @@ imposes a two-second exit bound on blocked network threads. Completed external
 reader/browser handoffs use the shell's application launcher and survive
 hide/close.
 
-The generic manifest/command transport currently lives in
-`spaces/pictures/{provider_plugins,command_provider}.py`; Books reuses it
-without starting Pictures. Provider commands are trusted private argv, never
-shell text. A `books.json` that lists providers must be owned by the user with
-mode 0600, as Movies requires for `media.json` commands; Open Library browsing
-needs only its optional `contact`. Each request reads env files anew; configured
-values and URLs are redacted from errors. Commands and children die on timeout
-or close. Resolved URLs are neither cached nor written to the portable library.
-
-Configured entries contain `name` and either `command: [argv...]` or
-`plugin: "providers/package"`. Optional `env_file` is relative to the package (or
-books.json for direct commands); optional `env` overrides it. A package manifest
-has `api_version: 1` and `command`, with `{plugin_dir}` substitution. Search accepts
+The [registry](../../integrations/ARCHITECTURE.md#space-providers) enables
+`open-library` for the catalogue. `books.json` holds the optional contact.
+Read online searches providers with `offers`. Find searches providers with
+`download`. Each capability supports search and its own resolution purpose.
+Offers carry a stable `providerId` and a separate display name.
+Only the originating package receives an opaque reference for resolution.
+Resolved URLs never enter the library. Search accepts
 `{op:"search",query,page:0,limit:10}` and returns
 `{success:true,results:[{title,authors:[],ref,...}]}`. Resolve accepts
 `{op:"resolve",ref,purpose:"read"|"download"}` and returns `{success:true,url}`.
@@ -134,7 +128,7 @@ User configuration and state:
 
 The library contains favorites and cached metadata, local file associations and
 Books torrent job records. Database files are mode 0600 beneath 0700
-directories; a provider-bearing `books.json` must be 0600. Response/artwork
+directories; `providers.json` must be 0600. Response/artwork
 caches live under `$XDG_CACHE_HOME/quickshell/desktop/spaces/books/` and are
 regenerable. Ebook payloads and browser sessions need independent storage and
 account sign-in.

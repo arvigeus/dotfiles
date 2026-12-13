@@ -783,7 +783,7 @@ ColumnLayout {
                 MovieText {
                     visible: !!root.path && !root.inventory.configured
                     Layout.fillWidth: true
-                    text: "Add an OpenSubtitles API key to media.json to search."
+                    text: "Add an OpenSubtitles API key to providers.json to search."
                     color: MovieStyle.muted
                     wrapMode: Text.Wrap
                 }

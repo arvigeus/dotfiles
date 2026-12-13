@@ -58,7 +58,7 @@ User configuration and state:
 - `~/.config/quickshell/desktop/spaces/pictures/providers`
 - `~/.local/share/quickshell/desktop/spaces/pictures/favorites.json`
 
-Config contains optional `providers` and `wallpaper_engine` objects. Preferences
+`pictures.json` contains optional `wallpaper_engine` paths. Preferences
 save grid/strip, selected provider and per-provider applied filters. Favorites
 retain provider IDs, item IDs and safe metadata, never resolver headers/secrets.
 Private records are atomically written as 0600 beneath owner-only directories.
@@ -101,24 +101,17 @@ again. Only safe provider URLs enter QML. Wallhaven uses its public search API;
 Bing uses Microsoft's recent homepage feed. Bing's feed and Wallhaven's HTML
 tag suggestions can change independently.
 
-A private command provider entry is `{id, name, plugin, env?, env_file?}`, where
-`plugin` points to a directory beneath `providers/` relative to `pictures.json`.
-Its `manifest.json` has `api_version: 1` and an argv `command` supporting
-`{plugin_dir}` substitution. Direct argv commands are supported too. No shell
-expansion occurs. Commands accept one JSON request and return one JSON object
-with `success: true` or `success: false, error`. Browse returns `items`, optional
-opaque `next` and `total`; resolve returns a temporary `url` and optional HTTP
-headers. Image/video IDs and opaque refs persist; resolver URLs/headers do not.
-Configured commands are trusted user code and are never executed by discovery.
-`storage.read_settings()` reads `pictures.json` (following a link into a private
-checkout) and reports whether only its owner can access it, the rule Movies and
-Books apply to files that run commands or hold credentials. Providers are refused
-from a non-private file. The `wallpaper_engine` object (library paths and
-`proton_bin` choose what runs; `steam_api_key`) is ignored instead, so restore
-keeps Steam's defaults and `installation_status` says why. Workshop search uses
-the Steam key from `pictures.json`, then the Games `games.json`, each only from a
-private file, and names the file whose key it ignored rather than reporting a
-missing one.
+The [registry](../../integrations/ARCHITECTURE.md#space-providers) declares
+`wallhaven`, `bing`, `wallpaper_engine` and installed packages. Refresh loads
+the current provider list before browsing. If the selected source disappears,
+Pictures selects an enabled source or shows a setup message for an empty list.
+Disabled favorites stay on disk and become visible when resolution is enabled.
+Browse returns
+`items`, optional opaque `next` and `total`. Resolve returns a temporary `url`
+and optional HTTP headers. Image/video IDs and opaque refs persist. Resolver
+URLs and headers stay transient. Workshop reads `env.STEAM_API_KEY` from the
+`wallpaper_engine` entry. It can reference the same credential as Games.
+Only a private `pictures.json` can supply library paths and `proton_bin`.
 Selecting a provider clears the previous provider's catalogue/selection before
 requesting its first page. A named loading state and errors prevent an unreachable
 provider from appearing to keep the old selection. All custom discovery and
@@ -126,10 +119,7 @@ transport remain private; the public shell knows only the command protocol.
 
 Wallpaper Engine retains installed/Workshop catalogues, Steam handoff, setup
 warnings, additional still previews and experimental Wallpiper playback. Its
-Source filter defaults to Workshop when a Steam key is available. The optional
-`wallpaper_engine` configuration accepts `library_paths`, `proton_bin` and a
-Steam-key override. Otherwise Workshop reads the existing Games private
-`../games/games.json`; no Games process starts and no key crosses into QML.
+Source filter defaults to Workshop when a Steam key is available. The Steam key stays in Python.
 Provider discovery reads no installed project metadata. Workshop pages look up
 only the distinct, valid IDs on that page, in library order. Installed browsing
 derives tag choices from the full scan before filtering. Switching the pending

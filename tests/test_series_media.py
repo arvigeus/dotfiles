@@ -24,8 +24,11 @@ class SeriesEpisodeTests(unittest.TestCase):
         self.backend = Backend(
             self.root / 'config/media.json', self.root / 'data', self.root / 'cache'
         )
-        self.backend.config_path.write_text(json.dumps({'tmdb_key': 'fixture'}))
-        self.backend.config_path.chmod(0o600)
+        path = self.backend.config_path.with_name('providers.json')
+        path.touch(mode=0o600)
+        path.write_text(
+            json.dumps(dict(providers=[dict(id='tmdb', env=dict(API_KEY='fixture'))]))
+        )
 
     def test_refresh_bypasses_cached_seasons_and_episodes(self):
         show = dict(id='tt101', imdbId='tt101', kind='tv', title='Show', tmdbId=7)
@@ -156,7 +159,9 @@ assert DATA.name == CONFIG_DIR.name == "series"
 assert media.config_path == subtitles.config_path == CONFIG_DIR / "media.json"
 assert torrents.config_path == CONFIG_DIR.parents[1] / "integrations/torrents.json"
 assert torrents.job_tag("fixture") == "series-job-fixture"
-media.config_path.write_text(json.dumps({"providers":[{"name":"Fixture","series_url":"https://example.invalid/{imdbId}/{season}/{episode}"}]}))
+registry=media.config_path.with_name('providers.json')
+registry.touch(mode=0o600)
+registry.write_text(json.dumps(dict(providers=[dict(id='fixture',adapter='playback',name='Fixture',settings=dict(series_url='https://example.invalid/{imdbId}/{season}/{episode}'))])))
 show = dict(id="tt101",imdbId="tt101",kind="tv",title="Fixture series",season=2,episode=3)
 source = Path(os.environ["XDG_VIDEOS_DIR"]) / "incoming.S02E03.mkv"
 source.parent.mkdir(parents=True,exist_ok=True)

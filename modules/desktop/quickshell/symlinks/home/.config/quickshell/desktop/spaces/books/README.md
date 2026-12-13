@@ -9,8 +9,8 @@ any configured private providers.
 
 No account or API key is required. Optional settings live in
 `~/.config/quickshell/desktop/spaces/books/books.json`; see
-[books.example.json](books.example.json). A `books.json` that lists providers
-runs their commands and must be private (`chmod 600`). An optional `contact`
+[books.example.json](books.example.json). Enable private packages alongside `open-library`
+in `providers.json` (mode 0600). An optional `contact`
 email identifies Open Library requests. Language filters use three-letter codes
 such as `eng` or `vie`. Downloaded books go beneath the XDG Documents `Books`
 folder.

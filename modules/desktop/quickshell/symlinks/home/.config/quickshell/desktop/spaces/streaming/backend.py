@@ -10,6 +10,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from integrations.providers import registry, native, require, ProviderError
 from spaces.books.jobs import Jobs
 from spaces.movies.worker import own_process_group, serve
 from spaces.streaming import insights
@@ -59,6 +60,24 @@ class StreamingBackend:
         self.details_cache = {}
         self.catalogue_cache = {}
         self.posts = PostsClient(self.cache / 'posts')
+
+    def source(self, capability):
+        try:
+            providers = registry(
+                self.config,
+                {
+                    'youtube': native(
+                        'YouTube',
+                        'catalogue',
+                        'playback',
+                        'download',
+                        implementation=self.commands,
+                    )
+                },
+            )
+            return require(providers, capability)
+        except ProviderError as error:
+            raise StreamingError(str(error)) from None
 
     def settings(self):
         value = read_json(self.config / 'streaming.json', {})
@@ -222,6 +241,8 @@ class StreamingBackend:
         if type(page) is not int or not 0 <= page < 2**31:
             raise StreamingError('Invalid video page.')
         query = str(request.get('query') or '').strip()[:300]
+        if tab in ('feed', 'search', 'posts'):
+            commands = self.source('catalogue')
         if tab == 'posts':
             return self.browse_posts(request)
         if tab == 'search':
@@ -237,7 +258,7 @@ class StreamingBackend:
                         more=False,
                         warning='Video details are unavailable. ' + str(error),
                     )
-            raw = self.commands.extract(
+            raw = commands.extract(
                 'ytsearch' + str((page + 1) * PAGE_SIZE) + ':' + query,
                 flat=True,
                 start=page * PAGE_SIZE + 1,
@@ -259,7 +280,7 @@ class StreamingBackend:
             return dict(items=[], more=False)
 
         def fetch(channel):
-            raw = self.commands.extract(
+            raw = commands.extract(
                 channel['url'] + '/videos', flat=True, start=page * 12 + 1, count=12
             )
             identity = channel_id(raw.get('channel_id')) or channel_id(raw.get('id'))
@@ -367,7 +388,7 @@ class StreamingBackend:
             item = self.details_cache.get(identity)
         if item:
             return item
-        item = self.commands.details(identity)
+        item = self.source('catalogue').details(identity)
         with self.lock:
             source = self.catalogue_cache.get(identity, {}).get('followedChannelUrl')
             if source:
@@ -402,6 +423,8 @@ class StreamingBackend:
         if type(audio) is not bool:
             raise StreamingError('Invalid download type.')
 
+        commands = self.source('download')
+
         def action():
             item = self.details(identity)
             if message := access_error(item.get('availability')):
@@ -411,7 +434,7 @@ class StreamingBackend:
                     'Wait for the live video to finish before downloading it.'
                 )
             result = download(
-                self.commands, item, self.music if audio else self.videos, audio
+                commands, item, self.music if audio else self.videos, audio
             )
             self.library.put(
                 'downloads', identity + (':audio' if audio else ':video'), result
@@ -527,6 +550,8 @@ class StreamingBackend:
                 raise StreamingError(
                     'The downloaded file is missing. Download it again to watch offline.'
                 )
+            if not local:
+                self.source('playback')
             if not local and (message := access_error(item.get('availability'))):
                 raise StreamingError(message)
             return self.player.start(item, local, audio, request.get('start'))

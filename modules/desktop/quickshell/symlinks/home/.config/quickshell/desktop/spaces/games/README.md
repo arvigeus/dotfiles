@@ -19,12 +19,11 @@ The NSFW filter uses Steam/GOG labels. Unlabelled games and GOG's unlisted
 products can remain visible; the filter is not a complete content classification.
 See [classification details](ARCHITECTURE.md#native-content-filtering).
 
-Configure `~/.config/quickshell/desktop/spaces/games/games.json` using
-[games.example.json](games.example.json); with credentials or `proton_path` it
-must be private (`chmod 600`), or Games ignores it and says why. A Twitch
-application's `igdb_client_id` and `igdb_client_secret` enable Browse. Optional
-`steam_api_key` and 17-digit `steam_id` enable ownership checks for a public
-Steam profile. Use **Settings → Epic Games → Connect Epic**, or `legendary auth`;
+Configure `~/.config/quickshell/desktop/spaces/games/providers.json` (mode 0600).
+A Twitch application's client ID and secret enable IGDB Browse. A Steam Web API
+key and 17-digit SteamID64 enable ownership checks for a public profile.
+See [provider settings](ARCHITECTURE.md) for the keys.
+Use **Settings → Epic Games → Connect Epic**, or `legendary auth`;
 the Legendary module
 supplies its launcher and UMU. Steam and Legendary accounts require sign-in
 after a fresh installation. Epic purchases appear after **Refresh**; Games

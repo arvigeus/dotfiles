@@ -116,3 +116,7 @@ regenerable catalogue is under `$XDG_CACHE_HOME/quickshell/desktop/spaces/televi
 mpv sockets are under the owner-only `quickshell-television-UID` runtime directory.
 Caches and sockets are regenerable; streamed video is not stored. Television
 has no account, secret or machine-bound credential to recover.
+
+## Provider selection
+
+The [registry](../../integrations/ARCHITECTURE.md#space-providers) selects one native source per operation. `iptv-org` supplies `channels` on refresh. Existing snapshots and favorites can still be read offline.

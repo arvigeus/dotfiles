@@ -81,10 +81,16 @@ Item {
         jobs: root.jobs.map(job => Object.assign({}, job, {
                 actionLabel: job.state === "finished" && job.result?.kind === "analysis" ? "Read answer" : ""
             }))
-        onCancelRequested: id => root.command("cancel", { job_id: id }, () => root.pollJobs())
+        onCancelRequested: id => root.command("cancel", {
+                job_id: id
+            }, () => root.pollJobs())
         onActionRequested: job => {
             const value = job.result;
-            root.select({ id: value.videoId, title: "YouTube video", creator: "" });
+            root.select({
+                id: value.videoId,
+                title: "YouTube video",
+                creator: ""
+            });
             root.answer = value.text;
             root.answeredQuestion = value.question || "Summary";
             root.detailTab = "summary";

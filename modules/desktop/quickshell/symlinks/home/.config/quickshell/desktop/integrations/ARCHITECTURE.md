@@ -11,6 +11,75 @@ checked. Movies and TV Series read their per-Space `media.json` through the same
 reader (see [Movies](../spaces/movies/ARCHITECTURE.md#private-configuration-and-provisioning)).
 Do not put real credentials in public module assets.
 
+## Space providers
+
+Each Space reads `desktop/spaces/<space>/providers.json`. An absent file enables
+the Space's built-ins. A broken registry link is a configuration error. Duplicate
+JSON fields are rejected in registries, manifests and shared credentials.
+An explicit list replaces the defaults, including when empty. Order is preference order. The space decides when to combine results,
+select a source or retry. Stable IDs identify providers independently of labels.
+
+For example, a Music registry can contain
+
+```json
+{
+    "providers": [
+        {"id": "apple-music", "env": {"CATALOG_TOKEN": "private-token-or-endpoint"}},
+        {"id": "example", "settings": {"timeout": 8},
+         "env": {"API_KEY": {"credential": "SHARED_KEY"}},
+         "capabilities": ["download.track"]}
+    ]
+}
+```
+
+`desktop/providers/credentials.json` is a flat object of string values.
+Only explicit references are resolved. Both JSON files must be owner-only
+(mode 0600). The bounded reader checks the opened file, including through
+a symlink. Credential changes take effect on worker restart at the latest.
+Never put secrets in settings, command arguments, labels or public manifests.
+
+`integrations/providers.py` validates each entry and returns an ordered map by ID.
+Native implementations declare their capabilities in Python with `native()`.
+A space can also register named adapter types for multiple instances such as
+playback URL templates. Python package code requires explicit trust in both registry and manifest.
+Space workers keep native credentials in memory without changing the process
+environment. Only safe presentation data crosses the worker boundary.
+
+A command package lives at `<space>/providers/<id>/`. For example, a matching
+`manifest.json` for the Music entry above would contain
+
+```json
+{
+    "api_version": 1,
+    "id": "example",
+    "name": "Example",
+    "capabilities": ["playback", "download.track"],
+    "command": ["python3", "{plugin_dir}/provider.py"]
+}
+```
+
+The ID must match the directory. Capability restrictions can only remove
+advertised capabilities. The registry reads only listed packages and never
+executes them during discovery. Plugins are trusted code. Each provider package
+has its own owner and the shared parent directory is real. Public modules
+install files from the public checkout. Private modules link package directories
+and registry files independently.
+
+A trusted package may declare `"runtime": "python"` in both the registry
+entry and its manifest, omitting `command`. The worker loads its private
+`provider.py` on first use and caches its `handle(request, *, settings, env, timeout)`
+callable. It returns a result dictionary or raises an exception. Native code
+must enforce its own I/O deadline, support concurrent calls and avoid process
+environment changes. Use a command for process isolation and enforced timeouts.
+
+`integrations/command.py` runs literal argv with a child-specific environment,
+one JSON object on stdin (including nonempty `settings`), and a single JSON
+object on stdout with boolean `success` and a space-specific result or `error`.
+The runner enforces timeouts, terminates owned process groups and redacts
+configured environment values and URLs in diagnostics. Each space validates its
+own request and response fields. Test registry behavior with
+`PYTHONPATH=tests python3 -B -m unittest test_space_providers`.
+
 ## Nextcloud
 
 `nextcloud.py` owns the Nextcloud account, its app password and the authenticated

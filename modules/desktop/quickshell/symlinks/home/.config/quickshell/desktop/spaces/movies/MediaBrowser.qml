@@ -464,8 +464,7 @@ FocusScope {
         const view = catalogueFocus;
         const batch = [];
         for (const tile of view.contentItem.children) {
-            if (!(tile instanceof Poster) || !tile.visible || tile.x + tile.width <= view.contentX || tile.x >= view.contentX + view.width
-                    || tile.y + tile.height <= view.contentY || tile.y >= view.contentY + view.height)
+            if (!(tile instanceof Poster) || !tile.visible || tile.x + tile.width <= view.contentX || tile.x >= view.contentX + view.width || tile.y + tile.height <= view.contentY || tile.y >= view.contentY + view.height)
                 continue;
             const title = tile.title;
             if (!title.id || title.poster || posterAttempts.has(title.id) || sameTitle(title, selected))
@@ -479,12 +478,15 @@ FocusScope {
             return;
         fetchingPosters = true;
         const generation = browseGeneration;
-        service.fetch("local_posters", {titles: batch}, (posters, failure) => {
+        service.fetch("local_posters", {
+            titles: batch
+        }, (posters, failure) => {
             fetchingPosters = false;
             if (generation === browseGeneration && localMode && !failure && posters?.length) {
                 const byId = new Map(posters.map(item => [item.id, item.poster]));
-                updateCatalogue(titles.map(item => !item.poster && byId.has(item.id)
-                    ? Object.assign({}, item, {poster: byId.get(item.id)}) : item), false);
+                updateCatalogue(titles.map(item => !item.poster && byId.has(item.id) ? Object.assign({}, item, {
+                        poster: byId.get(item.id)
+                    }) : item), false);
             }
             if (active && localMode)
                 pagination.restart();
@@ -1654,8 +1656,10 @@ FocusScope {
                         root.activateCatalogue(currentItem.title, event.isAutoRepeat);
                 }
                 onContentYChanged: pagination.restart()
-                onHeightChanged: if (root.active && root.localMode) pagination.restart()
-                onWidthChanged: if (root.active && root.localMode) pagination.restart()
+                onHeightChanged: if (root.active && root.localMode)
+                    pagination.restart()
+                onWidthChanged: if (root.active && root.localMode)
+                    pagination.restart()
 
                 WheelScroll {
                     objectName: "gridWheel"
@@ -2352,7 +2356,8 @@ FocusScope {
                         root.activateCatalogue(currentItem.title, event.isAutoRepeat);
                 }
                 onContentXChanged: pagination.restart()
-                onWidthChanged: if (root.active && root.localMode) pagination.restart()
+                onWidthChanged: if (root.active && root.localMode)
+                    pagination.restart()
 
                 WheelScroll {
                     view: rail

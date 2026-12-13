@@ -118,7 +118,7 @@ class FakeRouter:
         self.download_polls = download_polls
         self.failing = False
         self.seen = []
-        self.replies = []
+        self.replies = iter(())
         self.completions = []
         self.busy = {}
         self.progress = {}
@@ -347,9 +347,10 @@ class FakeRouter:
                 return self.error(
                     500, 'failed to load model: files are missing', 'server_error'
                 )
-            if not self.replies:
+            reply = next(self.replies, None)
+            if reply is None:
                 return self.error(500, 'no scripted reply', 'server_error')
-            return dict(reply=self.replies.pop(0))
+            return dict(reply=reply)
         return self.error(404, 'File Not Found', 'not_found_error')
 
     def answer(self, handler):
@@ -510,7 +511,7 @@ def routed(router, systemd=None, **settings):
 def serving(*rows, replies=(), **options):
     """A listening fake router that the backend is configured to use."""
     with FakeRouter(*rows, **options) as router, routed(router) as systemd:
-        router.replies = list(replies)
+        router.replies = iter(replies)
         router.systemd = systemd
         yield router
 

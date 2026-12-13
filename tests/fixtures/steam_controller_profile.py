@@ -236,7 +236,9 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(self.special, ['keyboard'])
                 self.assertEqual(self.mapper.keyboard.presses, [])
         self.tap('C')
-        self.assertEqual(self.mapper.keyboard.presses, [(Keys.KEY_LEFTMETA, Keys.KEY_R)])
+        self.assertEqual(
+            self.mapper.keyboard.presses, [(Keys.KEY_LEFTMETA, Keys.KEY_R)]
+        )
 
     def test_steam_b_closes_window_and_steam_y_toggles_dictation(self):
         self.change('C', True)
@@ -246,8 +248,10 @@ class ProfileTests(unittest.TestCase):
         self.clock.advance(0.1, self.mapper)
         self.assertEqual(
             self.mapper.keyboard.presses,
-            [(Keys.KEY_LEFTMETA, Keys.KEY_Q),
-             (Keys.KEY_LEFTMETA, Keys.KEY_LEFTSHIFT, Keys.KEY_D)],
+            [
+                (Keys.KEY_LEFTMETA, Keys.KEY_Q),
+                (Keys.KEY_LEFTMETA, Keys.KEY_LEFTSHIFT, Keys.KEY_D),
+            ],
         )
         self.assertEqual(self.special, [])
 

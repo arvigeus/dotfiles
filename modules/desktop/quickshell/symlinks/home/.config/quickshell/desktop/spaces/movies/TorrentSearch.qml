@@ -33,19 +33,19 @@ ColumnLayout {
     property var extraJobs: []
     property bool useJobPanel: true
     readonly property var notificationJobs: jobs.map(job => ({
-            job_id: "torrent:" + job.id,
-            title: job.title || "Download",
-            state: job.active ? "running" : job.status === "review" ? "failed" : job.status === "imported" ? "finished" : "failed",
-            detail: job.message || job.status,
-            done: job.downloaded || 0,
-            total: job.total || 0,
-            speed: job.speed || 0,
-            eta: job.eta,
-            cancellable: false,
-            deleteAvailable: true,
-            actionLabel: job.status === "review" ? "Review files" : "",
-            torrentJob: job
-        }))
+                job_id: "torrent:" + job.id,
+                title: job.title || "Download",
+                state: job.active ? "running" : job.status === "review" ? "failed" : job.status === "imported" ? "finished" : "failed",
+                detail: job.message || job.status,
+                done: job.downloaded || 0,
+                total: job.total || 0,
+                speed: job.speed || 0,
+                eta: job.eta,
+                cancellable: false,
+                deleteAvailable: true,
+                actionLabel: job.status === "review" ? "Review files" : "",
+                torrentJob: job
+            }))
     property string reviewJobId: ""
     property var reviewFiles: []
     property bool reviewLoading: false
@@ -682,16 +682,16 @@ ColumnLayout {
         iconName: "bell"
         showEmpty: true
         jobs: root.useJobPanel ? root.notificationJobs.concat(root.extraJobs.map(job => ({
-                job_id: "install:" + job.id,
-                title: job.title || "Install",
-                state: job.state === "running" ? "running" : job.state === "completed" ? "finished" : "failed",
-                detail: job.detail,
-                done: job.progress === null || job.progress === undefined ? 0 : job.progress,
-                total: job.progress === null || job.progress === undefined ? 0 : 1,
-                progressVisible: true,
-                unit: "percent",
-                cancellable: false
-            }))) : []
+                    job_id: "install:" + job.id,
+                    title: job.title || "Install",
+                    state: job.state === "running" ? "running" : job.state === "completed" ? "finished" : "failed",
+                    detail: job.detail,
+                    done: job.progress === null || job.progress === undefined ? 0 : job.progress,
+                    total: job.progress === null || job.progress === undefined ? 0 : 1,
+                    progressVisible: true,
+                    unit: "percent",
+                    cancellable: false
+                }))) : []
         onActionRequested: job => {
             root.reviewRequested();
             root.review(job.torrentJob);

@@ -278,7 +278,8 @@ class AssistantAgentTests(unittest.TestCase):
         with (
             serving(
                 preset(tags=('chat', 'tools')),
-                replies=[stream.getvalue() for stream in streams],
+                # Later tool replies can depend on IDs produced by earlier requests.
+                replies=(stream.getvalue() for stream in streams),
             ) as router,
             patch.object(backend, 'emit', side_effect=emitted.append),
         ):

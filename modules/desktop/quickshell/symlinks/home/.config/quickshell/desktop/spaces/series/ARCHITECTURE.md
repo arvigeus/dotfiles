@@ -79,8 +79,8 @@ independent. Hidden idle job polling stops; active imports continue intentionall
 
 User configuration and state:
 
-- `~/.config/quickshell/desktop/spaces/series/media.json`: API keys, region,
-  playback providers/player, optional anime adapters and OpenSubtitles account.
+- `media.json` holds region and player preferences. `providers.json` follows
+  [Movies](../movies/ARCHITECTURE.md#private-configuration-and-provisioning).
 - `~/.config/quickshell/desktop/spaces/series/media-ui.ini`: layout preference.
 - `~/.local/share/quickshell/desktop/spaces/series/library.sqlite`: favorites,
   aliases, metadata cache, local-file inventory, subtitle records and import jobs.

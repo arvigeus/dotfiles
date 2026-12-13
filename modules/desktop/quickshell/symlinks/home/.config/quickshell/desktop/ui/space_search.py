@@ -737,17 +737,18 @@ def online_results(args):
                 break
         return results, ' '.join(warnings)
     if kind == 'radio':
-        from spaces.radio.api import browse
+        from spaces.radio.backend import RadioBackend
 
         country = filters.get('country', '')
         # Directory supports country names on its existing browse path; a code
         # remains a strict local constraint on returned station metadata.
-        result = browse(
+        result = RadioBackend().cached(
+            'browse',
             dict(
                 query=query,
                 country=country if len(country) != 2 else '',
                 tags=[filters['genre']] if filters.get('genre') else [],
-            )
+            ),
         )
         return filtered(
             [card(kind, item) for item in result['items']], args
@@ -877,9 +878,14 @@ def filter_options(args):
                 'filters', {}
             )
         elif kind == 'radio' and online:
-            from spaces.radio.api import list_genres, list_countries
+            from spaces.radio.backend import RadioBackend
 
-            options = dict(genres=list_genres(), countries=list_countries())
+            radio = RadioBackend()
+            for field in ('genres', 'countries'):
+                response = radio.cached(field, {})
+                options[field] = response['items']
+                if response.get('warning') and response['warning'] not in warnings:
+                    warnings.append(response['warning'])
     except SEARCH_ERRORS as error:
         warnings.append(str(error))
     except SearchDeadline:

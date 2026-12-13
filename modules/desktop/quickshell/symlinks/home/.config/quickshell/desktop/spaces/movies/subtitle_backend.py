@@ -196,7 +196,7 @@ class OpenSubtitles:
     def request(self, path, params=None, *, body=None, authorized=False, retry=True):
         if not self.key:
             raise SubtitleError(
-                'Add an OpenSubtitles API key to media.json to search subtitles.'
+                'Add an OpenSubtitles API key to providers.json to search subtitles.'
             )
         if authorized and not self.token:
             self.login()
@@ -257,7 +257,7 @@ class OpenSubtitles:
     def login(self):
         if not self.username or not self.password:
             raise SubtitleError(
-                'Add your OpenSubtitles username and password to media.json to download.'
+                'Add your OpenSubtitles username and password to providers.json to download.'
             )
         result = self.request(
             '/login', body={'username': self.username, 'password': self.password}
@@ -332,7 +332,7 @@ class SubtitleBackend:
         content = self.config()
         config = content.get('opensubtitles') or {}
         if not isinstance(config, dict):
-            raise SubtitleError('opensubtitles in media.json must be an object.')
+            raise SubtitleError('opensubtitles in providers.json must be an object.')
         return config
 
     def config(self):

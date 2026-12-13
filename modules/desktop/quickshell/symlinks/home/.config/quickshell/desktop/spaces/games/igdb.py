@@ -206,7 +206,7 @@ class Client:
         credentials = self.credentials_pair()
         if not all(credentials):
             raise self.error(
-                'Add igdb_client_id and igdb_client_secret to games.json to browse games.'
+                'Set IGDB_CLIENT_ID and IGDB_CLIENT_SECRET for igdb in providers.json to browse games.'
             )
         if (
             credentials == self.credentials
@@ -235,7 +235,7 @@ class Client:
             self.credentials = credentials
         except Exception:
             raise self.error(
-                'IGDB authentication failed. Check the credentials in games.json and your connection.'
+                'IGDB authentication failed. Check the credentials in providers.json and your connection.'
             ) from None
 
     def query(self, endpoint, body):

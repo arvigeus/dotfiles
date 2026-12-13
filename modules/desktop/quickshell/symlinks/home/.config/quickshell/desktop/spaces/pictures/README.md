@@ -8,11 +8,10 @@ Applying an image updates every desktop display and the lock screen. The choice
 survives closing Pictures and shell restarts. **Displays → Random Wallhaven
 wallpaper** applies a random SFW image without opening Pictures.
 
-Private provider settings live in
-`~/.config/quickshell/desktop/spaces/pictures/pictures.json`; keep it private
-(`chmod 600`): otherwise its providers are refused and its Wallpaper Engine
-settings ignored. Existing Games Steam credentials also enable Wallpaper Engine
-Workshop browsing. Steam handles subscriptions/downloads; Wallpaper Engine and
+Configure `~/.config/quickshell/desktop/spaces/pictures/providers.json` (mode 0600).
+For Workshop browsing, point Wallpaper Engine and Games at the same
+[Steam credential](../../integrations/ARCHITECTURE.md#space-providers).
+Keep Wallpaper Engine paths in a private `pictures.json`. Steam handles subscriptions/downloads; Wallpaper Engine and
 Proton must be installed in Steam. Wallpiper playback remains experimental.
 Video providers use silent looping MP4 playback and a still frame on the lock
 screen.

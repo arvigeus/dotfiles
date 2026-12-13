@@ -1,4 +1,4 @@
-"""Resolve anime playback sources configured in media.json."""
+"""Resolve anime playback sources configured in providers.json."""
 
 import base64
 import difflib
@@ -10,8 +10,8 @@ import urllib.parse
 import urllib.request
 from http.client import HTTPException
 
-from spaces.pictures.command_provider import safe_url
-from spaces.pictures.provider_plugins import ProviderError
+from integrations.command import safe_url
+from integrations.providers import ProviderError
 
 # Search, episode and player pages are small; a configured source cannot exhaust memory.
 MAX_PAGE = 8 * 1024 * 1024
@@ -23,7 +23,7 @@ class SourceError(Exception):
 
 def _url(template, values):
     if not isinstance(template, str) or not template:
-        raise SourceError('This anime source is incomplete in media.json.')
+        raise SourceError('This anime source is incomplete in providers.json.')
     try:
         url = re.sub(
             r'\{([a-zA-Z][a-zA-Z0-9]*)\}',
@@ -78,7 +78,7 @@ def _match(pattern, body, *, required=True):
         found = re.search(pattern, body, re.S)
     except (TypeError, re.error):
         raise SourceError(
-            'This anime source has an invalid pattern in media.json.'
+            'This anime source has an invalid pattern in providers.json.'
         ) from None
     if not found and required:
         raise SourceError('This anime source has no matching stream for this title.')
@@ -94,7 +94,7 @@ def _choose_match(pattern, body, names):
         matches = list(re.finditer(pattern, body, re.S))
     except (TypeError, re.error):
         raise SourceError(
-            'This anime source has an invalid pattern in media.json.'
+            'This anime source has an invalid pattern in providers.json.'
         ) from None
     wanted = {_normal(name) for name in names if name}
     wanted.discard('')
@@ -139,7 +139,9 @@ def _stream_page(source, embed_url):
     blob = _match(source.get('blob_pattern'), body).group(1)
     key = source.get('xor_key', '').encode('utf-8')
     if not key:
-        raise SourceError('This anime source is missing a decoder key in media.json.')
+        raise SourceError(
+            'This anime source is missing a decoder key in providers.json.'
+        )
     try:
         raw = base64.b64decode(blob, validate=True)
         data = json.loads(
@@ -209,7 +211,9 @@ def resolve(source, title, episode, mode, *, runner=None, config_path=None):
             )
             fields = ('url',)
         try:
-            result = runner.call({'command': command, 'env': {}}, request)
+            result = runner.call(
+                {'command': command, 'env': source.get('env', {})}, request
+            )
         except ProviderError as error:
             raise SourceError(str(error)) from None
         stream = {}
@@ -225,7 +229,7 @@ def resolve(source, title, episode, mode, *, runner=None, config_path=None):
         return _stream_page(source, _url(source.get('embed_url'), values))
     if strategy != 'search_embed':
         raise SourceError(
-            'This anime source has an unsupported strategy in media.json.'
+            'This anime source has an unsupported strategy in providers.json.'
         )
 
     search = _get(_url(source.get('search_url'), values))

@@ -17,6 +17,6 @@ run_as_user() {
 
 run_as_user /usr/local/bin/blender-mcp-setup --install
 
-if command -v codex >/dev/null 2>&1; then
+if command -v codex > /dev/null 2>&1; then
     run_as_user codex mcp add blender -- "$user_home/.local/bin/blender-mcp"
 fi

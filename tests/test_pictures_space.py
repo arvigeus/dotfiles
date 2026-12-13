@@ -111,6 +111,45 @@ ShellRoot {
             setup=deferred_engine_tags_setup,
         )
 
+    def test_empty_registry_can_recover_without_reopening_the_space(self):
+        def empty(root):
+            setup(root)
+            worker = root / 'spaces/pictures/backend.py'
+            worker.write_text(
+                worker.read_text().replace(
+                    'def handle(r):',
+                    """first=True
+def handle(r):
+ global first
+ if first and r['op']=='providers':
+  first=False
+  return dict(providers=[],currentProvider='')""",
+                )
+            )
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ InteractionState{id:interactions}
+ SpaceHost{id:host;interactionState:interactions}
+ property int step:0
+ Timer {interval:80;repeat:true;running:true;onTriggered:{
+  if(step===0){SpaceState.open("pictures",Quickshell.screens[0]);step++;return;}
+  const page=host.currentPage;
+  if(!page||!page.initialized||page.loading)return;
+  if(step===1){
+   if(!page.error.includes("providers.json")||page.providerCatalogReady)return;
+   step++;page.loadProviders(true);return;
+  }
+  if(page.providerCatalogReady&&page.selected.id==="abc123"&&!page.error){console.log("DISPLAY_PASS");Qt.quit();}
+ }}
+ Timer {interval:6000;running:true;onTriggered:{console.error("DISPLAY_FAIL",step);Qt.quit();}}
+}""",
+            setup=empty,
+        )
+
     def test_lifecycle_filters_gallery_favorites_and_apply(self):
         self.run_qml(
             """import QtQuick
@@ -207,14 +246,6 @@ ShellRoot {
             config = root / 'config/quickshell/desktop/spaces/pictures'
             package = config / 'providers/personal'
             package.mkdir(parents=True)
-            (package / 'manifest.json').write_text(
-                json.dumps(
-                    {
-                        'api_version': 1,
-                        'command': ['python3', '{plugin_dir}/provider.py'],
-                    }
-                )
-            )
             (package / 'provider.py').write_text("""import json,os,sys,time
 request=json.load(sys.stdin)
 time.sleep(.25)
@@ -223,24 +254,33 @@ if os.environ.get('FIXTURE_FAIL'):
 else:
  print(json.dumps({'success':True,'items':[{'id':'private-video','title':'Private fixture','kind':'video','preview':'','ref':{'id':'private-video'}}],'next':0}))
 """)
-            (config / 'pictures.json').touch(mode=0o600)
-            (config / 'pictures.json').write_text(
+            for key, name in [
+                ('personal', 'Private collection'),
+                ('unavailable', 'Unavailable collection'),
+            ]:
+                target = config / 'providers' / key
+                target.mkdir(exist_ok=True)
+                (target / 'manifest.json').write_text(
+                    json.dumps(
+                        dict(
+                            api_version=1,
+                            id=key,
+                            name=name,
+                            capabilities=['browse', 'resolve'],
+                            command=['python3', str(package / 'provider.py')],
+                        )
+                    )
+                )
+            path = config / 'providers.json'
+            path.touch(mode=0o600)
+            path.write_text(
                 json.dumps(
-                    {
-                        'providers': [
-                            {
-                                'id': 'personal',
-                                'name': 'Private collection',
-                                'plugin': 'providers/personal',
-                            },
-                            {
-                                'id': 'unavailable',
-                                'name': 'Unavailable collection',
-                                'plugin': 'providers/personal',
-                                'env': {'FIXTURE_FAIL': '1'},
-                            },
+                    dict(
+                        providers=[
+                            dict(id='personal'),
+                            dict(id='unavailable', env={'FIXTURE_FAIL': '1'}),
                         ]
-                    }
+                    )
                 )
             )
             worker = root / 'spaces/pictures/backend.py'
@@ -250,7 +290,7 @@ else:
             )
             source = source.replace(
                 "[PROVIDERS['wallhaven']]",
-                "[PROVIDERS['wallhaven']]+providers.descriptors()",
+                "[PROVIDERS['wallhaven']]+[providers.descriptor(p) for p in providers.configured().values()]",
             )
             source = source.replace(
                 "if r['op']=='browse' and not r.get('favorites'):",

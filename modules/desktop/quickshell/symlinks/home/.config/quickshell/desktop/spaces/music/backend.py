@@ -37,13 +37,12 @@ from spaces.music.records import (
     parse_playlist_id,
     safe_catalog_id,
     safe_playlist_id,
-    safe_stream_id,
     score_candidate,
 )
 from spaces.music.storage import CONFIG, DATA, atomic_write, read_json
 from spaces.music.storage import MusicIpc as MpvIpc
-from spaces.pictures.command_provider import CommandRunner, safe_url
-from spaces.pictures.provider_plugins import ProviderError, configured_providers
+from integrations.command import CommandRunner, safe_url
+from integrations.providers import invoke, ProviderError, native, registry
 from ui.browser import browser_argv
 
 APPLE_API = 'https://api.music.apple.com/v1/catalog'
@@ -89,51 +88,40 @@ def music_config():
             'The Apple Music storefront must be a two-letter country code.'
         )
     default_playlist = parse_playlist_id(parsed.get('default_playlist'))
-    providers = parsed.get('providers') or []
-    if not isinstance(providers, list):
-        raise MusicError('Music providers must be a JSON array.')
-    providers = [item for item in providers[:12] if isinstance(item, dict)]
+    try:
+        entries = registry(
+            CONFIG,
+            {'apple-music': native('Apple Music', 'catalogue')},
+            packages=(
+                'playback',
+                'download.track',
+                'download.album',
+                'open.track',
+                'open.album',
+            ),
+        )
+    except ProviderError as error:
+        raise MusicError(str(error)) from None
+    apple = entries.pop('apple-music', None)
+    providers = list(entries.values())
     for provider in providers:
-        if 'command' in provider or 'plugin' in provider:
-            try:
-                provider.update(
-                    configured_providers({'providers': [provider]}, CONFIG)[0]
-                )
-            except ProviderError as error:
-                raise MusicError('A Music command provider is invalid.') from error
-        timeout = provider.get('timeout', 24)
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not 1 <= timeout <= 60
-        ):
+        timeout = provider['settings'].get('timeout', 24)
+        if type(timeout) not in (int, float) or not 1 <= timeout <= 60:
             raise MusicError(
                 'A Music provider timeout must be between 1 and 60 seconds.'
             )
-        download = provider.get('download')
-        if download is None:
-            continue
-        if not isinstance(download, dict) or any(
-            key in download and not isinstance(download[key], str)
-            for key in ('track', 'album')
-        ):
-            raise MusicError(
-                "A Music provider download must contain optional track and album URL templates or 'stream'."
-            )
-        if (
-            any(
-                str(download.get(key) or '').strip() == 'stream'
-                for key in ('track', 'album')
-            )
-            and not provider.get('command')
-            and (not provider.get('search_url') or not provider.get('stream_url'))
-        ):
-            raise MusicError(
-                "Stream downloads require the provider's search_url and stream_url."
-            )
+        provider['timeout'] = timeout
+        for kind in ('track', 'album'):
+            if all(
+                action + '.' + kind in provider['capabilities']
+                for action in ('download', 'open')
+            ):
+                raise MusicError('Choose one download action per item type.')
     _music_config = {
         'storefront': storefront,
-        'catalog_token': str(parsed.get('catalog_token') or '').strip(),
+        'catalog_token': apple['env'].get('CATALOG_TOKEN', '').strip()
+        if apple
+        else None,
         'default_playlist': default_playlist,
         'providers': providers,
     }
@@ -291,9 +279,11 @@ def apple_token():
         if _apple_token and now < _apple_token_expires:
             return _apple_token
         configured = music_config()['catalog_token']
+        if configured is None:
+            raise MusicError('Apple Music catalogue is disabled.')
         if not configured:
             raise MusicError(
-                'Set catalog_token in music.json to browse the Apple Music catalog.'
+                'Set CATALOG_TOKEN for apple-music in providers.json to browse the Apple Music catalog.'
             )
         if configured.lower().startswith(('https://', 'http://')):
             body = request_body(configured).decode('utf-8').strip()
@@ -810,96 +800,26 @@ def album_details(item, include_tracks=True):
     }
 
 
-def value_at_path(value, path):
-    current = value
-    for part in str(path or '').split('.'):
-        if isinstance(current, dict):
-            current = current.get(part)
-        elif isinstance(current, list) and part.isdigit() and int(part) < len(current):
-            current = current[int(part)]
-        else:
-            return None
-    return current
-
-
-def provider_template(provider, template_name, values, require_values=False):
-    template = str(value_at_path(provider, template_name) or '').strip()
-    if not template:
-        return ''
-    substitutions = {
-        'base_url': str(provider.get('base_url') or '').rstrip('/'),
-        **{key: str(value or '') for key, value in values.items()},
-    }
-    placeholders = re.findall(r'\{([^{}]+)\}', template)
-    if any(key not in substitutions for key in placeholders):
-        raise MusicError('A provider URL template has an unknown placeholder.')
-    if require_values and any(not substitutions[key] for key in placeholders):
-        raise MusicError(
-            'This download URL needs metadata that is missing from the selected item.'
-        )
-    for key, value in substitutions.items():
-        encoded = value if key == 'base_url' else urllib.parse.quote(value, safe='')
-        template = template.replace('{' + key + '}', encoded)
-    if re.search(r'\{[^{}]+\}', template):
-        raise MusicError('A provider URL template has an unknown placeholder.')
-    try:
-        parsed = urllib.parse.urlparse(template)
-        _ = parsed.port  # Reject malformed port numbers.
-        valid = (
-            parsed.scheme in ('http', 'https')
-            and parsed.hostname
-            and not re.search(r'\s', template)
-        )
-    except ValueError:
-        valid = False
-    if not valid:
-        raise MusicError('A provider URL must use a valid HTTP or HTTPS address.')
-    return template
-
-
 def download_providers(kind):
     return [
-        provider
-        for provider in music_config()['providers']
-        if str((provider.get('download') or {}).get(kind) or '').strip()
+        p
+        for p in music_config()['providers']
+        if any(
+            action + '.' + kind in p['capabilities'] for action in ('open', 'download')
+        )
     ]
 
 
-def download_provider(kind):
-    return next(iter(download_providers(kind)), None)
-
-
 def download_capabilities():
-    return {kind: download_provider(kind) is not None for kind in ('track', 'album')}
-
-
-def download_url(kind, item):
-    if kind not in ('track', 'album') or not isinstance(item, dict):
-        raise MusicError('Choose a song or album to download.')
-    provider = download_provider(kind)
-    if provider is None:
-        raise MusicError('No download provider is configured for this item.')
-    if provider['download'][kind].strip() == 'stream':
-        raise MusicError(
-            'This provider saves streams instead of opening a download URL.'
-        )
-    title = str(item.get('title') or '').strip()
-    artist = str(item.get('artist') or '').strip()
-    item_id = str(item.get('id') or '').strip()
-    if kind == 'album' and item_id.startswith('name:'):
-        item_id = ''  # Album rows inferred from a song may have a temporary name key.
-    album_id = item.get('albumId') if kind == 'track' else item_id
-    values = {
-        'id': item_id,
-        'track_id': item_id if kind == 'track' else '',
-        'album_id': str(album_id or '').strip(),
-        'title': title,
-        'artist': artist,
-        'album': str(item.get('album') or (title if kind == 'album' else '')).strip(),
-        'isrc': str(item.get('isrc') or '').strip() if kind == 'track' else '',
-        'query': ' '.join(value for value in (artist, title) if value),
+    return {
+        kind: [
+            dict(
+                id=p['id'], name=p['name'], external='open.' + kind in p['capabilities']
+            )
+            for p in download_providers(kind)
+        ]
+        for kind in ('track', 'album')
     }
-    return provider_template(provider, 'download.' + kind, values, require_values=True)
 
 
 def save_stream_track(track, provider, directory):
@@ -917,7 +837,7 @@ def save_stream_track(track, provider, directory):
     check_cancelled()
     progress(detail='Saving ' + title)
     resolved = resolve_track(track, providers=[provider], local_first=False)
-    headers = {**provider_headers(provider), **clean_headers(resolved.get('headers'))}
+    headers = clean_headers(resolved.get('headers'))
     command = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y']
     if not any(name.lower() == 'user-agent' for name in headers):
         command += ['-user_agent', USER_AGENT]
@@ -1055,26 +975,17 @@ def stop_downloads(*_):
         player_ipc.cleanup(path)
 
 
-def save_track_with_fallback(track, providers, directory):
+def save_track(track, provider, directory):
     job = current_job()
     base = job.snapshot()['done'] if job else 0
     # A retried album or a second click reuses songs that are already saved.
     if saved := local_library().files({**track, 'kind': 'music'}):
         progress(done=base + 1)
         return saved[0]['path']
-    last_error = None
-    for provider in providers:
-        check_cancelled()
-        progress(done=base)
-        try:
-            path = save_stream_track(track, provider, directory)
-            progress(done=base + 1)
-            return path
-        except MusicError as error:
-            last_error = error
-    if last_error:
-        raise last_error
-    raise MusicError('No download provider is configured for this item.')
+    check_cancelled()
+    path = save_stream_track(track, provider, directory)
+    progress(done=base + 1)
+    return path
 
 
 def save_stream_download(kind, item, provider):
@@ -1083,11 +994,10 @@ def save_stream_download(kind, item, provider):
     if not shutil.which('ffmpeg'):
         raise MusicError('Install ffmpeg to save music streams.')
     directory = xdg_dir('XDG_MUSIC_DIR', 'Music')
-    providers = provider if isinstance(provider, list) else [provider]
     if kind == 'track':
         progress(total=1, unit='tracks')
         try:
-            path = save_track_with_fallback(item, providers, directory)
+            path = save_track(item, provider, directory)
         except OSError as error:
             raise MusicError('Could not write the music download.') from error
         return {'saved': 1, 'failed': 0, 'path': path}
@@ -1108,8 +1018,12 @@ def save_stream_download(kind, item, provider):
         check_cancelled()
         progress(done=index)
         try:
-            save_track_with_fallback(track, providers, directory)
+            save_track(track, provider, directory)
             saved += 1
+        except SessionRequired:
+            if not saved:
+                raise
+            break
         except (MusicError, OSError) as error:
             if first_failure is None:
                 first_failure = error
@@ -1123,17 +1037,25 @@ def save_stream_download(kind, item, provider):
 
 def open_download(args):
     kind = args.get('kind')
-    provider = download_provider(kind)
+    item = args.get('item')
+    if kind not in ('track', 'album') or not isinstance(item, dict):
+        raise MusicError('Choose a song or album to download.')
+    provider = next(
+        (p for p in download_providers(kind) if p['id'] == args.get('providerId')), None
+    )
     if provider is None:
-        raise MusicError('No download provider is configured for this item.')
-    if provider['download'][kind].strip() == 'stream':
-        providers = [
-            candidate
-            for candidate in download_providers(kind)
-            if candidate['download'][kind].strip() == 'stream'
-        ]
-        return save_stream_download(kind, args.get('item'), providers)
-    url = download_url(kind, args.get('item'))
+        raise MusicError('Choose an available download provider.')
+    if 'download.' + kind in provider['capabilities']:
+        return save_stream_download(kind, item, provider)
+    try:
+        response = invoke(
+            COMMANDS, provider, {'op': 'open', 'kind': kind, 'item': item}
+        )
+    except ProviderError:
+        raise MusicError('Could not resolve the download page.') from None
+    url = safe_url(response.get('url'))
+    if not url:
+        raise MusicError('The download page address is invalid.')
     try:
         subprocess.Popen(
             ['uwsm', 'app', '-t', 'service', '--', *browser_argv('music', url)],
@@ -1147,11 +1069,6 @@ def open_download(args):
     return {'started': True}
 
 
-def provider_headers(provider):
-    return clean_headers(provider.get('headers'))
-
-
-@lru_cache(maxsize=1)
 def lyrics_cache():
     return JsonCache('lyrics')
 
@@ -1240,101 +1157,39 @@ def lookup_lyrics(song, providers):
         raise MusicError(str(error)) from None
 
 
-def provider_results(provider, wanted, query):
-    if provider.get('command'):
-        try:
-            response = COMMANDS.call(
-                provider, {'op': 'search', 'query': query, 'limit': 30}
-            )
-        except ProviderError as error:
-            raise MusicError('A configured music command could not search.') from error
-        results = response.get('results')
-        if not isinstance(results, list):
-            raise MusicError('A music command returned invalid search results.')
-        return [row for row in results[:100] if isinstance(row, dict)]
-    url = provider_template(
-        provider,
-        'search_url',
-        {
-            'query': query,
-            'artist': wanted.get('artist') or '',
-            'title': wanted.get('title') or '',
-            'isrc': wanted.get('isrc') or '',
-            'limit': 30,
-        },
-    )
-    if not url:
-        return []
-    response = request_json(
-        url, provider_headers(provider), timeout=provider.get('timeout', 24)
-    )
-    raw_items = value_at_path(response, provider.get('results_path', 'tracks'))
-    if not isinstance(raw_items, list):
-        return []
-    candidates = []
-    id_field = provider.get('track_id_field', 'trackId')
-    title_field = provider.get('track_title_field', 'title')
-    artist_field = provider.get('track_artist_field', 'artistName')
-    artists_field = provider.get('track_artists_field', 'artistNames')
-    isrc_field = provider.get('track_isrc_field', 'isrc')
-    for raw in raw_items:
-        if not isinstance(raw, dict):
-            continue
-        artists = value_at_path(raw, artists_field)
-        if not artists:
-            artists = value_at_path(raw, 'artists') or value_at_path(raw, 'artistNames')
-        artist = (
-            value_at_path(raw, artist_field)
-            or value_at_path(raw, 'artistName')
-            or value_at_path(raw, 'artist')
+def provider_results(provider, query):
+    try:
+        response = invoke(
+            COMMANDS, provider, {'op': 'search', 'query': query, 'limit': 30}
         )
-        candidate = {
-            'id': value_at_path(raw, id_field) or value_at_path(raw, 'id'),
-            'title': value_at_path(raw, title_field) or value_at_path(raw, 'name'),
-            'artist': artist,
-            'artists': artists if isinstance(artists, list) else [],
-            'artistNames': artists
-            if isinstance(artists, list) and all(isinstance(v, str) for v in artists)
-            else [],
-            'isrc': value_at_path(raw, isrc_field),
-        }
-        if not candidate['artistNames'] and not candidate['artists'] and artist:
-            candidate['artistNames'] = [str(artist)]
-        candidates.append(candidate)
-    return candidates
+    except ProviderError as error:
+        raise MusicError('A configured music provider could not search.') from error
+    results = response.get('results')
+    if not isinstance(results, list):
+        raise MusicError('A music provider returned invalid search results.')
+    return [row for row in results[:100] if isinstance(row, dict)]
 
 
-def provider_stream(provider, candidate, values):
-    headers = provider_headers(provider)
-    if provider.get('command'):
-        try:
-            response = COMMANDS.call(
-                provider,
-                {
-                    'op': 'resolve',
-                    'ref': candidate.get('ref', candidate.get('id')),
-                },
-            )
-        except ProviderError as error:
-            raise MusicError(
-                'A configured music command could not resolve this song.'
-            ) from error
-        url = safe_url(response.get('url'))
-        if not url:
-            raise MusicError('A music command returned an invalid stream URL.')
-        headers.update(clean_headers(response.get('headers')))
-    else:
-        stream_id = safe_stream_id(candidate.get('id'))
-        url = provider_template(
+def provider_stream(provider, candidate):
+    try:
+        response = invoke(
+            COMMANDS,
             provider,
-            'stream_url',
             {
-                **values,
-                'id': stream_id,
-                'track_id': stream_id,
+                'op': 'resolve',
+                'ref': candidate.get('ref', candidate.get('id')),
             },
         )
-    return {'url': url, 'headers': headers}
+    except ProviderError as error:
+        raise MusicError(
+            'A configured music provider could not resolve this song.'
+        ) from error
+    if response.get('unavailable') == 'session_required':
+        raise SessionRequired(f"{provider['name']} requires a playback session.")
+    url = safe_url(response.get('url'))
+    if not url:
+        raise MusicError('A music provider returned an invalid stream URL.')
+    return {'url': url, 'headers': clean_headers(response.get('headers'))}
 
 
 def local_library():
@@ -1345,19 +1200,36 @@ def local_library():
     return library
 
 
-def resolve_track(track, providers=None, local_first=True, deadline=None):
-    if local_first:
+class TrackUnavailable(MusicError):
+    """Every eligible source was tried for this song."""
+
+
+class SessionRequired(TrackUnavailable):
+    """The selected provider needs a session for all tracks."""
+
+
+def resolve_track(track, providers=None, local_first=True, deadline=None, cursor=None):
+    if local_first and not cursor:
         local_files = local_library().files({**track, 'kind': 'music'})
         if local_files:
             return {'url': local_files[0]['path'], 'headers': {}}
-    providers = music_config()['providers'] if providers is None else providers
+    if providers is None:
+        providers = [
+            p for p in music_config()['providers'] if 'playback' in p['capabilities']
+        ]
     if not providers:
-        raise MusicError('No playback providers are configured in music.json.')
+        raise MusicError('No playback providers are configured in providers.json.')
+    if cursor is not None and (
+        type(cursor) is not int or not 0 <= cursor < len(providers)
+    ):
+        raise MusicError('Invalid playback provider position.')
     title = str(track.get('title') or '').strip()
     artist = str(track.get('artist') or '').strip()
     isrc = str(track.get('isrc') or '').strip()
     if not title or not artist:
-        raise MusicError('This song does not have enough information to find a stream.')
+        raise TrackUnavailable(
+            'This song does not have enough information to find a stream.'
+        )
     # Some providers search one field rather than a combined artist/title phrase.
     # A title-only fallback still has to pass the same artist/ISRC match score.
     queries = ([isrc] if isrc else []) + [f'{artist} {title}', title]
@@ -1371,16 +1243,20 @@ def resolve_track(track, providers=None, local_first=True, deadline=None):
             raise MusicError('The playback providers took too long to answer.')
         return provider | dict(timeout=min(provider.get('timeout', 24), remaining))
 
-    for provider in providers:
+    for index in range(cursor or 0, len(providers)):
         check_cancelled()
-        if not provider.get('command') and (
-            not provider.get('search_url') or not provider.get('stream_url')
+        # Continue in a fresh worker request before the shell's request timeout.
+        if (
+            cursor is not None
+            and index > cursor
+            and deadline is not None
+            and deadline - time.monotonic() < 1
         ):
-            continue
+            return {'nextProvider': index}
+        provider = providers[index]
         for query in queries:
-            provider = bounded(provider)
             try:
-                candidates = provider_results(provider, track, query)
+                candidates = provider_results(bounded(provider), query)
             except MusicError:
                 provider_errors += 1
                 break
@@ -1390,32 +1266,32 @@ def resolve_track(track, providers=None, local_first=True, deadline=None):
             if not ranked or score_candidate(track, ranked[0]) < 120:
                 continue
             try:
-                return provider_stream(
-                    provider,
-                    ranked[0],
-                    {
-                        'query': query,
-                        'artist': artist,
-                        'title': title,
-                        'isrc': isrc,
-                    },
-                )
+                result = provider_stream(bounded(provider), ranked[0])
+                if cursor is not None:
+                    result['nextProvider'] = (
+                        index + 1 if index + 1 < len(providers) else 0
+                    )
+                return result
+            except SessionRequired:
+                if len(providers) == 1:
+                    raise
+                provider_errors += 1
+                break
             except MusicError:
                 provider_errors += 1
                 break
     if provider_errors:
-        raise MusicError(
+        raise TrackUnavailable(
             'The configured playback providers could not resolve this song.'
         )
-    raise MusicError(
+    raise TrackUnavailable(
         'No configured playback provider found a confident match for this song.'
     )
 
 
 player_ipc = MpvIpc('music')
 MPRIS = MprisService()
-# With one more command call (25 s) and its resolve, this stays below the QML
-# request timeout (90 s), so a late answer never strands a stream ticket.
+# Bound each request independently of the number of registered providers.
 PLAY_RESOLVE_SECONDS = 35
 
 
@@ -1457,19 +1333,28 @@ def start_player(args):
         ipc_path = player_socket()
         resolved = {'url': str(path) if path else STREAMS.url(track), 'headers': {}}
     else:
-        resolved = (
-            {'url': track['localPath'], 'headers': {}}
-            if track.get('source') == 'local'
+        if (
+            track.get('source') == 'local'
             and Path(track.get('localPath', '')).is_file()
-            else resolve_track(track, deadline=time.monotonic() + PLAY_RESOLVE_SECONDS)
-        )
+        ):
+            resolved = {'url': track['localPath'], 'headers': {}}
+        else:
+            try:
+                resolved = resolve_track(
+                    track,
+                    deadline=time.monotonic() + PLAY_RESOLVE_SECONDS,
+                    cursor=args.get('providerIndex', 0),
+                )
+            except TrackUnavailable as error:
+                return {'unavailable': str(error)}
+            if 'url' not in resolved:
+                return resolved
         ipc_path = player_socket()
     stream_url = resolved['url']
     if track.get('source') == 'nextcloud':
         STREAMS.bind(ipc_path, stream_url)
-    elif track.get('source') not in ('music-local', 'local') and urllib.parse.urlsplit(
-        stream_url
-    ).scheme in ('https', 'http'):
+    # A missing local copy may have resolved to a private provider stream.
+    elif urllib.parse.urlsplit(stream_url).scheme in ('https', 'http'):
         stream_url = STREAMS.provider_url(
             stream_url,
             {'User-Agent': USER_AGENT, **clean_headers(resolved.get('headers'))},
@@ -1495,7 +1380,10 @@ def start_player(args):
         command.append(f'--volume={min(100, max(0, round(volume)))}')
     user_agent = USER_AGENT
     command.extend(('--user-agent=' + user_agent, '--', stream_url))
-    return {'command': command, 'ipcPath': ipc_path}
+    result = {'command': command, 'ipcPath': ipc_path}
+    if 'nextProvider' in resolved:
+        result['nextProvider'] = resolved['nextProvider']
+    return result
 
 
 def player_state(args):

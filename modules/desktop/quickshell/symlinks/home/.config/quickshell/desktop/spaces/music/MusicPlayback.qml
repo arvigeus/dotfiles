@@ -70,14 +70,12 @@ Item {
         }
     }
 
+    function hasUnplayedNext() {
+        return shuffleEnabled ? shuffleHistory.length < queueSongs.length : currentTrackIndex + 1 < queueSongs.length;
+    }
+
     function canGoNext() {
-        if (!currentTrack || currentTrackIndex < 0 || !queueSongs.length)
-            return false;
-        if (shuffleEnabled) {
-            const unplayed = queueSongs.some((track, index) => index !== currentTrackIndex && !shuffleHistory.includes(index));
-            return unplayed || (repeatAllEnabled && queueSongs.length > 0);
-        }
-        return currentTrackIndex + 1 < queueSongs.length || (repeatAllEnabled && queueSongs.length > 0);
+        return !!currentTrack && currentTrackIndex >= 0 && queueSongs.length > 0 && (repeatAllEnabled || hasUnplayedNext());
     }
 
     function canGoPrevious() {
@@ -227,10 +225,10 @@ Item {
         playHistory = [];
         queueSongs = songs.slice();
         shuffleHistory = [index];
-        playTrackAt(index);
+        playTrackAt(index, true);
     }
 
-    function playTrackAt(index, fromHistory) {
+    function playTrackAt(index, fromHistory, providerIndex = 0) {
         if (!queueSongs.length || index < 0 || index >= queueSongs.length)
             return;
         const track = queueSongs[index];
@@ -254,7 +252,8 @@ Item {
         currentTrack = track;
         currentTrackKey = recordKey(track);
         currentTrackIndex = index;
-        artworkUrl = "";
+        if (!providerIndex)
+            artworkUrl = "";
         position = 0;
         duration = Number(track.duration) || 0;
         playerPaused = false;
@@ -264,6 +263,7 @@ Item {
         syncMprisState();
         service.request("play", {
             track: track,
+            providerIndex: providerIndex,
             volume: volume
         }, (result, failure) => {
             if (generation !== root.playGeneration) {
@@ -271,6 +271,14 @@ Item {
                     service.request("player-cleanup", {
                         ipcPath: result.ipcPath
                     }, () => {});
+                return;
+            }
+            if (result?.unavailable) {
+                skipUnavailable(result.unavailable);
+                return;
+            }
+            if (!failure && !result?.command && result?.nextProvider > providerIndex) {
+                playTrackAt(index, true, result.nextProvider);
                 return;
             }
             if (failure || !result || !Array.isArray(result.command)) {
@@ -282,7 +290,8 @@ Item {
                 return;
             }
             const process = playerComponent.createObject(root, {
-                playerCommand: result.command
+                playerCommand: result.command,
+                nextProvider: result.nextProvider ?? -1
             });
             if (!process) {
                 preparing = false;
@@ -303,11 +312,25 @@ Item {
         });
     }
 
+    function skipUnavailable(message) {
+        // Failed songs never wrap, even with Repeat All enabled.
+        if (hasUnplayedNext()) {
+            playNext(true);
+            return;
+        }
+        preparing = false;
+        playerPaused = true;
+        playFailed = true;
+        playMessage = message;
+        syncMprisState();
+    }
+
     // code is null when the player never started.
     function playerExited(process, code) {
         if (playerProcess !== process)
             return;
         const completedTrack = currentTrack;
+        const nextProvider = process.nextProvider;
         const socketPath = ipcPath;
         playerProcess = null;
         ipcPath = "";
@@ -319,9 +342,15 @@ Item {
         playerPaused = true;
         playFailed = false;
         position = 0;
+        if (code !== null && code !== 0 && nextProvider >= 0) {
+            if (nextProvider > 0)
+                playTrackAt(currentTrackIndex, true, nextProvider);
+            else
+                skipUnavailable("None of the playback providers could play this song.");
+            return;
+        }
         if (code === 0 && completedTrack && queueSongs.length > 0) {
-            const hasUnplayedNext = shuffleEnabled ? shuffleHistory.length < queueSongs.length : currentTrackIndex + 1 < queueSongs.length;
-            if (repeatAllEnabled || hasUnplayedNext) {
+            if (canGoNext()) {
                 playNext(true);
                 return;
             }
@@ -465,6 +494,7 @@ Item {
         Process {
             id: streamPlayer
             property var playerCommand: []
+            property int nextProvider: -1
             command: playerCommand
             running: true
             onExited: (code, status) => root.playerExited(streamPlayer, code)

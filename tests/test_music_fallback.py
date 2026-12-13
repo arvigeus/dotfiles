@@ -58,22 +58,48 @@ print(json.dumps({'success':True,**result}))
             'name': 'Backup',
             'command': [sys.executable, str(self.script)],
             'env': {},
-            'download': {'track': 'stream', 'album': 'stream'},
+            'id': 'backup',
+            'capabilities': ['playback', 'download.track', 'download.album'],
         }
-        self.primary = {
-            'search_url': 'https://example.test/search?q={query}',
-            'stream_url': 'https://example.test/audio/{id}',
-            'download': {'track': 'stream', 'album': 'stream'},
-        }
+        self.primary = dict(
+            self.backup,
+            id='primary',
+            name='Primary',
+            env={'URL': 'https://example.test/audio/42'},
+        )
 
-    def test_failed_http_search_falls_back_to_real_command_and_preserves_headers(self):
-        with patch.object(
-            music, 'request_json', side_effect=music.MusicError('Endpoint unavailable')
-        ) as request:
-            result = music.resolve_track(
-                self.song, [self.primary, self.backup], local_first=False
+    def test_playback_continuation_ignores_download_only_and_does_not_revisit_sources(
+        self,
+    ):
+        only = dict(self.primary, capabilities=['download.track'])
+        sources = [only, self.primary, self.backup]
+        with (
+            patch.object(music, 'music_config', return_value={'providers': sources}),
+            patch.object(
+                music, 'provider_results', wraps=music.provider_results
+            ) as search,
+        ):
+            first = music.resolve_track(self.song, cursor=0)
+            self.assertEqual(first['nextProvider'], 1)
+            second = music.resolve_track(self.song, cursor=first['nextProvider'])
+            self.assertEqual(second['nextProvider'], 0)
+            self.assertEqual(
+                [call.args[0]['id'] for call in search.call_args_list],
+                ['primary', 'backup'],
             )
-        self.assertEqual(request.call_count, 1)
+            with self.assertRaises(music.MusicError):
+                music.resolve_track(self.song, cursor=-1)
+            self.primary['env']['ARTIST'] = 'No match'
+            self.backup['env']['ARTIST'] = 'No match'
+            response = music.start_player(dict(track=self.song))
+            self.assertIn('unavailable', response)
+            self.assertNotIn('command', response)
+
+    def test_failed_search_falls_back_for_playback(self):
+        self.primary['command'] = ['/missing/provider']
+        result = music.resolve_track(
+            self.song, [self.primary, self.backup], local_first=False
+        )
         self.assertEqual(
             result,
             {
@@ -82,29 +108,32 @@ print(json.dumps({'success':True,**result}))
             },
         )
 
+    def test_missing_session_falls_back_only_for_playback(self):
+        def invoke(runner, provider, request):
+            if request['op'] == 'search':
+                return {'results': [self.song]}
+            if provider == self.primary:
+                return {'unavailable': 'session_required'}
+            return {'url': 'https://example.test/audio'}
+
+        with patch.object(music, 'invoke', side_effect=invoke):
+            result = music.resolve_track(
+                self.song, [self.primary, self.backup], local_first=False
+            )
+            self.assertEqual(result['url'], 'https://example.test/audio')
+            with self.assertRaisesRegex(music.TrackUnavailable, 'Primary requires'):
+                music.resolve_track(self.song, [self.primary], local_first=False)
+
     def test_command_matching_rejects_another_artist(self):
         self.backup['env']['ARTIST'] = 'Different Artist'
         with self.assertRaisesRegex(music.MusicError, 'confident match'):
             music.resolve_track(self.song, [self.backup], local_first=False)
 
-    def test_timed_out_command_falls_back_to_http_without_exposing_details(self):
+    def test_timed_out_command_falls_back_without_exposing_details(self):
         self.backup['env']['WAIT'] = '1'
-        with patch.object(
-            music,
-            'request_json',
-            return_value={
-                'tracks': [
-                    {
-                        'trackId': '42',
-                        'title': self.song['title'],
-                        'artistName': self.song['artist'],
-                    },
-                ]
-            },
-        ):
-            result = music.resolve_track(
-                self.song, [self.backup, self.primary], local_first=False
-            )
+        result = music.resolve_track(
+            self.song, [self.backup, self.primary], local_first=False
+        )
         self.assertEqual(result['url'], 'https://example.test/audio/42')
         self.assertEqual(self.runner._processes, set())
 
@@ -115,30 +144,28 @@ print(json.dumps({'success':True,**result}))
         plugin.mkdir(parents=True)
         (plugin / 'manifest.json').write_text(
             json.dumps(
-                {
-                    'api_version': 1,
-                    'command': [sys.executable, '{plugin_dir}/provider.py'],
-                }
+                dict(
+                    id='example',
+                    name='Example',
+                    api_version=1,
+                    command=[sys.executable, '{plugin_dir}/provider.py'],
+                    capabilities=['playback', 'download.track', 'download.album'],
+                )
             )
         )
-        (self.root / 'music.json').write_text(
+        config = self.root / 'providers.json'
+        config.touch(mode=0o600)
+        config.write_text(
             json.dumps(
-                {
-                    'providers': [
-                        self.primary | {'timeout': 8},
-                        {
-                            'name': 'Backup',
-                            'plugin': 'providers/example',
-                            'download': {'track': 'stream'},
-                        },
-                    ]
-                }
+                dict(providers=[dict(id='example', capabilities=['download.track'])])
             )
         )
         providers = music.music_config()['providers']
-        self.assertEqual(providers[1]['command'][1], str(plugin / 'provider.py'))
+        self.assertEqual(providers[0]['command'][1], str(plugin / 'provider.py'))
         self.assertEqual(music.download_providers('track'), providers)
-        self.assertEqual(music.download_providers('album'), providers[:1])
+        self.assertEqual(music.download_providers('album'), [])
+        with self.assertRaisesRegex(music.MusicError, 'No playback'):
+            music.resolve_track(self.song, local_first=False)
 
     def test_file_write_errors_and_cancellation_do_not_try_another_source(self):
         for error in (OSError('Disk unavailable'), Cancelled('Cancelled')):
@@ -147,12 +174,33 @@ print(json.dumps({'success':True,**result}))
                 patch.object(music, 'save_stream_track', side_effect=error) as save,
             ):
                 with self.assertRaises(type(error)):
-                    music.save_track_with_fallback(
-                        self.song, [self.primary, self.backup], self.root
-                    )
+                    music.save_track(self.song, self.primary, self.root)
                 self.assertEqual(save.call_count, 1)
 
-    def test_album_retries_only_the_failed_song_and_preserves_provider_order(self):
+    def test_album_stops_on_missing_session_and_keeps_completed_tracks(self):
+        album = {'id': 'album'}
+        with (
+            patch.object(music, 'album_details', return_value={'album': album}),
+            patch.object(music, 'tracks_for_album', return_value=[self.song] * 3),
+            patch.object(music, 'xdg_dir', return_value=self.root),
+            patch.object(
+                music,
+                'save_track',
+                side_effect=[
+                    music.SessionRequired(),
+                    'first.flac',
+                    music.SessionRequired(),
+                ],
+            ) as save,
+        ):
+            with self.assertRaises(music.SessionRequired):
+                music.save_stream_download('album', album, self.primary)
+            self.assertEqual(save.call_count, 1)
+            result = music.save_stream_download('album', album, self.primary)
+            self.assertEqual((result['saved'], result['failed']), (1, 2))
+            self.assertEqual(save.call_count, 3)
+
+    def test_album_never_retries_on_another_provider(self):
         tracks = [self.song | {'id': '1'}, self.song | {'id': '2'}]
         with (
             patch.object(
@@ -170,21 +218,18 @@ print(json.dumps({'success':True,**result}))
             ) as save,
             patch.dict(os.environ, {'XDG_MUSIC_DIR': str(self.root / 'Music')}),
         ):
-            result = music.save_stream_download(
-                'album', {'id': 'album'}, [self.primary, self.backup]
-            )
-        self.assertEqual((result['saved'], result['failed']), (2, 0))
+            result = music.save_stream_download('album', {'id': 'album'}, self.primary)
+        self.assertEqual((result['saved'], result['failed']), (1, 1))
         self.assertEqual(
             [(call.args[0]['id'], call.args[1]) for call in save.call_args_list],
             [
                 ('1', self.primary),
                 ('2', self.primary),
-                ('2', self.backup),
             ],
         )
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
-    def test_unreadable_primary_audio_falls_back_and_publishes_one_tagged_file(self):
+    def test_user_retries_unreadable_audio_with_a_second_provider(self):
         source = self.root / 'source.wav'
         with wave.open(str(source), 'wb') as audio:
             audio.setnchannels(1)
@@ -230,9 +275,7 @@ print(json.dumps({'success':True,**result}))
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         base = f'http://127.0.0.1:{server.server_port}'
-        self.primary.update(
-            search_url=base + '/search?q={query}', stream_url=base + '/{id}'
-        )
+        self.primary['env']['URL'] = base + '/bad.wav'
         self.backup['env']['URL'] = base + '/source.wav'
         destination = self.root / 'Music'
         with (
@@ -243,7 +286,14 @@ print(json.dumps({'success':True,**result}))
             ),
             patch.dict(os.environ, {'XDG_MUSIC_DIR': str(destination)}),
         ):
-            result = music.open_download({'kind': 'track', 'item': self.song})
+            with self.assertRaises(music.MusicError):
+                music.open_download(
+                    dict(kind='track', item=self.song, providerId='primary')
+                )
+            self.assertFalse(list(destination.glob('*.mka')))
+            result = music.open_download(
+                dict(kind='track', item=self.song, providerId='backup')
+            )
         self.assertEqual(result['saved'], 1)
         self.assertEqual(list(destination.glob('.music-*')), [])
         self.assertEqual(len(list(destination.glob('*.flac'))), 1)

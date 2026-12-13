@@ -44,7 +44,7 @@ from spaces.movies.records import (
 )
 
 from spaces.movies.paths import DATA, ROOT, ConfigError, media_config
-from spaces.pictures.command_provider import CommandRunner
+from integrations.command import CommandRunner
 
 TMDB = 'https://api.themoviedb.org/3'
 OMDB = 'https://www.omdbapi.com/'
@@ -222,7 +222,7 @@ def anilist(query, variables=None):
 def template_url(template, title, season=None, episode=None):
     if not template.strip():
         raise MediaError(
-            'Add a playback provider to media.json or save a custom URL for this title.'
+            'Add a playback provider to providers.json or save a custom URL for this title.'
         )
     url = template.strip()
     if '{' not in url:
@@ -415,7 +415,7 @@ class Backend:
                 raise MediaError('OMDb request limit reached. Try again later.')
             if 'key' in message:
                 raise MediaError(
-                    'OMDb rejected the API key. Check omdb_key in media.json.'
+                    'OMDb rejected the API key. Check env.API_KEY for omdb in providers.json.'
                 )
             raise MediaError('OMDb could not complete this request.')
         return result
@@ -596,7 +596,7 @@ class Backend:
                 and not self.config().get('tmdb_key')
             ):
                 raise MediaError(
-                    'OMDb supports title search, but discovery requires a TMDB key. Search for a title or add tmdb_key to media.json.'
+                    'OMDb supports title search, but discovery requires a TMDB key. Search for a title or configure tmdb in providers.json.'
                 )
             raise MediaError('No catalogue provider is available. ' + ' '.join(errors))
         items = [t for t in items if t['kind'] == kind]
@@ -942,7 +942,7 @@ class Backend:
     def tmdb_collections(self, title):
         if not self.config().get('tmdb_key'):
             raise MediaError(
-                'Add tmdb_key to media.json to load collections and recommendations.'
+                'Configure tmdb in providers.json to load collections and recommendations.'
             )
         title = self.identity(title)
         kind = title['kind']
@@ -1384,7 +1384,7 @@ class Backend:
         key = self.config().get('watchmode_key')
         if not key:
             raise MediaError(
-                'Add watchmode_key to media.json to load watch-provider links.'
+                'Configure watchmode in providers.json to load watch-provider links.'
             )
         if not t.get('imdbId'):
             t = self.details(r)
@@ -1663,7 +1663,7 @@ class Backend:
             sources = self.config().get('anime_sources', [])
             index = r.get('provider', 0)
             if not isinstance(index, int) or index < 0 or index >= len(sources):
-                raise MediaError('Choose an available anime source in media.json.')
+                raise MediaError('Choose an available anime source in providers.json.')
             source = sources[index]
             web = source['strategy'] == 'web'
             player = None if web else self.player(mpv=True)
@@ -1674,7 +1674,7 @@ class Backend:
                     r.get('episode') or 1,
                     source.get('audio_mode', 'sub'),
                     runner=self.anime_commands,
-                    config_path=self.config_path,
+                    config_path=self.config_path.with_name('providers.json'),
                 )
             except anime_sources.SourceError as error:
                 raise MediaError(str(error)) from None

@@ -3005,6 +3005,10 @@
                 "target": "home/.config/quickshell/desktop/integrations/ARCHITECTURE.md"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/integrations/command.py",
+                "target": "home/.config/quickshell/desktop/integrations/command.py"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/integrations/nextcloud.example.json",
                 "target": "home/.config/quickshell/desktop/integrations/nextcloud.example.json"
             },
@@ -3015,6 +3019,10 @@
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/integrations/private.py",
                 "target": "home/.config/quickshell/desktop/integrations/private.py"
+            },
+            {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/integrations/providers.py",
+                "target": "home/.config/quickshell/desktop/integrations/providers.py"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/integrations/subsonic.py",
@@ -3191,6 +3199,10 @@
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/games/store_metadata.py",
                 "target": "home/.config/quickshell/desktop/spaces/games/store_metadata.py"
+            },
+            {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/games/store_providers.py",
+                "target": "home/.config/quickshell/desktop/spaces/games/store_providers.py"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/games/stores/epicgames.svg",
@@ -3613,20 +3625,12 @@
                 "target": "home/.config/quickshell/desktop/spaces/pictures/backend.py"
             },
             {
-                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/pictures/command_provider.py",
-                "target": "home/.config/quickshell/desktop/spaces/pictures/command_provider.py"
-            },
-            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/pictures/mpv.py",
                 "target": "home/.config/quickshell/desktop/spaces/pictures/mpv.py"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/pictures/pictures.example.json",
                 "target": "home/.config/quickshell/desktop/spaces/pictures/pictures.example.json"
-            },
-            {
-                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/pictures/provider_plugins.py",
-                "target": "home/.config/quickshell/desktop/spaces/pictures/provider_plugins.py"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/pictures/providers.py",

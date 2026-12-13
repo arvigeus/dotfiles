@@ -45,20 +45,7 @@ Item {
     property string providerId: "wallhaven"
     property bool providerCatalogReady: false
     property var wallpaperEngineTagOptions: null
-    property var providerOptions: [
-        {
-            id: "wallhaven",
-            name: "Wallhaven",
-            random: true,
-            search: true
-        },
-        {
-            id: "bing",
-            name: "Bing Daily",
-            random: true,
-            search: true
-        }
-    ]
+    property var providerOptions: []
     property string error: ""
     property var deliverNotification: (title, body) => Quickshell.execDetached(["notify-send", "--app-name=Pictures", "--", title, String(body).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")])
     // Ordered mutations can queue behind an Apply; never report them failed early.
@@ -219,24 +206,36 @@ Item {
         browse(false);
     }
     function loadProviders(initial) {
+        const generation = ++browseGeneration;
+        loading = true;
         service.request("providers", {}, (result, failure) => {
-            if (failure || !result || !Array.isArray(result.providers)) {
-                if (initial) {
-                    loading = false;
-                    error = failure || "Could not load wallpaper providers.";
-                }
+            if (generation !== browseGeneration)
+                return;
+            const options = Array.isArray(result?.providers) ? result.providers : [];
+            providerOptions = options;
+            providerCatalogReady = !failure && options.length > 0;
+            if (!providerCatalogReady) {
+                updateCatalogue([], false);
+                selected = ({});
+                page = 0;
+                loading = false;
+                error = failure || (Array.isArray(result?.providers) ? "No wallpaper providers are enabled in providers.json." : "Could not load wallpaper providers.");
                 return;
             }
-            providerOptions = result.providers;
-            providerCatalogReady = true;
-            if (initial) {
-                providerId = providerDescriptor(savedProvider) ? savedProvider : (providerDescriptor(result.currentProvider) ? result.currentProvider : "wallhaven");
-                filters = Object.assign({}, providerDescriptor(providerId).defaultFilters || {}, providerFilters[providerId] || {});
+            const preferred = initial ? savedProvider : providerId;
+            const descriptor = providerDescriptor(preferred) || providerDescriptor(result.currentProvider) || options[0];
+            if (initial || descriptor.id !== providerId) {
+                if (!initial) {
+                    updateCatalogue([], false);
+                    selected = ({});
+                    page = 0;
+                }
+                providerId = descriptor.id;
+                filters = Object.assign({}, descriptor.defaultFilters || {}, providerFilters[providerId] || {});
                 syncFilterControls();
             }
-            providerChoice.currentIndex = Math.max(0, providerIndex(providerId));
-            if (initial)
-                browse(false);
+            providerChoice.currentIndex = providerIndex(providerId);
+            browse(false);
         });
     }
 
@@ -296,6 +295,8 @@ Item {
     }
 
     function browse(append) {
+        if (!providerCatalogReady)
+            return;
         if (!active) {
             needsBrowse = true;
             loading = false;
@@ -825,7 +826,6 @@ Item {
             onClicked: {
                 root.loadProviders(false);
                 root.loadFavoriteIds();
-                root.browse(false);
             }
         }
         MovieIconButton {

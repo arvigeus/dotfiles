@@ -48,6 +48,31 @@ class MediaTests(unittest.TestCase):
         self.movie = dict(id='tt123', imdbId='tt123', kind='movie', title='Movie')
 
     def configure(self, value):
+        value = dict(value)
+        entries = []
+        for name in ('tmdb', 'omdb', 'mdblist', 'watchmode'):
+            if name + '_key' in value:
+                entries.append(
+                    dict(id=name, env=dict(API_KEY=value.pop(name + '_key')))
+                )
+        if 'mal_client_id' in value:
+            entries.append(
+                dict(id='mal', env=dict(CLIENT_ID=value.pop('mal_client_id')))
+            )
+        for field, adapter in [('providers', 'playback'), ('anime_sources', 'anime')]:
+            for i, settings in enumerate(value.pop(field, [])):
+                settings = dict(settings) if isinstance(settings, dict) else {}
+                entries.append(
+                    dict(
+                        id=f'{adapter}-{i}',
+                        name=settings.pop('name', 'Fixture'),
+                        adapter=adapter,
+                        settings=settings,
+                    )
+                )
+        config = self.backend.config_path.with_name('providers.json')
+        config.touch(mode=0o600)
+        config.write_text(json.dumps(dict(providers=entries)))
         self.backend.config_path.write_text(json.dumps(value))
         self.backend.config_path.chmod(0o600)
 
@@ -1006,9 +1031,9 @@ class MediaTests(unittest.TestCase):
             ],
         }
         self.configure({'anime_sources': [provider]})
-        private_config = private_dir / 'media.json'
-        self.backend.config_path.replace(private_config)
-        self.backend.config_path.symlink_to(private_config)
+        private_config = private_dir / 'providers.json'
+        self.backend.config_path.with_name('providers.json').replace(private_config)
+        self.backend.config_path.with_name('providers.json').symlink_to(private_config)
         self.assertEqual(
             self.backend.init({'kind': 'tv'})['animeProviders'], ['Fixture (Dub)']
         )
@@ -1807,19 +1832,20 @@ class MediaTests(unittest.TestCase):
         path.write_text(json.dumps({'region': 'GB'}))
         path.chmod(0o644)
         self.assertEqual(self.backend.config()['region'], 'GB')
-        for secret in (
-            {'tmdb_key': 'k'},
-            {'player': ['mpv']},
-            {'anime_sources': [{'strategy': 'command', 'command': ['provider']}]},
-            {'anime_sources': [{'strategy': 'web', 'command': ['provider']}]},
-            {'opensubtitles': {'password': 'p'}},
-        ):
-            path.write_text(json.dumps(secret))
-            with self.assertRaisesRegex(m.MediaError, 'mode 0600'):
-                self.backend.config()
+        path.write_text(json.dumps({'player': ['mpv']}))
+        with self.assertRaisesRegex(m.MediaError, 'mode 0600'):
+            self.backend.config()
+        path.write_text('{}')
+        path = path.with_name('providers.json')
+        path.write_text(json.dumps(dict(providers=[])))
+        path.chmod(0o644)
+        with self.assertRaisesRegex(m.MediaError, 'mode 0600'):
+            self.backend.config()
         # A private checkout may provide the file as a link; its target is checked.
         private = path.parent / 'private-media.json'
-        private.write_text(json.dumps({'tmdb_key': 'k'}))
+        private.write_text(
+            json.dumps(dict(providers=[dict(id='tmdb', env=dict(API_KEY='k'))]))
+        )
         private.chmod(0o600)
         path.unlink()
         path.symlink_to(private)
@@ -1830,6 +1856,7 @@ class MediaTests(unittest.TestCase):
             self.backend.config()
         path.unlink()
         path.write_text('{')
+        path.chmod(0o600)
         with self.assertRaisesRegex(m.MediaError, 'JSON syntax'):
             self.backend.config()
 

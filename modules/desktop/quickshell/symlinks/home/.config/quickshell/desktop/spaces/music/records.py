@@ -59,13 +59,6 @@ def safe_playlist_id(value):
     return value
 
 
-def safe_stream_id(value):
-    value = str(value or '').strip()
-    if not value or len(value) > 256 or any(char in value for char in '\r\n\x00'):
-        raise MusicError('The playback provider returned an invalid track ID.')
-    return value
-
-
 def normalized(value):
     value = unicodedata.normalize('NFKD', str(value or ''))
     value = ''.join(char for char in value if not unicodedata.combining(char))
@@ -92,7 +85,7 @@ def raw_artists(item):
     if isinstance(names, list) and names:
         return [str(name).strip() for name in names if str(name).strip()]
     artists = item.get('artists')
-    if isinstance(artists, list):
+    if isinstance(artists, list) and artists:
         return [
             str(artist.get('name') or artist.get('displayName') or '').strip()
             for artist in artists

@@ -87,10 +87,10 @@ for line in sys.stdin:
 
 def setup_invalid_providers(root):
     setup(root)
-    config = root / 'config/quickshell/desktop/spaces/books/books.json'
+    config = root / 'config/quickshell/desktop/spaces/books/providers.json'
     config.parent.mkdir(parents=True, exist_ok=True)
     config.touch(mode=0o600)
-    provider = dict(name='Duplicate', command=['false'])
+    provider = dict(id='invalid ID')
     config.write_text(json.dumps(dict(providers=[provider, provider])))
 
 

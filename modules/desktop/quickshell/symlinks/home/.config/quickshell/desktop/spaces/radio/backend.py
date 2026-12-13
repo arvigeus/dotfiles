@@ -13,9 +13,9 @@ import tempfile
 import threading
 import time
 import uuid
-from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from integrations.providers import registry, native, require, ProviderError
 from spaces.radio import api
 from spaces.radio.storage import atomic_json, read_json, http_url
 from spaces.radio.favorites import FavoritesStore, configured
@@ -176,21 +176,36 @@ class RadioBackend:
     def save_favorites(self, args):
         return FavoritesStore(self.data).save(args.get('favorites'))
 
+    def source(self, capability):
+        try:
+            sources = registry(
+                self.config,
+                {
+                    'radio-browser': native(
+                        'Radio Browser', 'stations', 'resolve', implementation=api
+                    )
+                },
+            )
+            return require(sources, capability)
+        except ProviderError as error:
+            raise api.RadioError(str(error)) from None
+
     def cached(self, op, args):
         key = hashlib.sha256(
             json.dumps([op, args], sort_keys=True).encode()
         ).hexdigest()
         path = self.cache / (key + '.json')
+        source = self.source('stations')
         try:
             if op == 'browse':
-                with api.browse_lock:
-                    result = api.browse(args)
+                with source.browse_lock:
+                    result = source.browse(args)
             else:
                 if op == 'countries':
-                    result = {'items': api.list_countries()}
+                    result = {'items': source.list_countries()}
                 else:
-                    with api.browse_lock:
-                        result = {'items': api.list_genres()}
+                    with source.browse_lock:
+                        result = {'items': source.list_genres()}
             try:
                 with self._cache_lock:
                     atomic_json(path, result)
@@ -235,7 +250,7 @@ class RadioBackend:
             raise api.RadioError('This station has an invalid ID.') from None
         warning = ''
         try:
-            result = api.api_get('/json/url/' + quote(identity, safe=''))
+            result = self.source('resolve').station_url(identity)
             url = http_url(result.get('url')) if isinstance(result, dict) else ''
         except api.RadioError:
             url = http_url(station['url_resolved']) or http_url(station['url'])

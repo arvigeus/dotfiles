@@ -535,6 +535,22 @@ class DiscoveryTests(unittest.TestCase):
                 )
                 self.assertEqual(result[0]['metadata']['rating_scale'], 5)
 
+    def test_disabled_radio_directory_is_not_contacted_by_search_or_filters(self):
+        from spaces.radio import api
+
+        config = self.root / 'config/quickshell/desktop/spaces/radio/providers.json'
+        config.parent.mkdir(parents=True)
+        config.touch(mode=0o600)
+        config.write_text('{"providers":[]}')
+        with patch.object(
+            api, 'api_get', side_effect=AssertionError('disabled directory')
+        ) as request:
+            result = search.search(dict(kind='radio', query='example', online=True))
+            options = search.filter_options(dict(kind='radio', online=True))
+        request.assert_not_called()
+        self.assertIn('stations', result['warning'])
+        self.assertIn('stations', options['warning'])
+
     def test_radio_and_television_filter_the_right_sources(self):
         from test_radio import STATION
         from spaces.radio import api

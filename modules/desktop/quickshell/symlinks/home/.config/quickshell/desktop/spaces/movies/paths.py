@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from integrations import private
+from integrations.providers import native, registry, ProviderError
 
 SPACE = os.environ.get('QUICKSHELL_MEDIA_SPACE', 'movies')
 if SPACE not in ('movies', 'series', 'games', 'books', 'music'):
@@ -20,50 +21,75 @@ class ConfigError(ValueError):
     """media.json cannot be used; the message is meant for the user."""
 
 
-def media_config(path):
-    """media.json as an object, or {} when it is absent.
+SOURCES = {
+    'tmdb': native('TMDB', 'catalogue'),
+    'omdb': native('OMDb', 'metadata'),
+    'mdblist': native('MDBList', 'metadata'),
+    'watchmode': native('Watchmode', 'availability'),
+    'mal': native('MyAnimeList', 'catalogue'),
+    'opensubtitles': native('OpenSubtitles', 'subtitles'),
+}
 
-    It may link into a private checkout; the opened target is checked. API keys,
-    the OpenSubtitles account and executable commands need owner-only
-    access, like the shared integration credentials.
-    """
+
+def media_config(path):
+    """Join space preferences and enabled native service bindings for this worker."""
     try:
         text, info = private.read(path, follow_symlinks=True)
     except FileNotFoundError:
-        return {}
+        config = {}
     except private.UnreadableFile as error:
         raise ConfigError(str(error)) from None
-    try:
-        config = json.loads(text)
-    except ValueError:
-        raise ConfigError('Cannot read media.json. Check its JSON syntax.') from None
-    if not isinstance(config, dict):
-        raise ConfigError('media.json must contain a JSON object.')
-    account = config.get('opensubtitles')
-    anime = config.get('anime_sources')
-    sensitive = (
-        any(config.get(key) for key in (*CREDENTIALS, 'player'))
-        or (
-            isinstance(account, dict)
-            and any(account.get(key) for key in ('api_key', 'password'))
-        )
-        or (
-            isinstance(anime, list)
-            and any(
-                isinstance(source, dict)
-                and (
-                    source.get('strategy') == 'command'
-                    or (source.get('strategy') == 'web' and 'command' in source)
-                )
-                for source in anime
+    else:
+        try:
+            config = json.loads(text)
+        except ValueError:
+            raise ConfigError(
+                'Cannot read media.json. Check its JSON syntax.'
+            ) from None
+        if not isinstance(config, dict):
+            raise ConfigError('media.json must contain a JSON object.')
+        if config.get('player') and not private.owner_only(info):
+            raise ConfigError(
+                'media.json holds a player command: it must be owned by you with mode 0600.'
             )
+        if config.keys() & {
+            *CREDENTIALS,
+            'anime_sources',
+            'providers',
+            'opensubtitles',
+        }:
+            raise ConfigError('Configure media providers in providers.json.')
+    try:
+        entries = registry(
+            Path(path).parent,
+            SOURCES,
+            adapters={'playback': ('playback',), 'anime': ('anime',)},
         )
-    )
-    if sensitive and not private.owner_only(info):
-        raise ConfigError(
-            'media.json holds credentials or an executable command: '
-            'it must be owned by you with mode 0600.'
-        )
+    except ProviderError as error:
+        raise ConfigError(str(error)) from None
+    for key, p in entries.items():
+        env = p['env']
+        if key == 'opensubtitles':
+            config[key] = {
+                **p['settings'],
+                **{
+                    k.lower(): v
+                    for k, v in env.items()
+                    if k in ('API_KEY', 'USERNAME', 'PASSWORD')
+                },
+            }
+        elif key == 'mal':
+            config['mal_client_id'] = env.get('CLIENT_ID', '')
+        elif key in SOURCES:
+            config[key + '_key'] = env.get('API_KEY', '')
+        else:
+            anime = p['adapter'] == 'anime'
+            source = dict(p['settings'], name=p['name'])
+            if anime:
+                source['env'] = env
+            config.setdefault('anime_sources' if anime else 'providers', []).append(
+                source
+            )
     return config
 
 
