@@ -16,7 +16,7 @@ import tempfile
 from types import SimpleNamespace
 
 from reconcile import Files, State, publish_tree, tree_entries
-from reconcile_packages import Inventory, review_removals
+from reconcile_packages import managers, review_removals, scan
 
 RUNTIME_CONFIG = Path('/run/system-configuration.json')
 STATE_ROOT = Path('/var/lib/dotfiles')
@@ -298,13 +298,13 @@ def show_plan(raw, repo, installation, state, uid, gid, home):
     )
     assets = module_from_spec(spec)
     spec.loader.exec_module(assets)
-    missing, candidates = Inventory().status(
-        installation.packages, raw['extra'].get('aur_packages', [])
+    missing, candidates = scan(
+        installation.packages, raw['extra'], dict(managers(pwd.getpwuid(uid)))
     )
     print('Missing packages:', ', '.join(missing) or 'none')
     print('Package removal review (never automatic):')
     for package in candidates:
-        print(f'  {package.name}: {package.desc}')
+        print(f'  {package}')
     with tempfile.TemporaryDirectory() as directory:
         Files(state).sync('assets', assets.system_assets(raw, repo, Path(directory)))
     Files(state).sync('native', tree_entries(installation.target, Path('/'), 0, 0))
@@ -440,9 +440,7 @@ def main():
                 state = State(state_dir)
                 services(installation, raw['extra'], state)
                 if not args.no_package_review:
-                    review_removals(
-                        installation.packages, raw['extra'].get('aur_packages', [])
-                    )
+                    review_removals(installation.packages, raw['extra'], account)
             finally:
                 link.unlink(missing_ok=True)
                 link.symlink_to(args.config.resolve())

@@ -222,40 +222,101 @@ class PackageReconciliationTests(unittest.TestCase):
                 ['repo/app'], ['absent-aur']
             )
         self.assertEqual(missing, ['absent-aur (AUR)'])
-        self.assertEqual([p.name for p in candidates], ['extra', 'orphan'])
+        self.assertEqual([p.name for p in candidates], ['extra'])
 
-    def test_review_never_cascades_and_rechecks_candidates_after_each_choice(self):
-        a, b = self.package('a'), self.package('b')
-        snapshots = iter([([], [a, b]), ([], [a, b]), ([], [])])
+    def test_extras_exclude_declarations_executables_and_other_scopes(self):
+        config = dict(
+            flatpak=dict(packages=[dict(app='org.Example.App')]),
+            cargo_packages=['wanted'],
+            uv_tools=[dict(name='My_Tool')],
+        )
+        cases = [
+            (
+                'Flatpak system',
+                'org.Example.App/x86_64/stable\norg.Other.App/x86_64/beta',
+                'org.Other.App/x86_64/beta',
+            ),
+            ('Cargo', 'wanted v1.0:\n    binary\nextra v2.1:\n    other', 'extra'),
+            ('uv', 'my-tool v1.0\n- binary\nextra v2.0\n- other', 'extra'),
+        ]
+        for manager, output, expected in cases:
+            with self.subTest(manager=manager):
+                self.assertEqual(
+                    [
+                        p.name
+                        for p in reconcile_packages.extras(manager, output, config)
+                    ],
+                    [expected],
+                )
 
-        def inventory():
-            return SimpleNamespace(status=lambda *_: next(snapshots))
+    def test_checklist_starts_kept_and_cancel_discards_changes(self):
+        from unittest.mock import Mock
 
-        calls = []
+        screen = Mock()
+        screen.getmaxyx.return_value = (10, 80)
+        for keys, expected in [
+            ('\n', set()),
+            (' j q', set()),
+            ('  j \n', {'b'}),
+        ]:
+            screen.getch.side_effect = map(ord, keys)
+            self.assertEqual(reconcile_packages.checklist(screen, ['a', 'b']), expected)
 
-        def run(argv, check):
-            calls.append(argv)
-            return SimpleNamespace(returncode=1)
-
-        review = Answers('r')
-        reconcile_packages.review_removals(['wanted'], [], review, inventory, run)
-        self.assertEqual(calls, [['pacman', '-R', '--noconfirm', '--', 'a']])
-        self.assertEqual(len(review.messages), 1)
-
-    def test_missing_declarations_block_every_removal(self):
-        def inventory():
-            return SimpleNamespace(
-                status=lambda *_: (['missing'], [self.package('extra')])
-            )
-
-        with self.assertRaisesRegex(ValueError, 'refusing removals'):
+    def review(self, snapshots, selected, answer='r', terminal=True):
+        with (
+            patch.object(sys.stdin, 'isatty', return_value=terminal),
+            patch.object(sys.stdout, 'isatty', return_value=terminal),
+            patch.object(reconcile_packages, 'scan', side_effect=snapshots),
+            patch.object(
+                reconcile_packages.curses, 'wrapper', return_value=set(selected)
+            ),
+            patch.object(reconcile_packages.Review, 'choose', return_value=answer),
+            patch.object(
+                subprocess, 'run', return_value=SimpleNamespace(returncode=0)
+            ) as run,
+            patch.object(os, 'geteuid', return_value=0),
+        ):
             reconcile_packages.review_removals(
-                [],
-                [],
-                Answers('r'),
-                inventory,
-                lambda *_: self.fail('removal attempted'),
+                ['wanted'], {}, pwd.getpwuid(os.getuid())
             )
+            return [call.args[0] for call in run.call_args_list]
+
+    def test_review_removes_only_confirmed_packages_in_the_right_scope(self):
+        packages = [
+            reconcile_packages.Package(manager, name)
+            for manager, name in [
+                ('pacman/AUR', 'a'),
+                ('pacman/AUR', 'b'),
+                ('pacman/AUR', 'keep'),
+                ('Flatpak system', 'org.Test.App/x86_64/stable'),
+                ('Flatpak user', 'org.Test.App/x86_64/beta'),
+                ('Cargo', 'crate'),
+                ('uv', 'tool'),
+            ]
+        ]
+        calls = self.review([([], packages)] * 2, packages[:2] + packages[3:])
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[0][:3], ['flatpak', 'uninstall', '--system'])
+        self.assertEqual(calls[0][-1], packages[3].name)
+        for command in calls[1:4]:
+            self.assertEqual(
+                command[:4], ['runuser', '-u', pwd.getpwuid(os.getuid()).pw_name, '--']
+            )
+        self.assertIn('--user', calls[1])
+        self.assertEqual(calls[1][-1], packages[4].name)
+        self.assertEqual(calls[2][-4:], ['cargo', 'uninstall', '--', 'crate'])
+        self.assertEqual(calls[3][-5:], ['uv', 'tool', 'uninstall', '--', 'tool'])
+        self.assertEqual(calls[4], ['pacman', '-R', '--noconfirm', '--', 'a', 'b'])
+
+    def test_skipped_cancelled_or_stale_reviews_remove_nothing(self):
+        packages = [reconcile_packages.Package('pacman/AUR', 'extra')]
+        self.assertEqual(self.review([], packages, terminal=False), [])
+        self.assertEqual(self.review([([], packages)], []), [])
+        self.assertEqual(self.review([([], packages)], packages, answer='k'), [])
+        with self.assertRaisesRegex(ValueError, 'refusing removals'):
+            self.review([(['missing'], packages)], packages)
+        with self.assertRaisesRegex(ValueError, 'state changed'):
+            self.review([([], packages), ([], [])], packages)
 
 
 class ServiceReconciliationTests(unittest.TestCase):

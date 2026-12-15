@@ -2,7 +2,7 @@
 
 A Quickshell bar and drawers for apps, workspaces, devices, capture, calendar,
 notifications and system maintenance. **Win+R** opens application search;
-**Win+1 / Shift+Tab** opens Spaces; **Ctrl+Shift+Tab** opens Performance.
+**Win+1** opens Spaces; **Ctrl+Shift+Tab** opens Performance.
 Search by full initials such as `vsc` for Visual Studio Code. **Ctrl+D** favorites
 the selected app.
 The [Steam Controller](../../hardware/peripherals/steam-controller/README.md)
@@ -69,7 +69,8 @@ from Spaces to release it.
 applications open. Quickshell drawers and Spaces can reset. **Reload session**
 closes applications and starts a fresh desktop session.
 Shutdown timers continue with the drawer closed. Temporary sleep/locking pauses
-end on shell reload; manual lock and suspend remain available. Closing the lid can
+survive desktop reloads and clear on session reload, restart or switching to Gaming.
+Manual lock and suspend remain available. Closing the lid can
 still suspend the computer, and the session locks before sleep.
 
 ## Capture

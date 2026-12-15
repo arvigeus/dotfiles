@@ -3,12 +3,14 @@
         "btop",
         "htop",
         "drm-info",
+        "glmark2",
         "lm_sensors",
         "pciutils",
         "psmisc",
         "powertop",
         "stress-ng",
         "libva-utils",
+        "vkmark",
         "vulkan-tools"
     ]
 }

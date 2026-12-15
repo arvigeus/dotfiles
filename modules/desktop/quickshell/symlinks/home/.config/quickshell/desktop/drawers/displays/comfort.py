@@ -48,8 +48,7 @@ def systemctl(*args):
 class Lease:
     """A lock proves liveness; an atomic JSON file describes protected hardware."""
 
-    def __init__(self, kind='desktop-keep-awake'):
-        self.kind = kind
+    def __init__(self):
         self.fd = None
         self.lock = None
         self.path = None
@@ -58,7 +57,7 @@ class Lease:
         if not displays:
             self.close()
             return
-        directory = session_directory(self.kind)
+        directory = session_directory()
         directory.mkdir(parents=True, exist_ok=True)
         if self.fd is None:
             self.fd, name = tempfile.mkstemp(
@@ -77,8 +76,8 @@ class Lease:
             self.fd = None
 
 
-def live_leases(kind='desktop-keep-awake'):
-    directory = session_directory(kind)
+def live_leases():
+    directory = session_directory()
     for path in directory.glob('lease-*.lock'):
         try:
             descriptor = path.open()
@@ -108,10 +107,22 @@ def protected(displays):
     }
 
 
+def pause_path():
+    return session_directory('desktop-session-pauses') / 'state.json'
+
+
+def session_pauses():
+    try:
+        values = json.loads(pause_path().read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(values, dict):
+        raise ValueError('Invalid session pauses.')
+    return values
+
+
 def paused(kind):
-    return any(
-        values.get(kind) is True for values in live_leases('desktop-session-pauses')
-    )
+    return session_pauses().get(kind) is True
 
 
 def idle_action(op):
@@ -143,7 +154,6 @@ def idle_action(op):
 class Controller:
     def __init__(self):
         self.lease = Lease()
-        self.pause_lease = Lease('desktop-session-pauses')
         self.pauses = {}
         self.awake = {}
         self.night_available = False
@@ -151,6 +161,9 @@ class Controller:
         self.error = ''
 
     def tick(self):
+        self.pauses = (
+            session_pauses() if os.environ.get('HYPRLAND_INSTANCE_SIGNATURE') else {}
+        )
         self.night_available = bool(
             os.environ.get('HYPRLAND_INSTANCE_SIGNATURE') and shutil.which('hyprsunset')
         )
@@ -226,17 +239,16 @@ class Controller:
             enabled = request.get('enabled')
             if type(enabled) is not bool:
                 raise ValueError('Invalid session pause switch.')
-            # Publishing a live lease requires a compositor session and never
-            # writes preferences. Released locks make crash leftovers inert.
-            session_directory('desktop-session-pauses')
-            values = dict(self.pauses)
+            values = session_pauses()
             key = 'sleep' if op == 'pause-sleep' else 'locking'
             if enabled:
                 values[key] = True
             else:
                 values.pop(key, None)
-            self.pause_lease.publish(values)
-            self.pauses = values
+            if values:
+                backend.atomic_write(pause_path(), json.dumps(values))
+            else:
+                pause_path().unlink(missing_ok=True)
         elif op != 'status':
             raise ValueError('Unknown display comfort action.')
         self.tick()
@@ -254,8 +266,6 @@ class Controller:
 
     def close(self):
         self.lease.close()
-        self.pause_lease.close()
-        self.pauses = {}
         self.awake = {}
 
 

@@ -157,7 +157,7 @@ class ProfileTests(unittest.TestCase):
             self.mapper.keyboard.presses,
             [
                 (Keys.KEY_LEFTMETA, Keys.KEY_R),
-                (Keys.KEY_LEFTSHIFT, Keys.KEY_TAB),
+                (Keys.KEY_LEFTMETA, Keys.KEY_1),
                 (Keys.KEY_LEFTCTRL, Keys.KEY_LEFTSHIFT, Keys.KEY_TAB),
             ],
         )

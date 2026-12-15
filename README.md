@@ -77,10 +77,12 @@ automatically; local edits and differing files on the first apply get individual
 diff/replace/keep review. Skipped file conflicts return exit status 2. Replaced and
 removed files are backed up under `/var/lib/dotfiles/UID/backups/`.
 
-Extra pacman/AUR packages are offered one at a time, with declared dependencies protected.
-Keep anything you still need and add it to its module. Use
-`./apply.sh --no-package-review` to skip package removals. Non-interactive runs
-keep conflicting files and skip removals.
+At the end of apply, review extra explicit pacman/AUR packages, Cargo crates,
+uv tools and Flatpak apps. **Checked means keep.** Use ↑/↓ and Space to
+uncheck packages, then Enter to review removals and **r** to confirm. Press
+**q** to cancel. Kept extras appear again until you declare them in a module.
+Use `./apply.sh --dry-run` to preview or `./apply.sh --no-package-review` to
+skip the checklist. Non-interactive runs keep conflicting files and skip review.
 
 Files and service enablement previously managed by apply are reconciled when
 removed from the configuration. Untracked files and unrelated services are left

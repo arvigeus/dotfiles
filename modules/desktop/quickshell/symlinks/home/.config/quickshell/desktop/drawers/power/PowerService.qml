@@ -113,7 +113,7 @@ Singleton {
         onExited: {
             if (root.reading && !root.closing) {
                 root.reading = false;
-                root.error = qsTr("Power helper stopped. Refresh to retry.");
+                root.error = qsTr("Power helper stopped. Retrying automatically.");
             }
             root.closing = false;
         }

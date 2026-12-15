@@ -8,7 +8,7 @@
             "action": "mode(C, button(Keys.KEY_LEFTMETA) and button(Keys.KEY_Q), button(Keys.KEY_ESC))"
         },
         "BACK": {
-            "action": "button(Keys.KEY_LEFTSHIFT) and button(Keys.KEY_TAB)"
+            "action": "button(Keys.KEY_LEFTMETA) and button(Keys.KEY_1)"
         },
         "C": {
             "action": "hold(turnoff(), button(Keys.KEY_LEFTMETA) and button(Keys.KEY_R), 1.5)"

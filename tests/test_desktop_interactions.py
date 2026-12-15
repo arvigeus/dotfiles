@@ -465,7 +465,7 @@ ShellRoot {
                     }
                     else if (previewKeys[stage - 21] === "battery") {
                         check(!!find(drawers.contentItem, "batteryPercentage"), "battery controls missing");
-                        check(find(drawers.contentItem, "batteryRefresh"), "battery header missing");
+                        check(!find(drawers.contentItem, "batteryRefresh"), "redundant battery refresh button");
                         check(!find(drawers.currentPage, "batteryPerformance"), "battery retained cross-drawer link");
                     }
                     else if (previewKeys[stage - 21] === "performance") {

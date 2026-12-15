@@ -38,7 +38,6 @@ bind(mainMod .. " + V", hl.dsp.window.float({ action = "toggle" }), "Toggle floa
 bind(mainMod .. " + SHIFT + V", app("human-type --clipboard --delay 0.5"), "Type clipboard text")
 bind(mainMod .. " + R", hl.dsp.global("desktop:launcher"), "Open application search")
 bind(mainMod .. " + 1", hl.dsp.global("desktop:spaces"), "Open Spaces")
-bind("SHIFT + TAB", hl.dsp.global("desktop:spaces"), "Open Spaces")
 bind("CTRL + ALT + DELETE", app(terminal .. " btop"), "Open btop")
 bind(mainMod .. " + SHIFT + P", hl.dsp.global("desktop:performance"), "Open Performance")
 bind("CTRL + SHIFT + TAB", hl.dsp.global("desktop:performance"), "Open Performance")

@@ -34,7 +34,7 @@ with X11 input repair, automatic profile switching and news fetching disabled.
 The fixed profile is a managed system asset. Change it in this module and apply.
 
 The profile emits the desktop's existing keyboard shortcuts through SCC's virtual
-keyboard. Launcher is Super+R, Spaces is Shift+Tab and Performance is
+keyboard. Launcher is Super+R, Spaces is Super+1 and Performance is
 Ctrl+Shift+Tab. Hyprland's global bindings consume these combinations before an
 application receives them. There are no shell-command actions or Hyprland command
 strings in the profile.

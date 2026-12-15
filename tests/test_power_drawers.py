@@ -581,6 +581,7 @@ UPOWER
  FloatingWindow {
   id:window;implicitWidth:480;implicitHeight:1080;visible:true;color:Theme.background
   BatteryDrawer {id:battery;x:16;y:16;width:window.width-32;height:window.height-32;active:true;service:mock;session:utilities;upower:up}
+  Loader {id:performanceHeader;sourceComponent:performance.headerActions;visible:false}
   PerformanceDrawer {id:performance;x:16;y:16;width:window.width-32;height:window.height-32;visible:false;active:false;service:mock;session:utilities;profiles:profiles}
  }
  property var focusedControl:null
@@ -591,6 +592,8 @@ UPOWER
  property int stage:0
  Timer {interval:200;repeat:true;running:true;onTriggered:{try{
   if(stage===0){
+   const monitor=performanceHeader.item;
+   check(monitor.objectName==="performanceMonitor"&&monitor.iconName==="monitor-activity"&&monitor.contentItem.status===Image.Ready,"btop header icon missing");
    const modes=["power-saver","balanced","performance"].map(name=>find(performance,"powerProfile:"+name));
    check(modes[0].x < modes[1].x && modes[1].x < modes[2].x,"power modes are not ordered from savings to performance");
    check(find(battery,"batteryPercentage").text==="76%","battery percentage");

@@ -212,7 +212,7 @@ class StorageTests(unittest.TestCase):
             'Timeout was reached',
             backend.Gio.IOErrorEnum.TIMED_OUT,
         )
-        with self.assertRaisesRegex(backend.StorageError, 'Refresh to check'):
+        with self.assertRaisesRegex(backend.StorageError, 'Check the result'):
             backend.Storage.call(self.storage, B + 'test1', backend.FS, 'Mount')
         self.storage.bus.call_sync.side_effect = backend.GLib.Error(
             'private diagnostic'
@@ -589,6 +589,7 @@ ShellRoot {
  property int stage:0
  Timer {interval:200;repeat:true;running:true;onTriggered:{try{
   const button=header.item.children.find(c=>c.objectName==="disksUsage");
+  if(header.item.children.some(c=>c.objectName==="disksRefresh"))throw new Error("redundant storage refresh button");
   if(stage===0){
    if(button.enabled)throw new Error("missing analyzer enabled");
    mock.state={drives:[],editorAvailable:true,analyzerAvailable:true};
@@ -673,7 +674,7 @@ ShellRoot {
  QtObject {id:owner}
  Component.onCompleted: DisksService.observe(owner,true)
  function check(v,m){if(!v)throw new Error(m);}
- readonly property string stopped:"The storage helper stopped. Refresh to retry."
+ readonly property string stopped:"The storage helper stopped. Storage status will refresh automatically."
  property int stage:0
  Timer {interval:100;repeat:true;running:true;onTriggered:{try{
   if(stage===0){

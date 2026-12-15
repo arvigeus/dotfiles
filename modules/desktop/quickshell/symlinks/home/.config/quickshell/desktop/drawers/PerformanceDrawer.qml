@@ -37,24 +37,14 @@ DrawerPage {
     Component.onCompleted: service.observe(root, active, true)
     Component.onDestruction: service.observe(root, false, true)
     onActiveChanged: service.observe(root, active, true)
-    headerActions: RowLayout {
-        spacing: 4
-        IconButton {
-            objectName: "performanceMonitor"
-            iconName: "list"
-            text: qsTr("Open system monitor")
-            hint: qsTr("Open btop for processes and resource usage")
-            onClicked: {
-                Apps.launch(["xdg-terminal-exec", "btop"]);
-                root.closeRequested();
-            }
-        }
-        IconButton {
-            objectName: "performanceRefresh"
-            iconName: "refresh-cw"
-            text: qsTr("Refresh performance")
-            enabled: !root.service.reading
-            onClicked: root.service.refresh()
+    headerActions: IconButton {
+        objectName: "performanceMonitor"
+        iconName: "monitor-activity"
+        text: qsTr("Open system monitor")
+        hint: qsTr("Open btop for processes and resource usage")
+        onClicked: {
+            Apps.launch(["xdg-terminal-exec", "btop"]);
+            root.closeRequested();
         }
     }
     component Note: ShellText {

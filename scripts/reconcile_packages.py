@@ -1,6 +1,10 @@
-"""Use libalpm's installed dependency graph; pacman owns every transaction."""
+"""Review explicit installations outside the desired package set."""
 
+import curses
+from dataclasses import dataclass
 from pathlib import Path
+import re
+import sys
 import os
 import subprocess
 
@@ -60,68 +64,211 @@ class Inventory:
         for package in self.packages:
             if package.name in protected:
                 continue
-            if package.reason == 0 or (
-                not package.compute_requiredby() and not package.compute_optionalfor()
-            ):
+            if package.reason == 0:
                 candidates.append(package)
         return missing, sorted(candidates, key=lambda package: package.name)
 
 
-def review_removals(
-    declared, aur, review=None, inventory=Inventory, run=subprocess.run
-):
-    if review is None:
+@dataclass(frozen=True)
+class Package:
+    manager: str
+    name: str
+    detail: str = ''
+
+    def __str__(self):
+        return f'{self.manager:<15} {self.name}  {self.detail}'.rstrip()
+
+
+def managers(account):
+    # Match extra-packages.sh. Never run a user's toolchain as root.
+    home = account.pw_dir
+    user = ['runuser', '-u', account.pw_name, '--'] if os.geteuid() == 0 else []
+    user += [
+        'env',
+        f'HOME={home}',
+        f'XDG_DATA_HOME={home}/.local/share',
+        f'XDG_CONFIG_HOME={home}/.config',
+        f'XDG_CACHE_HOME={home}/.local/cache',
+        f'CARGO_HOME={home}/.local/share/cargo',
+        f'RUSTUP_HOME={home}/.local/share/rustup',
+        f'PATH={home}/.local/share/cargo/bin:/usr/bin',
+        'LC_ALL=C',
+    ]
+    for scope, prefix in [('system', []), ('user', user)]:
+        flatpak = [*prefix, 'flatpak']
+        yield (
+            f'Flatpak {scope}',
+            (
+                [*flatpak, 'list', f'--{scope}', '--app', '--columns=ref'],
+                [
+                    *flatpak,
+                    'uninstall',
+                    f'--{scope}',
+                    '--app',
+                    '--noninteractive',
+                    '-y',
+                    '--',
+                ],
+            ),
+        )
+    yield (
+        'Cargo',
+        ([*user, 'cargo', 'install', '--list'], [*user, 'cargo', 'uninstall', '--']),
+    )
+    yield (
+        'uv',
+        (
+            [*user, 'uv', 'tool', 'list', '--color', 'never'],
+            [*user, 'uv', 'tool', 'uninstall', '--'],
+        ),
+    )
+
+
+def normalized(name):
+    return re.sub(r'[-_.]+', '-', name).lower()
+
+
+def extras(manager, output, config):
+    if manager.startswith('Flatpak'):
+        wanted = {
+            item['app'].split('/')[0]
+            for item in config.get('flatpak', {}).get('packages', [])
+        }
+        for ref in output.splitlines():
+            if (
+                re.fullmatch(r'[\w.-]+/[\w.-]+/[\w.-]+', ref)
+                and ref.split('/')[0] not in wanted
+            ):
+                yield Package(manager, ref)
+        return
+    cargo = manager == 'Cargo'
+    wanted = (
+        set(config.get('cargo_packages', []))
+        if cargo
+        else {normalized(item['name']) for item in config.get('uv_tools', [])}
+    )
+    # Cargo indents executables and uv prefixes them with "- ".
+    for name, version in re.findall(r'^([\w.-]+) (v\S+)', output, re.MULTILINE):
+        if (name if cargo else normalized(name)) not in wanted:
+            yield Package(manager, name, version.rstrip(':'))
+
+
+def scan(declared, config, commands, inventory=Inventory, run=subprocess.run):
+    missing, native = inventory().status(declared, config.get('aur_packages', []))
+    packages = [
+        Package('pacman/AUR', p.name, f'{p.version}  {p.desc or ""}') for p in native
+    ]
+    for manager, (query, _) in commands.items():
         try:
-            with open('/dev/tty', 'r+'):
-                pass
-        except OSError:
+            result = run(query, capture_output=True, text=True, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
             print(
-                'Package removals skipped: no terminal. Run apply interactively to review them.'
+                f'Skipping {manager} inventory: {getattr(error, "stderr", None) or error}'
             )
-            return
-        review = Review()
-    missing, candidates = inventory().status(declared, aur)
+            continue
+        packages.extend(
+            sorted(extras(manager, result.stdout, config), key=lambda p: p.name)
+        )
+    return missing, packages
+
+
+def checklist(screen, packages):
+    removed = set()
+    index = 0
+    while True:
+        height, width = screen.getmaxyx()
+        rows = max(1, height - 3)
+        start = index // rows * rows
+        screen.erase()
+        if height < 5 or width < 40:
+            return set()
+        screen.addnstr(
+            0, 0, 'Extra packages   [x] Keep   [ ] Remove', width - 1, curses.A_BOLD
+        )
+        for i in range(start, min(start + rows, len(packages))):
+            mark = ' ' if packages[i] in removed else 'x'
+            screen.addnstr(
+                i - start + 1,
+                0,
+                f'[{mark}] {packages[i]}',
+                width - 1,
+                curses.A_REVERSE if i == index else curses.A_NORMAL,
+            )
+        screen.addnstr(
+            height - 2,
+            0,
+            f'{index + 1}/{len(packages)}   {len(removed)} marked for removal',
+            width - 1,
+        )
+        screen.addnstr(
+            height - 1, 0, 'Space toggle   Enter review   q cancel', width - 1
+        )
+        key = screen.getch()
+        if key in (27, ord('q'), -1):
+            return set()
+        if key in (10, 13, curses.KEY_ENTER):
+            return removed
+        if key == ord(' '):
+            removed.symmetric_difference_update([packages[index]])
+        if key in (curses.KEY_DOWN, ord('j')):
+            index += 1
+        elif key in (curses.KEY_UP, ord('k')):
+            index -= 1
+        elif key == curses.KEY_NPAGE:
+            index += rows
+        elif key == curses.KEY_PPAGE:
+            index -= rows
+        index = max(0, min(index, len(packages) - 1))
+
+
+def review_removals(declared, config, account):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print('Package removals skipped: run apply interactively to review them.')
+        return
+    commands = dict(managers(account))
+    missing, packages = scan(declared, config, commands)
     if missing:
         raise ValueError(
             'Declared packages are still missing; refusing removals: '
             + ', '.join(missing)
         )
-    if not candidates:
-        print('No extra explicit packages or orphan dependencies.')
+    if not packages:
+        print('No extra explicit packages found.')
         return
-    print(
-        f'{len(candidates)} extra explicit packages/orphan dependencies. Dependencies of declared packages are protected.'
-    )
-    for candidate in candidates:
-        # Re-read after each transaction: providers, dependencies and reasons can change.
-        missing, current = inventory().status(declared, aur)
-        if missing:
-            raise ValueError(
-                'Package state changed; rerun apply before reviewing removals.'
-            )
-        package = next(
-            (package for package in current if package.name == candidate.name), None
-        )
-        if package is None:
-            continue
-        details = (
-            f'{package.name} {package.version} ({package.isize / 1024**2:.1f} MiB)\n'
-            f'  {package.desc}\n  Required by: {", ".join(package.compute_requiredby()) or "none"}'
-            f'\n  Optional for: {", ".join(package.compute_optionalfor()) or "none"}'
-        )
-        choice = review.choose(
-            details,
-            {'r': 'remove this package', 'k': 'keep', 'q': 'finish review'},
+    try:
+        selected = curses.wrapper(checklist, packages)
+    except curses.error as error:
+        print(f'Package review unavailable: {error}')
+        return
+    pending = [p for p in packages if p in selected]
+    if not pending:
+        return
+    summary = '\n'.join('  ' + str(p) for p in pending)
+    if (
+        Review().choose(
+            f'Remove these packages?\n{summary}',
+            {'r': 'remove listed packages', 'k': 'keep all'},
             'k',
         )
-        if choice == 'q':
-            break
-        if choice == 'r':
-            # No recursive removal, cascading or --nodeps; preserve pacsave behavior.
-            result = run(
-                ['pacman', '-R', '--noconfirm', '--', package.name], check=False
+        != 'r'
+    ):
+        return
+    # Remove user tools before potentially removing their package managers.
+    missing, current = scan(declared, config, commands)
+    if missing or not selected.issubset(current):
+        raise ValueError('Package state changed; rerun apply before removing packages.')
+    for package in pending:
+        if package.manager != 'pacman/AUR':
+            result = subprocess.run(
+                [*commands[package.manager][1], package.name], check=False
             )
             if result.returncode:
-                print(
-                    f'Not removed: {package.name}. Pacman refused the transaction; continuing review.'
-                )
+                print(f'Could not remove {package}')
+    native = [p.name for p in pending if p.manager == 'pacman/AUR']
+    if native:
+        # One transaction allows removing mutually dependent selections together.
+        result = subprocess.run(
+            ['pacman', '-R', '--noconfirm', '--', *native], check=False
+        )
+        if result.returncode:
+            print('Pacman refused the removal transaction.')

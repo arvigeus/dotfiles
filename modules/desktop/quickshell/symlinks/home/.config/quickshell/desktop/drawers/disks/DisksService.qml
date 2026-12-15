@@ -151,7 +151,7 @@ Singleton {
     // action is reported, never retried.
     function stopped(): void {
         startupInput = "";
-        const failure = qsTr("The storage helper stopped. Refresh to retry.");
+        const failure = qsTr("The storage helper stopped. Storage status will refresh automatically.");
         for (const lost of [request, queued?.request])
             if (lost)
                 fail(lost, failure);

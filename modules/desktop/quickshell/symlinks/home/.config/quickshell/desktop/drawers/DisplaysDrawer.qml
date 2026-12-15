@@ -73,39 +73,13 @@ DrawerPage {
     headerActions: RowLayout {
         spacing: 4
         IconButton {
-            id: randomWallpaperButton
             objectName: "displayRandomWallpaper"
-            iconName: "image"
+            iconName: "image-shuffle"
+            padding: 7
             text: qsTr("Random Wallhaven wallpaper")
             hint: qsTr("Apply a random SFW wallpaper to every display and the lock screen.")
             enabled: !root.wallpaperService.busy
             onClicked: root.wallpaperService.randomWallhaven()
-            contentItem: Item {
-                readonly property color tint: randomWallpaperButton.hovered || randomWallpaperButton.visualFocus ? Theme.accent : randomWallpaperButton.iconColor
-                Icon {
-                    objectName: "displayRandomWallpaperIcon"
-                    anchors.fill: parent
-                    name: "image"
-                    color: parent.tint
-                }
-                Rectangle {
-                    objectName: "displayWallpaperShuffleBadge"
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    anchors.rightMargin: -4
-                    anchors.bottomMargin: -3
-                    width: 14
-                    height: 14
-                    radius: 3
-                    color: Theme.background
-                    Icon {
-                        anchors.fill: parent
-                        anchors.margins: 1
-                        name: "shuffle"
-                        color: parent.parent.tint
-                    }
-                }
-            }
         }
         IconButton {
             objectName: "displaySettings"

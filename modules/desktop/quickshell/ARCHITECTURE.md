@@ -93,8 +93,7 @@ focus after layout settles; pointer focus does not scroll.
 `FocusNavigation.js` traverses Qt's focus chain inside the active surface, skipping
 hidden, disabled and background Space controls. Native item views are treated as
 one target rather than stepping through every instantiated delegate. Super+F9/F10 on
-`InteractionWindow` select the previous/next target without using Shift+Tab,
-which is the desktop's global Spaces shortcut. The Steam Controller emits these
+`InteractionWindow` select the previous/next target. The Steam Controller emits these
 keys with Y plus horizontal stick motion. Drawer pages and the fullscreen Space
 host use the same traversal only for unhandled arrow keys; text editing, sliders
 and native catalogue navigation keep their own arrows. Programmatic initial
@@ -279,7 +278,7 @@ Systemd owns shutdown timers. Gaming and Reload session delegate to
 `hyprctl reload config-only`, which skips monitor reconfiguration. After
 Hyprland accepts and the helper exits successfully, Quickshell reloads its
 configuration in process and can reuse existing windows. Temporary sleep and
-locking pauses use `ComfortService` leases. See
+locking pauses follow the Hyprland session. See
 [session ownership](../hyprland/ARCHITECTURE.md#session-ownership).
 
 ## System tray and bar badges
@@ -1115,9 +1114,11 @@ Brightness is independent. Identify/test windows are bounded session-owned work.
 ### Night light and Keep awake
 
 `ComfortService` enables/disables packaged `hyprsunset.service` with `--now`.
-Keep awake and sleep/locking pauses use separate runtime leases with flock and
-atomic JSON. Display leases include hardware identity; dead/disconnected/replaced
-leases are ignored/pruned. All end with the shell.
+Keep awake uses flock and atomic JSON for shell-owned display leases. Hardware
+identity checks exclude disconnected or replaced displays. Independent sleep and
+locking pauses live in an atomically replaced JSON file under the Hyprland
+instance runtime directory. The helper and idle checks read the same state
+across shell reloads. A new compositor instance starts with neither pause.
 `desktop-idle` respects application inhibitors, blanks only unprotected outputs
 and defers automatic locking/suspend. Exit 1 plus `defer` means a valid deferral;
 other failures, including unreadable live leases or a missing session identity,

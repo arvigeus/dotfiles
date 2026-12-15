@@ -48,7 +48,7 @@ See [language toolchains](../modules/dev/languages/ARCHITECTURE.md).
 `extra.uv_tools` is a list of `{name, source}` records. The installer runs
 `uv tool install --upgrade --from SOURCE NAME` as the regular user. It records
 managed names under `~/.local/state/dotfiles/uv-tools` and uninstalls only those
-names when their declarations disappear; unrelated uv tools remain untouched.
+names when their declarations disappear; unrelated tools are eligible for interactive review.
 An individual uv install, update or uninstall failure is reported as a warning
 and does not stop the remaining apply steps. Failed updates retain the prior
 managed record; failed removals stay recorded so a later apply retries them.
@@ -117,14 +117,19 @@ Ownership manifests and current configuration are never cleanup targets.
 `reconcile_packages.py` reads libalpm through PyALPM, resolving virtual providers
 and the transitive dependencies of declared native/AUR packages. The running
 kernel is protected too. Base, storage/boot tools and the AUR helper are explicit
-package declarations. Extra explicit packages and true orphans are review
-candidates; installed dependencies are never mistaken for extra applications.
-Each approved removal is a separate non-recursive `pacman -R`, retaining native
-dependency checks and `.pacsave` handling. Inventory is reread before each
-choice. Kept packages are offered again until declared or removed; no hidden
-exception list is saved. Without a terminal, removals are skipped.
-Flatpak/Cargo installations still use their native commands; their removal is
-outside the pacman/AUR review.
+package declarations. Only explicitly installed packages
+outside that dependency graph are candidates. Orphan dependencies are handled
+separately by system maintenance.
+
+Dry-run and interactive apply share the same inventory. Cargo and uv list
+top-level installations as the invoking user. Flatpak lists app refs in both
+system and user installations, protecting declared app IDs in both scopes.
+An unavailable manager is reported and skipped. The curses checklist requires
+terminal input and output. Every item defaults to keep. After confirmation the
+inventory is rebuilt and a changed selection blocks removal. User tools and
+Flatpak apps are removed in their original scopes, then selected native packages
+share one non-recursive `pacman -R` transaction with normal dependency checks and
+`.pacsave` handling. No exceptions are saved.
 
 Only tracked service enablement/masks are removed when declarations disappear.
 Unrelated units are untouched. Enabled system services are started without

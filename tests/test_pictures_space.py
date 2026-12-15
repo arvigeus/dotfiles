@@ -462,8 +462,7 @@ ShellRoot {
  function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
  Timer{interval:250;running:true;onTriggered:{try{
   const button=find(header.item,"displayRandomWallpaper");
-  check(button && find(button,"displayRandomWallpaperIcon").name==="image","wallpaper base icon is missing");
-  check(find(button,"displayWallpaperShuffleBadge"),"shuffle badge is missing");
+  check(button?.contentItem.name==="image-shuffle" && button.contentItem.status===Image.Ready,"random wallpaper icon failed to load");
   let actions=0;for(const child of header.item.children??[])if(typeof child.clicked==="function")actions++;
   check(actions===2&&!find(header.item,"displaySave"),"Displays header has unexpected actions");
   check(find(header.item,"displaySettings").text==="Configure display arrangement","arrangement entry is missing");

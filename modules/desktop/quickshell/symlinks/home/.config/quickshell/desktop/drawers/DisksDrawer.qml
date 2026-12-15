@@ -102,13 +102,6 @@ DrawerPage {
                 root.closeRequested();
             }
         }
-        IconButton {
-            objectName: "disksRefresh"
-            iconName: "refresh-cw"
-            text: qsTr("Refresh storage")
-            enabled: !root.service.busy && !root.service.closing
-            onClicked: root.service.refresh()
-        }
     }
     component Note: ShellText {
         Layout.fillWidth: true

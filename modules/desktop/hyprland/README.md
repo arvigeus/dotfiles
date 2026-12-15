@@ -18,7 +18,7 @@ the focused field; release the shortcut keys promptly before typing begins.
 
 ## Desktop and gaming mode
 
-The desktop starts automatically on TTY1. Win+1 or Shift+Tab opens Spaces; hold
+The desktop starts automatically on TTY1. Win+1 opens Spaces. Hold
 its **Switch to gaming mode** button for two seconds to enter Steam's dedicated
 gaming session. Ctrl+Shift+Tab opens Performance, and Ctrl+Alt+Delete launches
 btop in Kitty. Steam's **Go to Desktop** or **Exit Steam** returns to the desktop.

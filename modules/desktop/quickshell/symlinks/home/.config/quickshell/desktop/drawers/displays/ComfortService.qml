@@ -3,7 +3,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// The helper owns Keep awake and session-pause leases, so it lives as long as
+// The helper owns Keep awake leases, so it lives as long as
 // they do. It only reads systemd/Hyprland when asked: every few seconds while
 // an observer is visible, and after output hotplug while Keep awake is set.
 Singleton {

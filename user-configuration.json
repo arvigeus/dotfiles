@@ -653,6 +653,7 @@
             }
         },
         "cargo_packages": [
+            "cargo-binstall",
             "tokei",
             "cargo-update"
         ],
@@ -2737,6 +2738,10 @@
                 "target": "home/.config/quickshell/desktop/icons/heart.svg"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/image-shuffle.svg",
+                "target": "home/.config/quickshell/desktop/icons/image-shuffle.svg"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/image.svg",
                 "target": "home/.config/quickshell/desktop/icons/image.svg"
             },
@@ -2797,6 +2802,10 @@
                 "target": "home/.config/quickshell/desktop/icons/mic.svg"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/monitor-activity.svg",
+                "target": "home/.config/quickshell/desktop/icons/monitor-activity.svg"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/monitor.svg",
                 "target": "home/.config/quickshell/desktop/icons/monitor.svg"
             },
@@ -2839,6 +2848,14 @@
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/power.svg",
                 "target": "home/.config/quickshell/desktop/icons/power.svg"
+            },
+            {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/refresh-ccw-dot.svg",
+                "target": "home/.config/quickshell/desktop/icons/refresh-ccw-dot.svg"
+            },
+            {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/refresh-ccw.svg",
+                "target": "home/.config/quickshell/desktop/icons/refresh-ccw.svg"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/refresh-cw.svg",
@@ -4395,12 +4412,14 @@
         "btop",
         "htop",
         "drm-info",
+        "glmark2",
         "lm_sensors",
         "pciutils",
         "psmisc",
         "powertop",
         "stress-ng",
         "libva-utils",
+        "vkmark",
         "vulkan-tools",
         "gnupg",
         "polkit",

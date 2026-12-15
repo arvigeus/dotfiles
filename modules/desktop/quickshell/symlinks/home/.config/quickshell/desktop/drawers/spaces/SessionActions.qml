@@ -136,6 +136,11 @@ ColumnLayout {
     }
     component PauseOption: ShellButton {
         id: option
+        required property string hint
+        PassiveToolTip {
+            target: option
+            text: option.hint
+        }
         Layout.fillWidth: true
         idleColor: "transparent"
         enabled: root.active && !root.service.busy && !!root.service.pausesAvailable
@@ -215,6 +220,7 @@ ColumnLayout {
         width: Math.min(280, Math.max(0, (Overlay.overlay?.width ?? 296) - 16))
         padding: 10
         PauseOption {
+            hint: qsTr("Keep awake in Displays also pauses idle locking. The session still locks before sleep.")
             objectName: "sessionPauseLocking"
             iconName: "lock-open"
             text: root.service.lockingPaused ? qsTr("Enable automatic locking") : qsTr("Disable automatic locking")
@@ -222,12 +228,6 @@ ColumnLayout {
                 root.service.setLockingPaused(!root.service.lockingPaused);
                 root.closePopup();
             }
-        }
-        ShellText {
-            Layout.fillWidth: true
-            color: Theme.muted
-            wrapMode: Text.WordWrap
-            text: qsTr("Keep awake in Displays also pauses idle locking. The session still locks before sleep.")
         }
     }
     InfoPopover {
@@ -239,6 +239,7 @@ ColumnLayout {
         width: Math.min(280, Math.max(0, (Overlay.overlay?.width ?? 296) - 16))
         padding: 10
         PauseOption {
+            hint: qsTr("Keep awake in Displays also pauses idle sleep. Closing the lid can still put the computer to sleep.")
             objectName: "sessionPauseSleep"
             iconName: "coffee"
             text: root.service.sleepPaused ? qsTr("Enable automatic sleep") : qsTr("Disable automatic sleep")
@@ -246,12 +247,6 @@ ColumnLayout {
                 root.service.setSleepPaused(!root.service.sleepPaused);
                 root.closePopup();
             }
-        }
-        ShellText {
-            Layout.fillWidth: true
-            color: Theme.muted
-            wrapMode: Text.WordWrap
-            text: qsTr("Keep awake in Displays also pauses idle sleep. Closing the lid can still put the computer to sleep.")
         }
     }
     InfoPopover {
@@ -267,7 +262,7 @@ ColumnLayout {
             objectName: "sessionReloadDesktop"
             Layout.fillWidth: true
             text: qsTr("Reload desktop")
-            iconName: "refresh-cw"
+            iconName: "refresh-ccw-dot"
             idleColor: "transparent"
             enabled: root.active && !root.service.busy && !!root.service.state.capabilities.reloadDesktop
             onClicked: {
@@ -283,7 +278,7 @@ ColumnLayout {
             objectName: "sessionReload"
             Layout.fillWidth: true
             text: qsTr("Reload session")
-            iconName: "log-out"
+            iconName: "refresh-ccw"
             idleColor: "transparent"
             hint: qsTr("Close applications and restart the desktop session")
             holdDuration: 2000

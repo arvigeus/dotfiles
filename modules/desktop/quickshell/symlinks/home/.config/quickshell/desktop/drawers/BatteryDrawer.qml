@@ -24,13 +24,6 @@ DrawerPage {
     Component.onCompleted: service.observe(root, active, false)
     Component.onDestruction: service.observe(root, false, false)
     onActiveChanged: service.observe(root, active, false)
-    headerActions: IconButton {
-        objectName: "batteryRefresh"
-        iconName: "refresh-cw"
-        text: qsTr("Refresh battery care")
-        enabled: !root.service.reading
-        onClicked: root.service.refresh()
-    }
     component Note: ShellText {
         Layout.fillWidth: true
         color: Theme.muted

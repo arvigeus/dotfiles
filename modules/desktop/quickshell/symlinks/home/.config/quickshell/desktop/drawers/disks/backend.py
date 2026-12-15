@@ -99,7 +99,7 @@ class Storage:
             if error.matches(Gio.io_error_quark(), Gio.IOErrorEnum.TIMED_OUT):
                 # UDisks keeps working, e.g. after a late authentication answer.
                 raise StorageError(
-                    'The storage service did not answer in time. Refresh to check the result.'
+                    'The storage service did not answer in time. Check the result after the next automatic refresh.'
                 ) from None
             code = (Gio.DBusError.get_remote_error(error) or '').rsplit('.', 1)[-1]
             messages = {
@@ -108,7 +108,7 @@ class Storage:
                 'NotAuthorizedCanObtain': 'Authentication is required. Check that a desktop authentication agent is running.',
                 'NotAuthorizedDismissed': 'Authentication was cancelled.',
                 'WouldWakeup': 'The drive is asleep. Health was not refreshed to avoid waking it.',
-                'AlreadyMounted': 'The volume is already mounted. Refresh and try again.',
+                'AlreadyMounted': 'The volume is already mounted.',
                 'NotMounted': 'The volume is no longer mounted.',
                 'NotSupported': 'This operation is not supported by the device.',
             }
@@ -118,7 +118,7 @@ class Storage:
                     code,
                     'Unlock failed. Check the passphrase and try again.'
                     if method == 'Unlock'
-                    else 'The storage operation failed. Refresh and try again.',
+                    else 'The storage operation failed. Try again after the next refresh.',
                 )
             ) from None
 
@@ -313,14 +313,16 @@ class Storage:
         path = request.get('key')
         interface = DRIVE if drive else BLOCK
         if interface not in objects.get(path, {}):
-            raise StorageError('The device was disconnected. Refresh and try again.')
+            raise StorageError('The device was disconnected.')
         identity = (
             self.drive_identity(objects, path)
             if drive
             else self.block_identity(objects, path)
         )
         if identity != request.get('identity'):
-            raise StorageError('The device changed. Refresh before trying again.')
+            raise StorageError(
+                'The device changed. Wait for the next refresh before trying again.'
+            )
         return path
 
     def health(self, objects, path):
@@ -401,7 +403,7 @@ class Storage:
         elif op == 'mount':
             if not row['canMount']:
                 raise StorageError(
-                    'This volume cannot be mounted. Refresh and try again.'
+                    'This volume cannot be mounted. Try again after the next refresh.'
                 )
             self.call(row['target'], FS, 'Mount')
         elif op == 'unmount':
@@ -429,7 +431,7 @@ class Storage:
             result.update(
                 ok=False,
                 error=result['error']
-                or 'Could not read storage devices. Try refreshing.',
+                or 'Could not read storage devices. Retrying automatically.',
             )
         return result
 

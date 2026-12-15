@@ -152,14 +152,14 @@ class ComfortTests(unittest.TestCase):
 
     def test_unreadable_live_leases_and_missing_session_are_errors(self):
         self.controller.action(dict(op='pause-sleep', enabled=True))
-        lease = self.controller.pause_lease
-        lease.path.write_text('{invalid')
+        comfort.pause_path().write_text('{invalid')
         for op in ('allow-sleep', 'allow-lock'):
             with self.subTest(op=op), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(comfort.cli(op), comfort.HELPER_ERROR)
-        lease.path.write_text('[]')
+        comfort.pause_path().write_text('[]')
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(comfort.cli('allow-sleep'), comfort.HELPER_ERROR)
+        comfort.pause_path().unlink()
         self.awake()
         self.controller.lease.path.write_text('{invalid')
         with contextlib.redirect_stderr(io.StringIO()):
@@ -269,7 +269,7 @@ class ComfortTests(unittest.TestCase):
         self.controller.action(dict(op='pause-sleep', enabled=False))
         self.assertEqual(comfort.idle_action('allow-sleep'), 0)
         self.assertEqual(comfort.idle_action('allow-lock'), 1)
-        self.controller.close()
+        self.controller.action(dict(op='pause-locking', enabled=False))
         self.assertEqual(comfort.idle_action('allow-lock'), 0)
         self.assertEqual(
             list(comfort.session_directory('desktop-session-pauses').iterdir()), []
@@ -304,21 +304,25 @@ class ComfortTests(unittest.TestCase):
                         )
                         command.assert_called_once_with('dispatch', target)
 
-    def test_session_pauses_fail_closed_after_crash_and_validate_values(self):
+    def test_session_pauses_survive_worker_restart_and_validate_values(self):
         for enabled in (1, 'yes', None):
             with self.assertRaises(ValueError):
                 self.controller.action(dict(op='pause-locking', enabled=enabled))
         self.controller.action(dict(op='pause-locking', enabled=True))
         self.controller.action(dict(op='pause-sleep', enabled=True))
         self.assertTrue(comfort.paused('locking'))
-        os.close(self.controller.pause_lease.fd)
-        self.controller.pause_lease.fd = None
-        self.assertFalse(comfort.paused('locking'))
-        self.assertFalse(comfort.paused('sleep'))
+        self.controller.close()
         fresh = comfort.Controller()
         self.addCleanup(fresh.close)
-        self.assertFalse(fresh.snapshot()['sleepPaused'])
-        self.assertFalse(fresh.snapshot()['lockingPaused'])
+        fresh.tick()
+        self.assertTrue(fresh.snapshot()['sleepPaused'])
+        self.assertTrue(fresh.snapshot()['lockingPaused'])
+        with patch.dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE='next'):
+            fresh.tick()
+            self.assertFalse(fresh.snapshot()['sleepPaused'])
+            self.assertFalse(fresh.snapshot()['lockingPaused'])
+            self.assertFalse(comfort.paused('locking'))
+            self.assertFalse(comfort.paused('sleep'))
 
     def test_worker_eof_releases_monitor_lease(self):
         root = Path(self.directory.name)
@@ -358,8 +362,8 @@ c.main()
             json.loads(result.stdout.splitlines()[-1])['state']['lockingPaused']
         )
         self.assertEqual(comfort.protected(self.rows), set())
-        self.assertFalse(comfort.paused('sleep'))
-        self.assertFalse(comfort.paused('locking'))
+        self.assertTrue(comfort.paused('sleep'))
+        self.assertTrue(comfort.paused('locking'))
         self.assertEqual(list(comfort.session_directory().iterdir()), [])
 
 
@@ -404,14 +408,14 @@ class IdleWrapperTests(unittest.TestCase):
         self.assertFalse(self.log.exists(), 'checked outputs without a lease')
         self.assertEqual(self.idle('blank'), 0)
         self.assertEqual(self.log.read_text(), 'dispatch hl.dsp.dpms({action="off"})\n')
-        pause = comfort.Lease('desktop-session-pauses')
         with patch.dict(
             os.environ,
             XDG_RUNTIME_DIR=str(self.runtime),
             HYPRLAND_INSTANCE_SIGNATURE='test',
         ):
-            pause.publish(dict(locking=True))
-        self.addCleanup(pause.close)
+            comfort.backend.atomic_write(
+                comfort.pause_path(), json.dumps(dict(locking=True))
+            )
         self.assertEqual((self.idle('allow-lock'), self.idle('allow-sleep')), (1, 0))
         # An import failure also exits 1; it must not hold locking off.
         with (self.helper / 'backend.py').open('a') as stream:
@@ -484,16 +488,15 @@ class IdleWrapperTests(unittest.TestCase):
         self.assertEqual((self.idle('allow-lock'), self.idle('allow-sleep')), (0, 2))
 
     def test_corrupt_live_pause_does_not_allow_sleep(self):
-        pause = comfort.Lease('desktop-session-pauses')
         with patch.dict(
             os.environ,
             XDG_RUNTIME_DIR=str(self.runtime),
             HYPRLAND_INSTANCE_SIGNATURE='test',
         ):
-            pause.publish(dict(sleep=True))
-        self.addCleanup(pause.close)
+            path = comfort.pause_path()
+            comfort.backend.atomic_write(path, json.dumps(dict(sleep=True)))
         self.assertEqual(self.idle('allow-sleep'), 1)
-        pause.path.write_text('{invalid')
+        path.write_text('{invalid')
         # Failure locks normally, but must never be interpreted as permission
         # to sleep while the session's pause state is unreadable.
         self.assertEqual((self.idle('allow-lock'), self.idle('allow-sleep')), (0, 2))

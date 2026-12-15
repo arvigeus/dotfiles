@@ -247,14 +247,18 @@ ShellRoot {
   const actions=find(drawer,"session-actions");
   click(find(drawer,"sessionSleepOptions"));input.wait(150);
   check(actions.sleepPopup.visible,"sleep options did not open");
-  click(find(actions.sleepPopup.contentItem,"sessionPauseSleep"));input.wait(150);
+  const pauseSleep=find(actions.sleepPopup.contentItem,"sessionPauseSleep");
+  check(pauseSleep.data.some(value=>value.target===pauseSleep&&value.text?.includes("Closing the lid")),"Sleep tooltip missing");
+  click(pauseSleep);input.wait(150);
   check(mock.sleepPaused&&sleep.iconName==="coffee","sleep pause not reflected in icon");
   check(find(sleep,"session-action-suspendIcon").status===Image.Ready,"coffee icon missing");
   click(sleep);check(!mock.sleepPaused&&calls.length===4,"coffee click did not restore without suspending");
   click(find(drawer,"sessionSleepOptions"));input.wait(150);
   click(find(drawer,"sessionLockOptions"));input.wait(150);
   check(actions.lockingPopup.visible&&!actions.sleepPopup.visible,"session popovers overlap");
-  click(find(actions.lockingPopup.contentItem,"sessionPauseLocking"));input.wait(150);
+  const pauseLocking=find(actions.lockingPopup.contentItem,"sessionPauseLocking");
+  check(pauseLocking.data.some(value=>value.target===pauseLocking&&value.text?.includes("before sleep")),"Locking tooltip missing");
+  click(pauseLocking);input.wait(150);
   const gaming=find(drawer,"session-action-gaming");
   check(mock.lockingPaused&&gaming.iconName==="lock-open","locking pause not reflected in icon");
   check(gaming.data.some(value=>value.target===gaming&&value.text==="Enable automatic locking"),"restore tooltip describes wrong action");
@@ -267,6 +271,7 @@ ShellRoot {
   const restartPopup=actions.restartPopup;
   const reload=find(restartPopup.contentItem,"sessionReload");reload.holdDuration=80;
   const reloadDesktop=find(restartPopup.contentItem,"sessionReloadDesktop");
+  check(reloadDesktop.iconName==="refresh-ccw-dot"&&reload.iconName==="refresh-ccw","incorrect reload icons");
   const capabilities=mock.state.capabilities;
   mock.state=Object.assign({},mock.state,{capabilities:Object.assign({},capabilities,{reload:false})});
   check(restartPopup.visible&&reloadDesktop.enabled&&!reload.enabled,"desktop reload requires a session supervisor");
@@ -397,7 +402,7 @@ ShellRoot {
             setup,
         )
 
-    def test_real_pause_service_survives_drawer_and_resets_with_worker(self):
+    def test_real_pause_service_survives_drawer_and_worker_restart(self):
         def setup(root):
             path = root / 'drawers/displays/comfort.py'
             source = path.read_text()
@@ -438,7 +443,7 @@ ShellRoot {
    check(!SessionService.sleepPaused&&!SessionService.lockingPaused,"worker exit retained pause icons");
    ComfortService.run("status");
   }else if(stage===5){
-   check(SessionService.pausesAvailable&&!SessionService.sleepPaused&&!SessionService.lockingPaused,"worker restart persisted pauses");
+   check(SessionService.pausesAvailable&&!SessionService.sleepPaused&&SessionService.lockingPaused,"worker restart lost pause state");
    console.log("DISPLAY_PASS");Qt.quit();
   }
   stage++;
