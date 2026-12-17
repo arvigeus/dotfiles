@@ -48,7 +48,10 @@ MovieStyle.Panel {
     readonly property bool pathDirty: relativePath !== originalPath
     readonly property string playCountText: song?.playCount !== undefined && song?.playCount !== null ? String(song.playCount) + (song.playCount === 1 ? " play" : " plays") : ""
     property alias coverPicker: coverChooser
+    property bool radioAvailable: false
     signal saved(var song, var result)
+    signal radioRequested(var song)
+    signal catalogueRequested(var song)
     maximumPanelWidth: 820
     maximumPanelHeight: 900
     modal: true
@@ -218,6 +221,11 @@ MovieStyle.Panel {
         relativePath = originalPath;
         fileInfo = item.fileInfo || "";
         open();
+        if (item.source === "catalogue:youtube") {
+            previewLoaded = true;
+            reading = false;
+            return;
+        }
         loadStoredLyrics();
         catalogue.request("song-info", {
             song: item,
@@ -388,7 +396,7 @@ MovieStyle.Panel {
                     lyrics: result.lyrics
                 });
             }
-            setMessage("Lyrics loaded. Save to keep them in the file and on Nextcloud.");
+            setMessage(editable ? "Lyrics loaded. Save to keep them in the file and on Nextcloud." : "");
         });
     }
     function restoreFocus() {
@@ -498,6 +506,23 @@ MovieStyle.Panel {
                 }
             }
             MovieButton {
+                objectName: "musicInfoRadio"
+                visible: root.radioAvailable && !root.editing && !!root.song?.artist
+                text: "Start radio"
+                iconName: "antenna"
+                onClicked: {
+                    root.radioRequested(root.song);
+                    root.close();
+                }
+            }
+            MovieButton {
+                objectName: "musicInfoOpen"
+                visible: root.song?.source === "catalogue:youtube"
+                text: "Open in YouTube Music"
+                iconName: "globe"
+                onClicked: root.catalogueRequested(root.song)
+            }
+            MovieButton {
                 objectName: root.editing ? "musicCancelMetadata" : "musicEditMetadata"
                 visible: root.editable
                 text: root.editing ? "Cancel" : "Edit metadata"
@@ -593,7 +618,7 @@ MovieStyle.Panel {
                                 key: "comment",
                                 name: "Comment"
                             }
-                        ]
+                        ].filter(field => root.editable || !!root.draft[field.key])
                         delegate: ColumnLayout {
                             required property var modelData
                             Layout.fillWidth: true
@@ -682,10 +707,12 @@ MovieStyle.Panel {
             color: MovieStyle.danger
         }
         MovieText {
+            visible: root.editable
             text: "Path inside Music"
             color: MovieStyle.muted
         }
         RowLayout {
+            visible: root.editable
             Layout.fillWidth: true
             MovieInput {
                 objectName: "musicMovePath"

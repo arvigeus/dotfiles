@@ -201,8 +201,27 @@ def db():
             connection.execute(
                 'CREATE TABLE IF NOT EXISTS music_pending_moves(account TEXT,old_path TEXT,new_path TEXT,payload TEXT,PRIMARY KEY(account,old_path))'
             )
+            connection.execute(
+                'CREATE TABLE IF NOT EXISTS music_saved(path TEXT PRIMARY KEY,recording TEXT)'
+            )
             yield connection
     (DATA / 'library.sqlite').chmod(0o600)
+
+
+def is_saved(recording):
+    """Whether a catalogue recording was downloaded and its file still exists."""
+    with db() as connection:
+        rows = connection.execute(
+            'SELECT path FROM music_saved WHERE recording=?', (recording,)
+        ).fetchall()
+    return any(Path(path).is_file() for (path,) in rows)
+
+
+def remember_saved(recording, path):
+    with db() as connection:
+        connection.execute(
+            'INSERT OR REPLACE INTO music_saved VALUES(?,?)', (str(path), recording)
+        )
 
 
 def baseline(owner, rel):
@@ -592,6 +611,10 @@ def move(path, newrel, remote_allowed=True, song=None):
         connection.execute(
             'UPDATE music_pending_index SET path=? WHERE account=? AND path=?',
             (newrel, owner, rel),
+        )
+        connection.execute(
+            'UPDATE OR REPLACE music_saved SET path=? WHERE path=?',
+            (str(target), str(path)),
         )
     return dict(
         path=str(target), local=local, relativePath=newrel, synced=remote is not None

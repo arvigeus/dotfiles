@@ -341,7 +341,7 @@ class DiscoveryTests(unittest.TestCase):
                         dict(
                             id='1',
                             kind='song',
-                            source='apple',
+                            source='catalogue:youtube',
                             title='One more time',
                             artist='Daft Punk',
                             duration=200,

@@ -1,4 +1,4 @@
-"""Apple Music catalog and configurable playback providers for mpv."""
+"""Music library metadata, YouTube Music catalogue and player IPC."""
 
 import base64
 import http.client
@@ -8,24 +8,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from concurrent.futures import Future
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
-from threading import Lock
 
 sys.path.append('/usr/local/lib/audio-tools')
 import audio_lyrics
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from integrations.subsonic import MusicError as CloudError
-from spaces.books.jobs import Jobs, check_cancelled, current_job, progress
-from spaces.movies.local import LocalLibrary, place, safe_name, xdg_dir
+from spaces.books.jobs import Jobs, check_cancelled, progress
+from spaces.movies.local import fit, place, safe_name, xdg_dir
 from spaces.music.cache import JsonCache
 from spaces.music.cloud_stream import StreamBroker
 from spaces.music.mpris import MprisService
@@ -34,10 +35,7 @@ from spaces.music.records import (
     clean_artist_biography,
     normalize_apple,
     normalized,
-    parse_playlist_id,
     safe_catalog_id,
-    safe_playlist_id,
-    score_candidate,
 )
 from spaces.music.storage import CONFIG, DATA, atomic_write, read_json
 from spaces.music.storage import MusicIpc as MpvIpc
@@ -52,80 +50,81 @@ USER_AGENT = (
 )
 MAX_RESPONSE_BYTES = 12 * 1024 * 1024
 SEARCH_PAGE_SIZE = 25
-SEARCH_MAX_LIMIT = 500
 _apple_token = ''
 _apple_token_expires = 0.0
-_apple_token_lock = Lock()
+_apple_token_lock = threading.Lock()
 _music_config = None
 _artist_artwork_cache = {}
 _artist_biography_cache = {}
-_artist_biography_lock = Lock()
+_artist_biography_lock = threading.Lock()
 JOBS = Jobs(errors=(MusicError, ValueError))
 STREAMS = StreamBroker()
 COMMANDS = CommandRunner(label='Music')
-_download_processes = set()
-_download_partials = set()
-_download_processes_lock = Lock()
 
 
 def music_config():
     global _music_config
     if _music_config is not None:
         return _music_config
-    path = CONFIG / 'music.json'
-    try:
-        parsed = json.loads(path.read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        parsed = {}
-        atomic_write(path, '{}')
-    except (OSError, ValueError) as error:
-        raise MusicError('The Music configuration file could not be read.') from error
-    if not isinstance(parsed, dict):
-        raise MusicError('The Music configuration must contain a JSON object.')
-    storefront = str(parsed.get('storefront') or 'us').strip().lower()
-    if not re.fullmatch(r'[a-z]{2}', storefront):
-        raise MusicError(
-            'The Apple Music storefront must be a two-letter country code.'
-        )
-    default_playlist = parse_playlist_id(parsed.get('default_playlist'))
     try:
         entries = registry(
             CONFIG,
-            {'apple-music': native('Apple Music', 'catalogue')},
-            packages=(
-                'playback',
-                'download.track',
-                'download.album',
-                'open.track',
-                'open.album',
-            ),
+            {'apple-music': native('Apple Music', 'metadata')},
+            packages=('catalogue', 'playback', 'download.track'),
         )
     except ProviderError as error:
         raise MusicError(str(error)) from None
-    apple = entries.pop('apple-music', None)
-    providers = list(entries.values())
-    for provider in providers:
-        timeout = provider['settings'].get('timeout', 24)
-        if type(timeout) not in (int, float) or not 1 <= timeout <= 60:
-            raise MusicError(
-                'A Music provider timeout must be between 1 and 60 seconds.'
+    provider = entries.get('youtube')
+    if provider and 'catalogue' in provider['capabilities']:
+        filters = provider['settings'].get('catalogueFilters', [])
+        if (
+            not isinstance(filters, list)
+            or len(filters) > 12
+            or not all(
+                isinstance(label, str)
+                and label.strip()
+                and label.isprintable()
+                and len(label) <= 32
+                for label in filters
             )
-        provider['timeout'] = timeout
-        for kind in ('track', 'album'):
-            if all(
-                action + '.' + kind in provider['capabilities']
-                for action in ('download', 'open')
-            ):
-                raise MusicError('Choose one download action per item type.')
-    _music_config = {
-        'storefront': storefront,
-        'catalog_token': apple['env'].get('CATALOG_TOKEN', '').strip()
-        if apple
-        else None,
-        'default_playlist': default_playlist,
-        'providers': providers,
-    }
+            or len(set(filters)) != len(filters)
+        ):
+            raise MusicError('Invalid catalogue filters.')
+        if filters:
+            provider['filters'] = filters
+        catalogues = {'youtube': provider}
+    else:
+        catalogues = {}
+    apple = entries.get('apple-music')
+    _music_config = dict(
+        catalogues=catalogues,
+        catalog_token=apple['env'].get('CATALOG_TOKEN', '').strip() if apple else None,
+        storefront='us',
+    )
     return _music_config
+
+
+def youtube(capability, provider_id='youtube'):
+    provider = music_config()['catalogues'].get('youtube')
+    if (
+        provider_id != 'youtube'
+        or not provider
+        or capability not in provider['capabilities']
+    ):
+        raise MusicError('YouTube Music is unavailable. Check providers.json.')
+    return provider
+
+
+def song_id(item):
+    if (
+        isinstance(item, dict)
+        and item.get('kind') == 'song'
+        and item.get('source') == 'catalogue:youtube'
+    ):
+        match = re.fullmatch(r'song:([A-Za-z0-9_-]{11})', str(item.get('id')))
+        if match:
+            return match.group(1)
+    raise MusicError('Choose a YouTube Music song.')
 
 
 def clean_headers(values):
@@ -164,8 +163,6 @@ def request_body(url, headers=None, timeout=24):
     except TimeoutError as error:
         raise MusicError('A configured music endpoint timed out.') from error
     except (OSError, http.client.HTTPException) as error:
-        # urllib does not wrap failures while reading a reply, such as a reset
-        # connection or a truncated body; they must still reach provider fallback.
         raise MusicError(
             'A configured music endpoint dropped the connection.'
         ) from error
@@ -342,30 +339,6 @@ def apple_url(path, params=None):
     return apple_get(url)
 
 
-def apple_cursor(cursor, path):
-    """Follow an Apple `next` cursor only when it stays on the expected catalog path."""
-    url = urllib.parse.urljoin(APPLE_API + '/', str(cursor or ''))
-    parsed = urllib.parse.urlsplit(url)
-    if (
-        parsed.scheme != 'https'
-        or parsed.netloc != 'api.music.apple.com'
-        or parsed.path != f'/v1/catalog/{music_config()["storefront"]}{path}'
-    ):
-        raise MusicError('The catalogue returned an invalid page link.')
-    return apple_get(url)
-
-
-def apple_artist_song_cursor(artist_id, cursor):
-    return apple_cursor(cursor, f'/artists/{artist_id}/view/top-songs')
-
-
-def apple_songs(response):
-    """Return (songs, raw count, next cursor) for one Apple song-list response."""
-    raw_items = response.get('data') or []
-    songs = [item for raw in raw_items if (item := normalize_apple(raw, 'songs'))]
-    return songs, len(raw_items), str(response.get('next') or '')
-
-
 def add_artist_artwork(artists):
     missing = []
     for artist in artists:
@@ -458,76 +431,6 @@ def charts(types, genre_id='', offset=0):
     return apple_url('/charts', params).get('results') or {}
 
 
-def playlist_page(playlist_id, offset=0, limit=SEARCH_PAGE_SIZE, cursor=''):
-    playlist_id = safe_playlist_id(playlist_id)
-    if cursor:
-        return apple_songs(apple_cursor(cursor, f'/playlists/{playlist_id}/tracks'))
-    params = {'limit': min(100, max(1, int(limit)))}
-    if offset:
-        params['offset'] = max(0, int(offset))
-    return apple_songs(apple_url('/playlists/' + playlist_id + '/tracks', params))
-
-
-def playlist_details(item):
-    playlist_id = safe_playlist_id(item.get('id'))
-    songs, _, cursor = playlist_page(playlist_id, limit=100)
-    seen_cursors = set()
-    while cursor:
-        if cursor in seen_cursors:
-            raise MusicError('The catalogue repeated a playlist page link.')
-        seen_cursors.add(cursor)
-        page, _, cursor = playlist_page(playlist_id, cursor=cursor)
-        songs.extend(page)
-    return {'playlist': item, 'songs': songs}
-
-
-def search_page(args):
-    query = str(args.get('query') or '').strip()
-    category = str(args.get('category') or 'songs').strip().lower()
-    if category not in ('artists', 'albums', 'songs', 'playlists'):
-        raise MusicError('Unknown music result type.')
-    genre_id = str(args.get('genreId') or '').strip()
-    genre_name = str(args.get('genreName') or '').strip()
-    offset = max(0, int(args.get('offset') or 0))
-    cursor = ''
-    playlist_id = '' if query else music_config()['default_playlist']
-    if playlist_id:
-        # The default playlist only fills the Songs view.
-        if category != 'songs':
-            items, raw_count, has_more = [], 0, False
-        else:
-            items, raw_count, cursor = playlist_page(
-                playlist_id,
-                offset,
-                SEARCH_PAGE_SIZE,
-                str(args.get('cursor') or ''),
-            )
-            has_more = bool(cursor)
-            if genre_name:
-                items = [item for item in items if genre_matches(item, genre_name)]
-    elif not query:
-        if category in ('artists', 'playlists'):
-            items, raw_count, has_more = [], 0, False
-        else:
-            items, raw_count, has_more = chart_items(
-                charts(category, genre_id, offset), category
-            )
-    else:
-        items, raw_count, has_more = apple_search_page(query, category, offset)
-        if category == 'artists':
-            items = add_artist_artwork(items)
-        if genre_id and genre_name:
-            items = [item for item in items if genre_matches(item, genre_name)]
-    next_offset = offset + raw_count
-    return {
-        'category': category,
-        'items': items,
-        'hasMore': has_more,
-        'limit': next_offset,
-        'cursor': cursor,
-    }
-
-
 def find_apple_artists(name):
     data = (
         apple_url(
@@ -568,50 +471,6 @@ def find_apple_artists(name):
     return add_artist_artwork(records)
 
 
-def apple_artist_albums(artist_id, offset=0, limit=25):
-    artist_id = safe_catalog_id(artist_id)
-    offset = max(0, int(offset))
-    limit = min(25, max(1, int(limit)))
-    data = apple_url(
-        '/artists/' + artist_id + '/albums',
-        {'limit': limit, 'offset': offset},
-    )
-    raw_albums = data.get('data') or []
-    return {
-        'items': [
-            item for raw in raw_albums if (item := normalize_apple(raw, 'albums'))
-        ],
-        'offset': offset + len(raw_albums),
-        'hasMore': bool(data.get('next')),
-    }
-
-
-def tracks_for_album(album, all_pages=False):
-    album_id = safe_catalog_id(album.get('id'))
-    songs = []
-    offset = 0
-    while True:
-        data = apple_url(
-            '/albums/' + album_id + '/tracks', {'limit': 100, 'offset': offset}
-        )
-        raw_items = data.get('data') or []
-        for raw in raw_items:
-            song = normalize_apple(raw, 'songs')
-            if not song:
-                continue
-            song['albumId'] = album_id
-            song['album'] = album.get('title') or song['album']
-            for field in ('cover', 'artistIds', 'releaseDate'):
-                song[field] = song[field] or album.get(field) or song[field]
-            songs.append(song)
-        if all_pages and data.get('next') and len(songs) >= 1000:
-            raise MusicError('This album has more tracks than one download can save.')
-        if not all_pages or not data.get('next') or not raw_items:
-            break
-        offset += len(raw_items)
-    return songs
-
-
 def catalog_artist_records(artist_ids, artist_names=None):
     ids = []
     for value in artist_ids or []:
@@ -638,17 +497,6 @@ def catalog_artist_records(artist_ids, artist_names=None):
     return records
 
 
-def unique_songs(songs):
-    output = []
-    seen = set()
-    for song in songs:
-        key = str(song.get('id') or '')
-        if key and key not in seen:
-            output.append(song)
-            seen.add(key)
-    return output
-
-
 def catalog_artist_id(item):
     """Apple ID of an artist record, searching by name for rows without one."""
     artist_id = str(item.get('id') or '')
@@ -656,73 +504,6 @@ def catalog_artist_id(item):
         return artist_id
     matches = find_apple_artists(str(item.get('name') or ''))
     return str(matches[0].get('id') or '') if matches else ''
-
-
-def artist_details(item):
-    artist_id = safe_catalog_id(catalog_artist_id(item))
-    artist_data = apple_url('/artists/' + artist_id).get('data') or []
-    artist = normalize_apple(artist_data[0], 'artists') if artist_data else item
-    album_page = apple_artist_albums(artist_id)
-    warning = ''
-    try:
-        top = apple_url('/artists/' + artist_id + '/view/top-songs', {'limit': 25})
-        songs, _, cursor = apple_songs(top)
-    except MusicError:
-        songs, cursor = [], ''
-        warning = 'Top songs could not load. Select an album to browse its tracks.'
-    return {
-        'artist': artist,
-        'albums': album_page['items'],
-        'albumPaging': {
-            'artistId': artist_id,
-            'offset': album_page['offset'],
-            'hasMore': album_page['hasMore'],
-        },
-        'songPaging': {
-            'artistId': artist_id,
-            'cursor': cursor,
-            'albumOffset': 0,
-            'hasMore': bool(cursor or album_page['items']),
-        },
-        'songs': unique_songs(songs),
-        'warning': warning,
-    }
-
-
-def artist_songs_page(args):
-    artist_id = safe_catalog_id(args.get('artistId'))
-    cursor = str(args.get('cursor') or '')
-    album_offset = max(0, int(args.get('albumOffset') or 0))
-    if cursor:
-        songs, _, next_cursor = apple_songs(apple_artist_song_cursor(artist_id, cursor))
-        return {
-            'items': unique_songs(songs),
-            'cursor': next_cursor,
-            'albumOffset': album_offset,
-            'hasMore': True,
-        }
-    # The top-songs view is a ranking, not the artist's full catalogue. Fetch a
-    # small album batch only when the Songs pane actually reaches its end.
-    page = apple_artist_albums(artist_id, offset=album_offset, limit=2)
-    albums = page['items']
-    with ThreadPoolExecutor(max_workers=min(2, len(albums) or 1)) as pool:
-        futures = [pool.submit(tracks_for_album, album) for album in albums]
-        songs = []
-        failures = 0
-        for future in futures:
-            try:
-                songs.extend(future.result())
-            except MusicError:
-                failures += 1
-    if failures and not songs:
-        raise MusicError('Album tracks could not load. Reopen the artist to retry.')
-    return {
-        'items': unique_songs(songs),
-        'cursor': '',
-        'albumOffset': page['offset'],
-        'hasMore': page['hasMore'],
-        'warning': 'Some album tracks could not load.' if failures else '',
-    }
 
 
 def artist_info(item):
@@ -749,313 +530,500 @@ def artist_info(item):
     return {'artist': artist, 'available': has_info}
 
 
-def artist_albums_page(args):
-    return apple_artist_albums(args.get('artistId'), offset=args.get('offset') or 0)
-
-
-def album_details(item, include_tracks=True):
-    album_id = str(item.get('id') or '')
-    if str(item.get('source') or '') != 'apple' or not re.fullmatch(
-        r'[0-9]{1,32}', album_id
-    ):
-        query = ' '.join(
-            part
-            for part in (str(item.get('artist') or ''), str(item.get('title') or ''))
-            if part
-        )
-        matches = (
-            apple_url('/search', {'term': query, 'types': 'albums', 'limit': 25})
-            .get('results', {})
-            .get('albums', {})
-            .get('data', [])
-        )
-        wanted_title = normalized(item.get('title'))
-        wanted_artist = normalized(item.get('artist'))
-        match = next(
-            (
-                raw
-                for raw in matches
-                if normalized((raw.get('attributes') or {}).get('name')) == wanted_title
-                and (
-                    not wanted_artist
-                    or normalized((raw.get('attributes') or {}).get('artistName'))
-                    == wanted_artist
-                )
-            ),
-            None,
-        )
-        album_id = str(match.get('id') or '') if match else ''
-    album_id = safe_catalog_id(album_id)
-    album_data = apple_url('/albums/' + album_id).get('data') or []
-    album = normalize_apple(album_data[0], 'albums') if album_data else item
-    artists = (
-        catalog_artist_records(album.get('artistIds'), album.get('artists'))
-        if include_tracks
-        else []
+@lru_cache(maxsize=256)
+def official_video(identity, title, artist, channel):
+    response = invoke(
+        COMMANDS,
+        youtube('playback'),
+        dict(
+            op='official-video',
+            videoId=identity,
+            title=title,
+            artist=artist,
+            artistId=channel,
+        ),
     )
-    return {
-        'album': album,
-        'artists': artists,
-        'songs': tracks_for_album(album) if include_tracks else [],
-    }
+    video = response.get('videoId')
+    return (
+        video
+        if isinstance(video, str) and re.fullmatch(r'[A-Za-z0-9_-]{11}', video)
+        else ''
+    )
 
 
-def download_providers(kind):
-    return [
-        p
-        for p in music_config()['providers']
-        if any(
-            action + '.' + kind in p['capabilities'] for action in ('open', 'download')
+def thumbnail(value):
+    url = safe_url(value)
+    if (
+        url.startswith('https://')
+        and len(url) <= 2048
+        and urllib.parse.urlsplit(url).hostname.endswith(
+            ('.googleusercontent.com', '.ytimg.com', '.ggpht.com')
         )
-    ]
-
-
-def download_capabilities():
-    return {
-        kind: [
-            dict(
-                id=p['id'], name=p['name'], external='open.' + kind in p['capabilities']
-            )
-            for p in download_providers(kind)
-        ]
-        for kind in ('track', 'album')
-    }
-
-
-def save_stream_track(track, provider, directory):
-    title = str(track.get('title') or '').strip()
-    artist = str(track.get('artist') or '').strip()
-    album = str(track.get('album') or '').strip()
-    release_date = str(track.get('releaseDate') or '').strip()[:10]
-    if not (
-        title and artist and album and re.fullmatch(r'\d{4}-\d{2}-\d{2}', release_date)
     ):
-        raise MusicError(
-            'A song needs a title, artist, album, and full release date to save to Music.'
+        return url
+    return ''
+
+
+def field(value, limit, optional=False):
+    if (
+        not isinstance(value, str)
+        or len(value) > limit
+        or re.search(r'[\x00-\x1f\x7f-\x9f]', value)
+        or (not optional and not value.strip())
+    ):
+        raise MusicError('Invalid catalogue field.')
+    return value
+
+
+def catalogue_request(args):
+    provider = youtube('catalogue', args.get('providerId'))
+    if args['op'] == 'official-video':
+        item = args.get('item')
+        identity = song_id(item)
+        return dict(
+            videoId=official_video(
+                identity,
+                item.get('title', ''),
+                (item.get('artistNames') or [''])[0],
+                item.get('artistId', ''),
+            )
         )
-    stem = f'{safe_name(title)} - {safe_name(artist)} - {safe_name(album)} ({release_date})'
-    check_cancelled()
-    progress(detail='Saving ' + title)
-    resolved = resolve_track(track, providers=[provider], local_first=False)
-    headers = clean_headers(resolved.get('headers'))
-    command = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y']
-    if not any(name.lower() == 'user-agent' for name in headers):
-        command += ['-user_agent', USER_AGENT]
-    input_index = len(command)
-    input_owner = 'download-' + uuid.uuid4().hex
-    command += ['-map', '0:a:0', '-c:a', 'flac', '-f', 'flac']
-    for key, value in dict(
-        title=title,
-        artist=artist,
-        album=album,
-        date=release_date,
-        genre='; '.join(track.get('genreNames') or []),
-    ).items():
-        command += ['-metadata', key + '=' + value]
-    directory.mkdir(parents=True, exist_ok=True)
-    with _download_processes_lock:
-        check_cancelled()
-        with tempfile.NamedTemporaryFile(
-            prefix='.music-', suffix='.flac', dir=directory, delete=False
-        ) as output:
-            temporary = Path(output.name)
-        progress_path = temporary.with_suffix('.progress')
-        _download_partials.update((temporary, progress_path))
-    process = None
-    job = current_job()
-    if job:
-        command += ['-progress', str(progress_path), '-stats_period', '0.5']
-    try:
-        source_url = STREAMS.provider_url(
-            resolved['url'], {'User-Agent': USER_AGENT, **headers}
+
+    if args['op'] == 'catalogue-open':
+        result = invoke(
+            COMMANDS, provider, dict(op=args['op'], id=field(args.get('itemId'), 256))
         )
-        STREAMS.bind(input_owner, source_url)
-        command[input_index:input_index] = ['-i', source_url]
+        url = safe_url(result.get('url'))
+        if not url.startswith('https://'):
+            raise MusicError('Invalid catalogue link.')
+        return open_browser(url)
+
+    if args['op'] == 'download-formats':
+        provider = youtube('download.track')
+        identity = song_id(args.get('item'))
+        request = dict(op=args['op'], videoId=identity)
+        if args.get('verify') is True:
+            request['verify'] = True
         try:
-            with _download_processes_lock:
-                check_cancelled()
-                process = subprocess.Popen(
-                    command + [str(temporary)],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
-                _download_processes.add(process)
-        except FileNotFoundError as error:
-            raise MusicError('Install ffmpeg to save music streams.') from error
-        try:
-            if not job:
-                process.communicate(timeout=1800)
-            else:
-                deadline = time.monotonic() + 1800
-                base = job.snapshot()['done']
-                duration = float(track.get('duration') or 0)
-                while True:
-                    check_cancelled()
-                    try:
-                        process.communicate(timeout=0.5)
-                        break
-                    except subprocess.TimeoutExpired:
-                        if time.monotonic() > deadline:
-                            raise
-                        if progress_path.exists() and duration > 0:
-                            text = progress_path.read_text()[-8192:]
-                            values = re.findall(r'out_time_us=(\d+)', text)
-                            if values:
-                                fraction = min(
-                                    0.99, int(values[-1]) / 1000000 / duration
-                                )
-                                progress(done=base + fraction)
-        except subprocess.TimeoutExpired as error:
-            process.kill()
-            process.communicate()
-            raise MusicError('Saving this music stream timed out.') from error
-        if process.returncode != 0 or temporary.stat().st_size == 0:
-            raise MusicError("The configured provider's stream could not be saved.")
-        check_cancelled()
-        for number in range(1, 1001):
-            suffix = '' if number == 1 else f' ({number})'
-            target = directory / (stem + suffix + '.flac')
-            try:
-                place(temporary, target)
-                library = local_library()
-                with library.db() as db:
-                    db.execute(
-                        'INSERT OR REPLACE INTO local_files VALUES (?,?,?,?,?,?)',
-                        (
-                            'music',
-                            str(track['id']),
-                            0,
-                            0,
-                            str(target),
-                            json.dumps(dict(track, kind='music')),
-                        ),
-                    )
-                return str(target)
-            except FileExistsError:
+            response = invoke(COMMANDS, provider, request)
+        except ProviderError:
+            raise MusicError('YouTube Music could not list audio formats.') from None
+        formats = response.get('formats')
+        if not isinstance(formats, list) or len(formats) > 100:
+            raise MusicError('YouTube Music returned invalid audio formats.')
+        normalized = []
+        seen = set()
+        for item in formats:
+            if not isinstance(item, dict):
                 continue
-        raise MusicError('Too many copies of this song already exist in Music.')
-    finally:
-        if process is not None:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            with _download_processes_lock:
-                _download_processes.discard(process)
-        temporary.unlink(missing_ok=True)
-        progress_path.unlink(missing_ok=True)
-        with _download_processes_lock:
-            _download_partials.difference_update((temporary, progress_path))
-        STREAMS.release(input_owner)
+            identifier = item.get('id')
+            name = item.get('name')
+            extension = item.get('ext')
+            size = item.get('size', 0)
+            if (
+                not isinstance(identifier, str)
+                or not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', identifier)
+                or identifier in seen
+                or not isinstance(name, str)
+                or not name.strip()
+                or len(name) > 128
+                or not isinstance(extension, str)
+                or not re.fullmatch(r'[a-z0-9]{2,8}', extension)
+                or type(size) is not int
+                or not 0 <= size <= 2**53 - 1
+            ):
+                continue
+            seen.add(identifier)
+            normalized.append(
+                dict(id=identifier, name=name.strip(), ext=extension, size=size)
+            )
+        if not normalized:
+            raise MusicError('No downloadable audio formats are available.')
+        return {'formats': normalized}
+
+    operation = args['op']
+    request = dict(op=operation)
+    cursor = ''
+    if operation == 'catalogue-entity':
+        identity = field(args.get('itemId'), 256)
+        if not re.fullmatch(r'(artist|album|playlist):[A-Za-z0-9_-]{1,240}', identity):
+            raise MusicError('Choose a YouTube Music artist, album or playlist.')
+        request['id'] = identity
+    elif operation == 'catalogue-radio':
+        item = args.get('item') or {}
+        if item.get('source') == 'catalogue:youtube':
+            request['videoId'] = song_id(item)
+        else:
+            # A library song is only known to the catalogue by its tags.
+            request.update(
+                title=field(item.get('title'), 512),
+                artist=field(item.get('artist'), 512),
+            )
+    elif operation == 'catalogue-search':
+        cursor = field(args.get('cursor', ''), 2048, True)
+        request.update(query=field(args.get('query'), 256), cursor=cursor)
+        selected = args.get('filter', '')
+        if selected:
+            if selected not in provider.get('filters', []):
+                raise MusicError('Choose an available catalogue filter.')
+            request['filter'] = selected
+    response = invoke(COMMANDS, provider, request)
+    rows = response.get('items')
+    if (
+        not isinstance(rows, list)
+        or len(rows) > (1000 if operation == 'catalogue-entity' else 50)
+        or not all(isinstance(row, dict) for row in rows)
+    ):
+        raise MusicError('Invalid catalogue results.')
+    items = [
+        dict(
+            source='catalogue:' + provider['id'],
+            kind='external',
+            id=field(row.get('id'), 256),
+            title=field(row.get('title'), 512),
+            subtitle=field(row.get('subtitle', ''), 512, True),
+        )
+        for row in rows
+    ]
+    for item, row in zip(items, rows):
+        if cover := thumbnail(row.get('cover')):
+            item['cover'] = cover
+        channel = row.get('artistId')
+        if isinstance(channel, str) and re.fullmatch(r'UC[A-Za-z0-9_-]{22}', channel):
+            item['artistId'] = channel
+            item['artistName'] = field(row.get('artistName', ''), 256, True)
+        if re.fullmatch(r'artist:[A-Za-z0-9_-]{1,240}', item['id']):
+            item['kind'] = 'artist'
+            item['name'] = item['title']
+        if re.fullmatch(r'playlist:[A-Za-z0-9_-]{1,240}', item['id']):
+            item['kind'] = 'playlist'
+        if re.fullmatch(r'album:[A-Za-z0-9_-]{1,240}', item['id']):
+            item['kind'] = 'album'
+            item['artist'] = field(row.get('artist', ''), 512, True)
+            year = row.get('year')
+            if isinstance(year, str) and re.fullmatch('[0-9]{4}', year):
+                item['year'] = int(year)
+        if not re.fullmatch(r'song:[A-Za-z0-9_-]{11}', item['id']):
+            continue
+        item['kind'] = 'song'
+        video = row.get('officialVideo')
+        if isinstance(video, str) and re.fullmatch(r'[A-Za-z0-9_-]{11}', video):
+            item['officialVideo'] = video
+        album_id = row.get('albumId')
+        if isinstance(album_id, str) and re.fullmatch(
+            r'[A-Za-z0-9_-]{1,240}', album_id
+        ):
+            item['albumId'] = 'album:' + album_id
+        recording = row.get('recording')
+        if not isinstance(recording, dict):
+            continue
+        names = recording.get('artistNames')
+        if (
+            isinstance(names, list)
+            and 1 <= len(names) <= 24
+            and all(
+                isinstance(name, str) and name.strip() and len(name) <= 256
+                for name in names
+            )
+        ):
+            item['artistNames'] = names
+            item['artist'] = ', '.join(names)
+        album = recording.get('album')
+        if isinstance(album, str) and len(album) <= 512:
+            item['album'] = album
+        duration = recording.get('duration')
+        if type(duration) is int and 0 <= duration <= 86400:
+            item['duration'] = duration
+        for key in ('trackNumber', 'trackTotal'):
+            if type(recording.get(key)) is int and 0 < recording[key] <= 9999:
+                item[key] = recording[key]
+        album_artist = recording.get('albumArtist')
+        if isinstance(album_artist, str) and 0 < len(album_artist) <= 512:
+            item['albumArtist'] = album_artist
+        year = recording.get('year')
+        if isinstance(year, str) and re.fullmatch('[0-9]{4}', year):
+            item['releaseDate'] = year
+    if operation == 'catalogue-radio':
+        return dict(items=[item for item in items if item['kind'] == 'song'])
+    if operation == 'catalogue-entity':
+        return dict(
+            songs=[item for item in items if item['kind'] == 'song'],
+            albums=[item for item in items if item['kind'] == 'album'],
+            cover=thumbnail(response.get('cover')),
+            biography=field(response.get('biography', ''), 8192, True),
+        )
+    next_cursor = field(response.get('cursor', ''), 2048, True)
+    if next_cursor and next_cursor == cursor:
+        raise MusicError('The catalogue repeated a page.')
+    return dict(items=items, cursor=next_cursor, hasMore=bool(items and next_cursor))
+
+
+def search_page(args):
+    """Use Apple metadata for constraints absent from YouTube Music search."""
+    category = args['category']
+    if (
+        args.get('genreName')
+        or args.get('requireReleaseDate')
+        or args.get('requireYear')
+    ):
+        items, _, _ = apple_search_page(args['query'], category)
+        if args.get('genreName'):
+            items = [item for item in items if genre_matches(item, args['genreName'])]
+        return dict(items=items)
+    try:
+        page = catalogue_request(
+            dict(
+                op='catalogue-search',
+                providerId='youtube',
+                query=args['query'],
+                filter=category.title(),
+            )
+        )
+    except ProviderError as error:
+        raise MusicError(str(error)) from None
+    page['items'] = [
+        item for item in page['items'] if item['id'].startswith(category[:-1] + ':')
+    ]
+    return page
 
 
 def stop_downloads(*_):
     JOBS.stop()
     COMMANDS.close()
+    JOBS.executor.shutdown(wait=True, cancel_futures=True)
     STREAMS.close()
-    with _download_processes_lock:
-        processes = list(_download_processes)
-        partials = list(_download_partials)
-    for process in processes:
-        if process.poll() is None:
-            process.terminate()
-    for process in processes:
-        try:
-            process.wait(timeout=0.3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=0.3)
-    for path in partials:
-        path.unlink(missing_ok=True)
     for path in player_ipc.directory().glob('mpv-*.sock'):
         player_ipc.cleanup(path)
 
 
-def save_track(track, provider, directory):
-    job = current_job()
-    base = job.snapshot()['done'] if job else 0
-    # A retried album or a second click reuses songs that are already saved.
-    if saved := local_library().files({**track, 'kind': 'music'}):
-        progress(done=base + 1)
-        return saved[0]['path']
-    check_cancelled()
-    path = save_stream_track(track, provider, directory)
-    progress(done=base + 1)
+# Containers the library and Nextcloud Music index, by codec.
+CONTAINERS = {'opus': '.opus', 'aac': '.m4a'}
+
+
+def repackage(source, codec):
+    """Audio packets stay unchanged; only the container around them is replaced."""
+    from spaces.music import local_files
+
+    suffix = CONTAINERS.get(codec)
+    if not suffix:
+        raise MusicError('Music cannot store this audio format.')
+    if source.suffix.lower() == suffix:
+        return source
+    target = source.with_name('song' + suffix)
+    command = ['ffmpeg', '-v', 'error', '-nostdin', '-n', '-i', str(source)]
+    command += ['-map', '0:a:0', '-map_metadata', '-1', '-c', 'copy', str(target)]
+    if local_files.run(command, 300)[0] or not target.is_file():
+        raise MusicError('The downloaded audio could not be saved.')
+    return target
+
+
+def download_cover(item, directory):
+    """Embed-sized artwork. A song is still worth keeping without it."""
+    url = re.sub(r'=w\d+-h\d+', '=w1000-h1000', thumbnail(item.get('cover')))
+    if not url:
+        return None
+    try:
+        data = request_body(url, {'Accept': 'image/*'})
+        path = directory / 'cover'
+        path.write_bytes(data)
+    except (MusicError, OSError):
+        return None
     return path
 
 
-def save_stream_download(kind, item, provider):
-    if kind not in ('track', 'album') or not isinstance(item, dict):
-        raise MusicError('Choose a song or album to download.')
-    if not shutil.which('ffmpeg'):
-        raise MusicError('Install ffmpeg to save music streams.')
-    directory = xdg_dir('XDG_MUSIC_DIR', 'Music')
-    if kind == 'track':
-        progress(total=1, unit='tracks')
-        try:
-            path = save_track(item, provider, directory)
-        except OSError as error:
-            raise MusicError('Could not write the music download.') from error
-        return {'saved': 1, 'failed': 0, 'path': path}
+def download_tags(item, response):
+    """Catalogue names, with the exact release date its label published."""
+    album = ''.join(filter(str.isprintable, str(response.get('album') or '')))
+    date = re.fullmatch(
+        r'(\d{4})(\d{2})(\d{2})', str(response.get('releaseDate') or '')
+    )
+    track = str(item.get('trackNumber') or '')
+    if track and item.get('trackTotal'):
+        track += '/' + str(item['trackTotal'])
+    values = dict(
+        title=item.get('title'),
+        artist=item.get('artist'),
+        album=item.get('album') or album[:512],
+        album_artist=item.get('albumArtist'),
+        date='-'.join(date.groups()) if date else item.get('releaseDate'),
+        track=track,
+    )
+    return {key: str(value) for key, value in values.items() if value}
 
-    details = album_details(item, include_tracks=False)
-    album = details.get('album') or item
-    tracks = tracks_for_album(album, all_pages=True)
-    if not tracks:
-        raise MusicError('No tracks were found for this album.')
+
+def youtube_download(item, provider, format_id, position=None):
+    """Save one song in Music; position is its (index, count) in a collection."""
+    identity = song_id(item)
+    if not isinstance(format_id, str) or not re.fullmatch(
+        r'[A-Za-z0-9._-]{1,64}', format_id
+    ):
+        raise MusicError('Choose an available YouTube Music audio format.')
+    from spaces.music import local_files, tags
+
+    directory = xdg_dir('XDG_MUSIC_DIR', 'Music')
+    title = item['title']
+
+    def report(detail, done=0, total=0):
+        if position:
+            index, count = position
+            progress(
+                detail=detail,
+                done=index + (min(1, done / total) if total else 0),
+                total=count,
+                unit='tracks',
+            )
+        else:
+            progress(detail=detail, done=done, total=total, unit='bytes')
+
     try:
         directory.mkdir(parents=True, exist_ok=True)
+        report('Preparing ' + title)
+        with tempfile.TemporaryDirectory(
+            prefix='.music-download-', dir=directory
+        ) as work:
+            workdir = Path(work)
+            progress_path = workdir / 'progress.json'
+
+            def update_progress():
+                try:
+                    value = json.loads(progress_path.read_text(encoding='utf-8'))
+                    done, total = value.get('downloaded'), value.get('total')
+                except (OSError, ValueError, AttributeError):
+                    return
+                if type(done) is int and done >= 0:
+                    report(
+                        'Downloading ' + title,
+                        done,
+                        total if type(total) is int and total > 0 else 0,
+                    )
+
+            try:
+                response = COMMANDS.call(
+                    provider,
+                    {
+                        'op': 'download',
+                        'videoId': identity,
+                        'formatId': format_id,
+                        'outputTemplate': str(workdir / 'audio.%(ext)s'),
+                        'progressPath': str(progress_path),
+                    },
+                    timeout=1800,
+                    cancelled=check_cancelled,
+                    on_poll=update_progress,
+                )
+            except ProviderError:
+                check_cancelled()
+                raise MusicError(
+                    'Download failed. Reopen the download menu to check available formats.'
+                ) from None
+            check_cancelled()
+            try:
+                source = Path(response.get('filename'))
+                if (
+                    source.parent != workdir
+                    or source.stem != 'audio'
+                    or source.is_symlink()
+                    or not source.is_file()
+                    or not source.stat().st_size
+                ):
+                    raise ValueError
+            except (OSError, TypeError, ValueError):
+                raise MusicError(
+                    'YouTube Music did not create a valid audio file.'
+                ) from None
+            source = repackage(source, tags.read(source, local_files.run)['codec'])
+            metadata = download_tags(item, response)
+            cover = download_cover(item, workdir)
+
+            def tag(artwork):
+                tags.write(
+                    source,
+                    metadata,
+                    local_files.run,
+                    local_files.signature,
+                    local_files.register,
+                    local_files.unregister,
+                    artwork,
+                )
+
+            try:
+                tag(cover and str(cover))
+            except MusicError:
+                if not cover:
+                    raise
+                tag(None)
+            check_cancelled()
+            stem = ' - '.join(
+                safe_name(metadata[key])
+                for key in ('title', 'artist', 'album')
+                if key in metadata
+            )
+            if metadata.get('date'):
+                stem += f' ({metadata["date"]})'
+            for number in range(1, 1001):
+                suffix = '' if number == 1 else f' ({number})'
+                target = directory / fit(stem, suffix + source.suffix)
+                try:
+                    place(source, target)
+                except FileExistsError:
+                    continue
+                local_files.remember_saved(item['id'], target)
+                if not position:
+                    progress(total=1, done=1, unit='tracks', detail='Saved ' + title)
+                return {'saved': 1, 'failed': 0, 'path': str(target)}
+            raise MusicError('Too many copies of this song already exist in Music.')
     except OSError as error:
         raise MusicError('Could not write the music download.') from error
-    progress(total=len(tracks), unit='tracks')
-    saved = 0
-    first_failure = None
-    for index, track in enumerate(tracks):
+
+
+def youtube_download_all(songs, provider):
+    """Save a collection in the best format, reusing songs saved before."""
+    if not isinstance(songs, list) or not 1 <= len(songs) <= 500:
+        raise MusicError('There are no songs to download.')
+    from spaces.music import local_files
+
+    for item in songs:
+        song_id(item)
+    saved = failed = consecutive = 0
+    for index, item in enumerate(songs):
         check_cancelled()
-        progress(done=index)
-        try:
-            save_track(track, provider, directory)
+        progress(
+            done=index,
+            total=len(songs),
+            unit='tracks',
+            detail='Saving ' + item['title'],
+        )
+        if local_files.is_saved(item['id']):
             saved += 1
-        except SessionRequired:
-            if not saved:
-                raise
-            break
-        except (MusicError, OSError) as error:
-            if first_failure is None:
-                first_failure = error
             continue
-    if not saved:
-        if isinstance(first_failure, MusicError):
-            raise first_failure
-        raise MusicError('Could not write the music download.')
-    return {'saved': saved, 'failed': len(tracks) - saved, 'path': str(directory)}
+        try:
+            youtube_download(item, provider, 'best', (index, len(songs)))
+            saved += 1
+            consecutive = 0
+        except MusicError:
+            failed += 1
+            consecutive += 1
+            # A run of failures means no connection rather than missing songs.
+            if consecutive == 3:
+                break
+    if saved < len(songs):
+        raise MusicError(
+            f'{saved} of {len(songs)} songs are in Music. Retry to fetch the rest.'
+        )
+    progress(done=len(songs), total=len(songs), unit='tracks', detail='Saved')
+    return {'saved': saved, 'failed': failed, 'path': ''}
 
 
 def open_download(args):
-    kind = args.get('kind')
-    item = args.get('item')
-    if kind not in ('track', 'album') or not isinstance(item, dict):
-        raise MusicError('Choose a song or album to download.')
-    provider = next(
-        (p for p in download_providers(kind) if p['id'] == args.get('providerId')), None
-    )
-    if provider is None:
-        raise MusicError('Choose an available download provider.')
-    if 'download.' + kind in provider['capabilities']:
-        return save_stream_download(kind, item, provider)
-    try:
-        response = invoke(
-            COMMANDS, provider, {'op': 'open', 'kind': kind, 'item': item}
-        )
-    except ProviderError:
-        raise MusicError('Could not resolve the download page.') from None
-    url = safe_url(response.get('url'))
-    if not url:
-        raise MusicError('The download page address is invalid.')
+    provider = youtube('download.track', args.get('providerId'))
+    if args.get('kind') == 'collection':
+        return youtube_download_all(args.get('items'), provider)
+    if args.get('kind') != 'track':
+        raise MusicError('Choose a song to download.')
+    return youtube_download(args.get('item'), provider, args.get('formatId'))
+
+
+def open_browser(url):
     try:
         subprocess.Popen(
             ['uwsm', 'app', '-t', 'service', '--', *browser_argv('music', url)],
@@ -1065,7 +1033,7 @@ def open_download(args):
             start_new_session=True,
         )
     except (OSError, ValueError) as error:
-        raise MusicError('Could not open the download URL.') from error
+        raise MusicError('Could not open the browser.') from error
     return {'started': True}
 
 
@@ -1157,142 +1125,91 @@ def lookup_lyrics(song, providers):
         raise MusicError(str(error)) from None
 
 
-def provider_results(provider, query):
-    try:
-        response = invoke(
-            COMMANDS, provider, {'op': 'search', 'query': query, 'limit': 30}
-        )
-    except ProviderError as error:
-        raise MusicError('A configured music provider could not search.') from error
-    results = response.get('results')
-    if not isinstance(results, list):
-        raise MusicError('A music provider returned invalid search results.')
-    return [row for row in results[:100] if isinstance(row, dict)]
-
-
-def provider_stream(provider, candidate):
-    try:
-        response = invoke(
-            COMMANDS,
-            provider,
-            {
-                'op': 'resolve',
-                'ref': candidate.get('ref', candidate.get('id')),
-            },
-        )
-    except ProviderError as error:
-        raise MusicError(
-            'A configured music provider could not resolve this song.'
-        ) from error
-    if response.get('unavailable') == 'session_required':
-        raise SessionRequired(f"{provider['name']} requires a playback session.")
-    url = safe_url(response.get('url'))
-    if not url:
-        raise MusicError('A music provider returned an invalid stream URL.')
-    return {'url': url, 'headers': clean_headers(response.get('headers'))}
-
-
-def local_library():
-    DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
-    DATA.chmod(0o700)
-    library = LocalLibrary(DATA)
-    (DATA / 'library.sqlite').chmod(0o600)
-    return library
-
-
 class TrackUnavailable(MusicError):
-    """Every eligible source was tried for this song."""
+    """The catalogue could not supply this recording; others may still play."""
 
 
-class SessionRequired(TrackUnavailable):
-    """The selected provider needs a session for all tracks."""
+class StreamCache:
+    """Resolved recordings, shared by preloading and playback until they expire."""
+
+    # Enough for the song itself and a long pause.
+    MARGIN = 3600
+    LIMIT = 64
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries = OrderedDict()
+
+    def get(self, identity, resolve, fresh=False):
+        """(stream, reused). Concurrent callers share one resolution."""
+        with self.lock:
+            entry = self.entries.get(identity)
+            if entry and entry.done():
+                expires = entry.result().get('expiresAt', 0)
+                if fresh or expires - self.MARGIN <= time.time():
+                    entry = None
+            if entry is None:
+                owned = self.entries[identity] = Future()
+                self.entries.move_to_end(identity)
+                while len(self.entries) > self.LIMIT:
+                    self.entries.popitem(last=False)
+        if entry:
+            return entry.result(), True
+        try:
+            owned.set_result(resolve())
+        except BaseException as error:
+            # Failures are never remembered, only passed to whoever waits.
+            with self.lock:
+                if self.entries.get(identity) is owned:
+                    del self.entries[identity]
+            owned.set_exception(error)
+            raise
+        return owned.result(), False
 
 
-def resolve_track(track, providers=None, local_first=True, deadline=None, cursor=None):
-    if local_first and not cursor:
-        local_files = local_library().files({**track, 'kind': 'music'})
-        if local_files:
-            return {'url': local_files[0]['path'], 'headers': {}}
-    if providers is None:
-        providers = [
-            p for p in music_config()['providers'] if 'playback' in p['capabilities']
-        ]
-    if not providers:
-        raise MusicError('No playback providers are configured in providers.json.')
-    if cursor is not None and (
-        type(cursor) is not int or not 0 <= cursor < len(providers)
-    ):
-        raise MusicError('Invalid playback provider position.')
-    title = str(track.get('title') or '').strip()
-    artist = str(track.get('artist') or '').strip()
-    isrc = str(track.get('isrc') or '').strip()
-    if not title or not artist:
-        raise TrackUnavailable(
-            'This song does not have enough information to find a stream.'
+RESOLVED = StreamCache()
+
+
+def provider_time(value):
+    return value if type(value) is int and value > 0 else 0
+
+
+def resolve_track(track, fresh=False):
+    """(stream, reused) for a catalogue song."""
+    identity = song_id(track)
+    provider = youtube('playback')
+
+    def resolve():
+        try:
+            response = invoke(COMMANDS, provider, dict(op='resolve', ref=identity))
+        except ProviderError:
+            raise TrackUnavailable('YouTube Music could not play this song.') from None
+        url = safe_url(response.get('url'))
+        if not url:
+            raise TrackUnavailable('YouTube Music returned an invalid stream.')
+        alternatives = response.get('alternatives')
+        return dict(
+            url=url,
+            headers=clean_headers(response.get('headers')),
+            availableAt=provider_time(response.get('availableAt')),
+            expiresAt=provider_time(response.get('expiresAt')),
+            alternatives=[
+                (
+                    candidate,
+                    clean_headers(row.get('headers')),
+                    provider_time(row.get('availableAt')),
+                )
+                for row in (alternatives[:10] if isinstance(alternatives, list) else [])
+                if isinstance(row, dict)
+                and (candidate := safe_url(row.get('url'))).startswith('https://')
+            ],
         )
-    # Some providers search one field rather than a combined artist/title phrase.
-    # A title-only fallback still has to pass the same artist/ISRC match score.
-    queries = ([isrc] if isrc else []) + [f'{artist} {title}', title]
-    provider_errors = 0
 
-    def bounded(provider):
-        if deadline is None:
-            return provider
-        remaining = deadline - time.monotonic()
-        if remaining < 1:
-            raise MusicError('The playback providers took too long to answer.')
-        return provider | dict(timeout=min(provider.get('timeout', 24), remaining))
-
-    for index in range(cursor or 0, len(providers)):
-        check_cancelled()
-        # Continue in a fresh worker request before the shell's request timeout.
-        if (
-            cursor is not None
-            and index > cursor
-            and deadline is not None
-            and deadline - time.monotonic() < 1
-        ):
-            return {'nextProvider': index}
-        provider = providers[index]
-        for query in queries:
-            try:
-                candidates = provider_results(bounded(provider), query)
-            except MusicError:
-                provider_errors += 1
-                break
-            ranked = sorted(
-                candidates, key=lambda item: score_candidate(track, item), reverse=True
-            )
-            if not ranked or score_candidate(track, ranked[0]) < 120:
-                continue
-            try:
-                result = provider_stream(bounded(provider), ranked[0])
-                if cursor is not None:
-                    result['nextProvider'] = (
-                        index + 1 if index + 1 < len(providers) else 0
-                    )
-                return result
-            except SessionRequired:
-                if len(providers) == 1:
-                    raise
-                provider_errors += 1
-                break
-            except MusicError:
-                provider_errors += 1
-                break
-    if provider_errors:
-        raise TrackUnavailable(
-            'The configured playback providers could not resolve this song.'
-        )
-    raise TrackUnavailable(
-        'No configured playback provider found a confident match for this song.'
-    )
+    return RESOLVED.get(identity, resolve, fresh)
 
 
 player_ipc = MpvIpc('music')
 MPRIS = MprisService()
-# Bound each request independently of the number of registered providers.
-PLAY_RESOLVE_SECONDS = 35
 
 
 def player_socket():
@@ -1301,11 +1218,12 @@ def player_socket():
 
 def start_player(args):
     track = args.get('track')
-    if not isinstance(track, dict):
+    if not isinstance(track, dict) or track.get('kind') != 'song':
         raise MusicError('No song was selected.')
     mpv = shutil.which('mpv')
     if not mpv:
         raise MusicError('Install mpv to play music.')
+    reused = False
     if track.get('source') == 'mpris-uri':
         uri = str(track.get('uri') or '')
         parsed = urllib.parse.urlsplit(uri)
@@ -1332,32 +1250,42 @@ def start_player(args):
             raise MusicError('The local song is no longer available.')
         ipc_path = player_socket()
         resolved = {'url': str(path) if path else STREAMS.url(track), 'headers': {}}
+    elif track.get('source') == 'local' and Path(track.get('localPath', '')).is_file():
+        resolved = {'url': track['localPath'], 'headers': {}}
+        ipc_path = player_socket()
+    elif track.get('videoId'):
+        from spaces.streaming.player import player_command as video_command
+        from spaces.streaming.youtube import watch_url
+
+        song_id(track)
+        youtube('playback')
+        video = track['videoId']
+        if not isinstance(video, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video):
+            raise MusicError('Invalid music video.')
+        path = player_socket()
+        command = video_command(mpv, DATA, path, track['title'], False, 'Music')
+        command.extend(
+            [
+                '--ytdl-format=bestvideo+bestaudio/best',
+                '--ytdl-raw-options-append=check-formats=',
+            ]
+        )
+        return dict(command=[*command, '--', watch_url(video)], ipcPath=path)
     else:
-        if (
-            track.get('source') == 'local'
-            and Path(track.get('localPath', '')).is_file()
-        ):
-            resolved = {'url': track['localPath'], 'headers': {}}
-        else:
-            try:
-                resolved = resolve_track(
-                    track,
-                    deadline=time.monotonic() + PLAY_RESOLVE_SECONDS,
-                    cursor=args.get('providerIndex', 0),
-                )
-            except TrackUnavailable as error:
-                return {'unavailable': str(error)}
-            if 'url' not in resolved:
-                return resolved
+        try:
+            resolved, reused = resolve_track(track, args.get('fresh') is True)
+        except TrackUnavailable as error:
+            return {'unavailable': str(error)}
         ipc_path = player_socket()
     stream_url = resolved['url']
     if track.get('source') == 'nextcloud':
         STREAMS.bind(ipc_path, stream_url)
-    # A missing local copy may have resolved to a private provider stream.
     elif urllib.parse.urlsplit(stream_url).scheme in ('https', 'http'):
         stream_url = STREAMS.provider_url(
             stream_url,
             {'User-Agent': USER_AGENT, **clean_headers(resolved.get('headers'))},
+            resolved.get('alternatives', ()),
+            resolved.get('availableAt', 0),
         )
         STREAMS.bind(ipc_path, stream_url)
     title = str(track.get('title') or 'Music').replace('\n', ' ').strip()
@@ -1380,10 +1308,7 @@ def start_player(args):
         command.append(f'--volume={min(100, max(0, round(volume)))}')
     user_agent = USER_AGENT
     command.extend(('--user-agent=' + user_agent, '--', stream_url))
-    result = {'command': command, 'ipcPath': ipc_path}
-    if 'nextProvider' in resolved:
-        result['nextProvider'] = resolved['nextProvider']
-    return result
+    return {'command': command, 'ipcPath': ipc_path, 'reused': reused}
 
 
 def player_state(args):
@@ -1392,9 +1317,11 @@ def player_state(args):
     if paused is None:
         return {'ready': False}  # mpv has not opened its socket yet, or has exited.
     volume = player_ipc.property(path, 'volume')
+    position = player_ipc.property(path, 'time-pos')
     return {
         'ready': True,
-        'position': float(player_ipc.property(path, 'time-pos') or 0),
+        'mediaReady': position is not None,
+        'position': float(position or 0),
         'duration': float(player_ipc.property(path, 'duration') or 0),
         'paused': bool(paused),
         'volume': float(volume) if volume is not None else None,
@@ -1524,8 +1451,26 @@ def dispatch(args):
         settings = read_json(CONFIG / 'music-ui.json', {})
         # Validate before publishing a normalized snapshot.
         settings = settings_save(settings)
-        local_library()
-        return dict(settings=settings)
+        try:
+            catalogues = [
+                {key: p[key] for key in ('id', 'name', 'filters') if key in p}
+                | {'downloadTrack': 'download.track' in p['capabilities']}
+                for p in music_config()['catalogues'].values()
+            ]
+        except MusicError as error:
+            # A broken registry must not prevent My Library from opening.
+            return dict(settings=settings, catalogues=[], catalogueError=str(error))
+        return dict(settings=settings, catalogues=catalogues)
+    if operation in (
+        'catalogue-search',
+        'catalogue-releases',
+        'catalogue-entity',
+        'catalogue-radio',
+        'catalogue-open',
+        'download-formats',
+        'official-video',
+    ):
+        return catalogue_request(args)
     if operation == 'settings-save':
         return settings_save(args.get('settings'))
     if operation == 'jobs':
@@ -1536,22 +1481,8 @@ def dispatch(args):
         return JOBS.start(
             str(args.get('title') or 'Save music'), lambda: open_download(args)
         )
-    if operation == 'search-page':
-        return search_page(args)
-    if operation == 'genres':
-        return load_genres()
-    if operation == 'artist':
-        return artist_details(args.get('artist') or {})
     if operation == 'artist-info':
         return artist_info(args.get('artist') or {})
-    if operation == 'artist-albums-page':
-        return artist_albums_page(args)
-    if operation == 'artist-songs-page':
-        return artist_songs_page(args)
-    if operation == 'album':
-        return album_details(args.get('album') or {})
-    if operation == 'playlist':
-        return playlist_details(args.get('playlist') or {})
     if operation == 'lyrics':
         return fetch_lyrics(args)
     if operation == 'stored-lyrics':
@@ -1564,10 +1495,11 @@ def dispatch(args):
         from spaces.music.file_tags import read
 
         return read(args.get('song') or {})
-    if operation == 'download-capabilities':
-        return download_capabilities()
     if operation == 'play':
         return start_player(args)
+    if operation == 'preload':
+        resolve_track(args.get('track'))
+        return {'ready': True}
     if operation == 'mpris-state':
         MPRIS.update(args.get('state') or {})
         return {'updated': True}
@@ -1594,11 +1526,13 @@ def main():
         # ValueError: Subsonic and Nextcloud account errors and the job queue.
         errors=(MusicError, ValueError),
         latest=(
-            'search-page',
-            'artist',
+            'catalogue-search',
+            'catalogue-releases',
+            'catalogue-entity',
+            'catalogue-radio',
+            'official-video',
+            'preload',
             'artist-info',
-            'album',
-            'playlist',
             'lyrics',
             'stored-lyrics',
             'song-info',
@@ -1615,7 +1549,7 @@ def main():
             'player-cleanup',
             'mpris-state',
         ),
-        enrichment=('file-tags', 'stored-lyrics'),
+        enrichment=('file-tags', 'stored-lyrics', 'official-video', 'preload'),
         scope=request_scope,
         on_started=MPRIS.start,
     )

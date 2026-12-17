@@ -122,22 +122,20 @@ class LyricsCacheTests(unittest.TestCase):
                 local_files, 'cached', return_value=Path('/fixture/song.flac')
             ),
             patch('spaces.music.tags.read', return_value={'tags': {'lyrics': ''}}),
-            patch.object(
-                CloudLibrary,
-                'lyrics',
-                return_value=dict(
-                    available=True,
-                    lyrics='Saved server words',
-                    provider='Song tags',
-                    saved=True,
-                ),
-            ),
+            # Constructing the library itself needs a signed-in account.
+            patch('spaces.music.cloud.CloudLibrary') as library,
             patch.object(
                 backend.audio_lyrics,
                 'request_json',
                 side_effect=AssertionError('Saved server lyrics must win'),
             ),
         ):
+            library.return_value.lyrics.return_value = dict(
+                available=True,
+                lyrics='Saved server words',
+                provider='Song tags',
+                saved=True,
+            )
             self.assertEqual(
                 backend.fetch_lyrics(dict(song=song))['lyrics'], 'Saved server words'
             )
@@ -173,6 +171,21 @@ class LyricsCacheTests(unittest.TestCase):
 
 
 class MusicCoverTests(unittest.TestCase):
+    def test_artist_without_cover_id_uses_artist_info(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = MagicMock()
+            client.account_id = 'fixture-account'
+            library = CloudLibrary(client, Path(directory))
+            artist = dict(kind='artist', id='a', account=client.account_id)
+            with patch.object(
+                library,
+                'artist_info',
+                return_value=dict(artist=dict(cover='file:///portrait')),
+            ) as info:
+                self.assertEqual(library.cover(artist), 'file:///portrait')
+                info.assert_called_once_with(artist)
+                client.request.assert_not_called()
+
     def test_server_artwork_uses_authenticated_transport_and_reuses_album_cache(self):
         with tempfile.TemporaryDirectory() as directory:
             client = MagicMock()

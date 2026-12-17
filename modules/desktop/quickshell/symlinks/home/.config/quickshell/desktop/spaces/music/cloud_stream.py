@@ -5,6 +5,7 @@ import re
 import secrets
 import socket
 import threading
+import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import PurePosixPath
@@ -16,11 +17,23 @@ from integrations.subsonic import MusicError
 from spaces.music.cloud import LibraryClient, identity
 
 
+# Providers can announce when they start serving a URL. Longer waits would
+# outlast the player's own network timeout.
+MAX_WAIT = 12
+RETRY_INTERVAL = 0.4
+
+
 class ProviderSession:
-    def __init__(self, url, headers, base):
+    """One recording: its URL, then alternative encodings, as (url, headers, ready)."""
+
+    def __init__(self, url, headers, base, alternatives=(), ready=0):
         self.url = url
-        self.headers = dict(headers)
         self.base = base
+        self.candidates = iter([(url, headers, ready), *alternatives])
+        self.deadline = time.time() + MAX_WAIT
+        self.settled = False
+        self.next_candidate()
+        self.open_lock = threading.Lock()
         self.references = {}
         self.lock = threading.Lock()
 
@@ -50,7 +63,39 @@ class ProviderSession:
         target = urljoin(url, tail)
         return target if directory and target.startswith(url) else None
 
+    def next_candidate(self):
+        candidate = next(self.candidates, None)
+        if candidate:
+            self.selected, headers, ready = candidate
+            self.headers = dict(headers)
+            self.ready = min(ready, self.deadline)
+        return bool(candidate)
+
     def open(self, url, extra):
+        if url != self.url:
+            return self._open(url, extra)
+        # Only the initial request can switch encodings. Subsequent byte
+        # ranges must address the same file, including after a seek.
+        with self.open_lock:
+            while not self.settled:
+                try:
+                    response = self._open(self.selected, extra)
+                except HTTPError as error:
+                    # A new URL is refused until the provider starts serving it.
+                    early = error.code == 403 and time.time() <= self.ready + 1
+                    if not early and (
+                        error.code not in (403, 404, 410) or not self.next_candidate()
+                    ):
+                        raise
+                    error.close()
+                    if early:
+                        time.sleep(RETRY_INTERVAL)
+                else:
+                    self.settled = True
+                    return response
+        return self._open(self.selected, extra)
+
+    def _open(self, url, extra):
         self.validate_url(url)
         headers = {key.lower(): value for key, value in self.headers.items()}
         for key, value in extra.items():
@@ -261,7 +306,7 @@ class StreamBroker:
             self.tickets[path] = (client, track)
             return f'http://127.0.0.1:{self.server.server_port}{path}'
 
-    def provider_url(self, url, headers):
+    def provider_url(self, url, headers, alternatives=(), ready=0):
         parsed = urlsplit(url)
         if (
             parsed.scheme not in ('https', 'http')
@@ -273,7 +318,9 @@ class StreamBroker:
             self.start()
             path = '/' + secrets.token_urlsafe(24)
             base = f'http://127.0.0.1:{self.server.server_port}{path}'
-            self.tickets[path] = ProviderSession(url, headers, base)
+            self.tickets[path] = ProviderSession(
+                url, headers, base, alternatives, ready
+            )
             return base
 
     def bind(self, ipc, url):

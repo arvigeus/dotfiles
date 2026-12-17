@@ -1595,9 +1595,13 @@ class TorrentBackend:
             try:
                 return [
                     dict(song, kind='music')
-                    for song in search_page({'query': query, 'category': 'songs'})[
-                        'items'
-                    ]
+                    for song in search_page(
+                        {
+                            'query': query,
+                            'category': 'songs',
+                            'requireReleaseDate': True,
+                        }
+                    )['items']
                 ]
             except MusicError as error:
                 raise TorrentError(str(error)) from None

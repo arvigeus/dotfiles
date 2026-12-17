@@ -63,7 +63,16 @@ def publish(source, directory, stem):
     raise StreamingError("Too many files share this download's name.")
 
 
-def download(commands, item, directory, audio=False):
+def download(
+    commands,
+    item,
+    directory,
+    audio=False,
+    format_id=None,
+    start=None,
+    end=None,
+    music_compatible=True,
+):
     directory.mkdir(parents=True, exist_ok=True)
     with commands.staging(directory) as stage:
         output = []
@@ -106,18 +115,37 @@ def download(commands, item, directory, audio=False):
             '-o',
             str(stage / 'media.%(ext)s'),
         ]
-        if audio:
+        if start is not None or end is not None:
             args += [
-                '-f',
-                AUDIO_FORMAT,
-                '--write-thumbnail',
-                '--convert-thumbnails',
-                'jpg',
+                '--download-sections',
+                f'*{start or 0}-{end if end is not None else "inf"}',
+                # Seek points can be 10 seconds apart. Video needs the one before
+                # the cut, but audio can start exactly there.
+                '--downloader-args',
+                'ffmpeg_o:-copypriorss:a 0',
             ]
+        if audio:
+            args += ['-f', format_id or AUDIO_FORMAT]
+            if music_compatible:
+                args += ['--write-thumbnail', '--convert-thumbnails', 'jpg']
         else:
+            selected = next(
+                (
+                    row
+                    for row in item.get('formats', [])
+                    if row['id'] == format_id and not row['audio']
+                ),
+                None,
+            )
             args += [
                 '-f',
-                'bv*+ba/b',
+                (
+                    format_id
+                    if selected and selected['hasAudio']
+                    else format_id + '+bestaudio'
+                )
+                if format_id
+                else 'bv*+ba/b',
                 '--merge-output-format',
                 'mkv',
                 '--remux-video',
@@ -145,7 +173,7 @@ def download(commands, item, directory, audio=False):
         ffprobe = shutil.which('ffprobe')
         if not ffprobe:
             raise StreamingError('Install FFmpeg to verify downloads.')
-        if audio:
+        if audio and music_compatible:
             original = probe_media(commands, ffprobe, source)
             original_audio = [
                 s for s in original.get('streams', []) if s.get('codec_type') == 'audio'
@@ -208,7 +236,7 @@ def download(commands, item, directory, audio=False):
             source = tagged
         probe = probe_media(commands, ffprobe, source)
         streams = probe.get('streams') or []
-        if audio:
+        if audio and music_compatible:
             checked_audio = [s for s in streams if s.get('codec_type') == 'audio']
             if len(checked_audio) != 1 or any(
                 checked_audio[0].get(key) != original_audio[0].get(key)
@@ -240,6 +268,10 @@ def download(commands, item, directory, audio=False):
             stem = ' - '.join(
                 filename(item[key], 60) for key in ('title', 'artist', 'album')
             ) + (f' ({filename(date, 10)})' if date else '')
+        elif audio:
+            if not any(s.get('codec_type') == 'audio' for s in streams):
+                raise StreamingError('The download contains no playable audio.')
+            stem = filename(item['title'], 150) + ' [' + item['id'] + ']'
         else:
             if not any(
                 s.get('codec_type') == 'video'
@@ -248,7 +280,14 @@ def download(commands, item, directory, audio=False):
             ):
                 raise StreamingError('The download contains no playable video.')
             stem = filename(item['title'], 150) + ' [' + item['id'] + ']'
+        if start is not None or end is not None:
+            stem += f' [{start or 0}s-' + ('end]' if end is None else f'{end}s]')
         check_cancelled()
         destination = publish(source, directory, stem)
         # A committed file wins over a cancellation arriving after publication.
-        return dict(path=str(destination), audio=audio, video=item)
+        return dict(
+            path=str(destination),
+            audio=audio,
+            musicCompatible=audio and music_compatible,
+            video=dict(item, formats=[]),
+        )

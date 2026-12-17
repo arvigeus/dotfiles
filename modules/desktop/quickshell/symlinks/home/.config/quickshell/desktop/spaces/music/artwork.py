@@ -21,6 +21,8 @@ def handle(args):
     if args.get('op') != 'cover':
         raise MusicError('Unknown artwork operation.')
     item = args.get('item') or {}
+    if item.get('source') == 'music-local' and item.get('coverPath'):
+        return local_files.cover(dict(item, serverPath=item['coverPath']))
     if item.get('localPath'):
         try:
             if file := local_files.cover(item):

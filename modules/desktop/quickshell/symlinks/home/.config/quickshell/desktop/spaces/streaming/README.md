@@ -14,10 +14,11 @@ Answers are cached. These actions send the video URL and your question to Gemini
 API quotas apply. The key lives in
 `~/.config/quickshell/desktop/integrations/gemini-api-key`.
 
-**Download video** saves to `~/Videos/Streaming`. **Download audio** keeps the best
-available Opus or AAC audio without re-encoding, with tags and cover art in
-`~/Music`. Files use `.opus` or `.m4a` for Nextcloud Music compatibility and appear
-in Music’s My Library for metadata review and explicit upload.
+The **Downloads** tab lists available video and audio formats and can
+download a time range. Video cuts may begin a few seconds early. Videos go to
+`~/Videos/Streaming`; Opus and AAC audio is saved without re-encoding, with tags
+and cover art, in `~/Music`. Other audio formats go to `~/Videos/Streaming`.
+Music downloads appear in My Library for metadata review and explicit upload.
 
 Playback, downloads and analysis continue while hidden. The bell shows progress
 and cancellation; closing Streaming stops its owned work. Completed files stay.

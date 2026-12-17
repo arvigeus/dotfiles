@@ -119,6 +119,23 @@ class InventoryTests(unittest.TestCase):
         local = self.library.browse({'pending': True})
         self.assertEqual([item['title'] for item in local['items']], ['Kept'])
 
+    def test_local_album_and_artist_reference_embedded_song_art(self):
+        self.song('local.flac', artist='Local performer', album='Local release')
+        self.inventory.refresh()
+        for category, query in [
+            ('artists', 'Local performer'),
+            ('albums', 'Local release'),
+        ]:
+            (item,) = self.library.browse(dict(category=category, query=query))['items']
+            self.assertEqual(item['coverPath'], '/local.flac')
+            self.assertTrue(item['coverVersion'])
+            if category == 'artists':
+                albums = self.library.entity_browse(
+                    dict(entity=item, category='albums')
+                )
+                self.assertEqual(albums['items'][0]['title'], 'Local release')
+        self.assertEqual(self.client.calls, [])
+
     def test_cache_is_deduplicated_and_removing_bytes_keeps_remote_song(self):
         path = self.song('song-0.flac', title='Song 00000')
         files.remember(
@@ -266,7 +283,11 @@ class InventoryTests(unittest.TestCase):
 
     def test_local_move_stays_offline_and_rejects_traversal_and_collisions(self):
         path = self.song('old.flac')
+        files.remember_saved('song:abcdefghijk', path)
         result = files.move(path, 'Artist/Album/new.flac', remote_allowed=False)
+        # A repeated album download must still recognise the moved song.
+        self.assertTrue(files.is_saved('song:abcdefghijk'))
+        self.assertFalse(files.is_saved('song:bcdefghijkl'))
         self.assertFalse(path.exists())
         self.assertTrue(Path(result['path']).is_file())
         for target in (

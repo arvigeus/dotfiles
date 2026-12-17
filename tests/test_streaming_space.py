@@ -12,7 +12,7 @@ def setup(root):
     image.write_bytes(b'P6\n16 9\n255\n' + bytes((70, 35, 100)) * 144)
     path = root / 'spaces/streaming/backend.py'
     fixture = """    import time
-    fixture = FIXTURE
+    fixture = dict(FIXTURE, formats=[dict(format_id="137", vcodec="avc1.640028", acodec="none", ext="mp4", height=1080, resolution="1920x1080"), dict(format_id="251", vcodec="none", acodec="opus", ext="webm", abr=128)])
     backend = StreamingBackend()
     backend.key_path.parent.mkdir(parents=True, exist_ok=True)
     backend.key_path.write_text("fixture")
@@ -296,7 +296,13 @@ ShellRoot {
    page.toggleLayout();input.wait(80);
    check(page.gridMode&&find(page,"streamingGrid").visible&&find(page,"streamingDetails").x>page.width*.5,"Movies split grid missing");
    page.detailTab="downloads";
-   check(find(page,"streamingPlay").enabled&&find(page,"streamingAudio").enabled,"play/download actions missing");
+   check(find(page,"streamingBestVideo").enabled&&find(page,"streamingBestAudio").enabled&&!find(page,"streamingAudio:251"),"best downloads or hidden formats wrong");
+   input.mouseClick(find(page,"streamingMoreFormats"));input.wait(80);
+   check(find(page,"streamingPlay").enabled&&find(page,"streamingAudio:251").enabled&&find(page,"streamingVideo:137").iconName==="film","play/download actions missing");
+   const toggle=find(page,"streamingRangeToggle"),start=find(page,"streamingRangeStart"),end=find(page,"streamingRangeEnd"),video=find(page,"streamingVideo:137");
+   input.mouseClick(toggle);start.text="1:00";end.text="0:30";input.wait(20);
+   check(!video.enabled,"invalid time range allowed");end.text="2:00";input.wait(20);
+   check(video.enabled&&video.iconName==="film"&&find(page,"streamingAudio:251").iconName==="music","valid range did not enable formats");
    stage++;return;
   }
   if(stage===4){

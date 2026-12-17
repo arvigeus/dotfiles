@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -570,6 +571,38 @@ class CatalogueIndex:
                 (kind, str(identifier)),
             ).fetchone()
         return json.loads(row[0]) if row else None
+
+    def owned(self, songs):
+        """Recordings the library already holds, matched by title and artist.
+
+        Maps each given ID to whether a match belongs to the same album.
+        """
+
+        def words(text):
+            return ' ' + ' '.join(re.findall(r'\w+', fold(text))) + ' '
+
+        result = {}
+        with closing(self.connect()) as db:
+            for song in songs:
+                artists = [words(name) for name in song.get('artistNames') or []]
+                for (payload,) in db.execute(
+                    "SELECT payload FROM records WHERE kind='song' AND sort=?",
+                    (fold(song.get('title') or ''),),
+                ):
+                    item = json.loads(payload)
+                    credit = words(item.get('artist') or '')
+                    if any(
+                        credit.strip()
+                        and name.strip()
+                        and (name in credit or credit in name)
+                        for name in artists
+                    ):
+                        same = words(item.get('album') or '') == words(
+                            song.get('album') or ''
+                        )
+                        key = str(song.get('id'))
+                        result[key] = result.get(key, False) or same
+        return result
 
     def browse(self, args, *, artist=None, album=None):
         kind = {'songs': 'song', 'albums': 'album', 'artists': 'artist'}.get(

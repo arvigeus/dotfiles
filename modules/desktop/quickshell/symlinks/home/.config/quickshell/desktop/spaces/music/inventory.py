@@ -254,7 +254,7 @@ class Inventory:
                         + hashlib.sha256(fold(name).encode()).hexdigest()[:20]
                     )
 
-                def local_artist(identifier, name):
+                def local_artist(identifier, name, artwork):
                     if not db.execute(
                         "SELECT 1 FROM records WHERE kind='artist' AND id=?",
                         (identifier,),
@@ -267,6 +267,7 @@ class Inventory:
                                 account=self.index.account,
                                 kind='artist',
                                 name=name,
+                                **artwork,
                             ),
                         )
 
@@ -358,8 +359,9 @@ class Inventory:
                         (item['id'], fold(values.get('lyrics', ''))),
                     )
 
+                    artwork = dict(coverPath=item['serverPath'], coverVersion=sig)
                     for identifier in artist_ids:
-                        local_artist(identifier, artist)
+                        local_artist(identifier, artist, artwork)
                     if (
                         album
                         and not db.execute(
@@ -368,7 +370,7 @@ class Inventory:
                         ).fetchone()
                     ):
                         album_artist_id = artist_identity(album_artist)
-                        local_artist(album_artist_id, album_artist)
+                        local_artist(album_artist_id, album_artist, artwork)
                         self.index.put(
                             db,
                             dict(
@@ -379,6 +381,7 @@ class Inventory:
                                 title=album,
                                 artist=album_artist,
                                 artistIds=[album_artist_id],
+                                **artwork,
                             ),
                         )
                 self.version = str(time.time_ns())

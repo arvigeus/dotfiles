@@ -9,20 +9,10 @@ def setup(root):
     movies_setup(root)
     path = root / 'spaces/music/backend.py'
     fixture = """
-_fixture_song = dict(id="1",kind="song",source="apple",title="Fixture song",artist="Fixture artist",album="Fixture album",duration=120)
-_fixture_playlist = dict(id="pl.fixture",kind="playlist",source="apple",title="Fixture playlist")
 _original_dispatch = dispatch
 def dispatch(args):
     op = args["op"]
-    if op == "search-page":
-        if args["category"] == "playlists":
-            return dict(items=[_fixture_playlist] if args["query"] == "fixture" else [],limit=1,hasMore=False)
-        return dict(items=[_fixture_song],limit=1,hasMore=False)
-    if op == "playlist" and args["playlist"] == _fixture_playlist:
-        return dict(playlist=_fixture_playlist,songs=[dict(_fixture_song,title="Playlist track")])
-    if op == "genres": return [dict(id="1",name="Rock")]
     if op == "lyrics": return dict(available=True,lyrics="Fixture lyrics",provider="Fixture")
-    if op == "download-capabilities": return dict(track=[],album=[])
     if op == "play":
         import time
         time.sleep(.15)
@@ -40,6 +30,7 @@ for line in sys.stdin:
   result=dict(items=items,limit=r.get("offset",0)+50,hasMore=not r.get("query") and r.get("offset",0)<50)
  elif op=="cover":result=""
  elif op=="local-refresh":result=dict(version="fixture")
+ elif op=="owned":result=dict(owned={"song:abcdefghijk":True} if any(i["id"]=="song:abcdefghijk" for i in r["items"]) else {})
  elif op=="queue":result=dict(items=[song])
  elif op=="index-status":result=dict(ready=True,indexing=False,version="fixture")
  elif op=="entity-browse":
@@ -167,118 +158,366 @@ ShellRoot {
             setup=saved_playback_settings,
         )
 
-    def test_browse_restores_filters_and_opens_catalogue_playlist(self):
-        def legacy_settings(root):
-            setup(root)
-            settings = root / 'config/quickshell/desktop/spaces/music/music-ui.json'
-            settings.parent.mkdir(parents=True, exist_ok=True)
-            settings.write_text('{"views":{"discover":{"category":"artists"}}}')
-
-        self.run_qml(
-            """import QtQuick
-import QtTest
-import Quickshell
-import "ui"
-ShellRoot {
- InteractionState { id: interactions }
- SpaceHost { id: host; interactionState: interactions }
- TestCase { id: input; when: false; parent: host.contentItem }
- property int step: 0
- function check(value,message) { if (!value) throw Error(message); }
- function find(item,name) {
-  if (item.objectName === name) return item;
-  for (const child of item.children ?? []) { const match = find(child,name); if (match) return match; }
-  return null;
- }
- Timer { id: driver; interval: 100; running: true; onTriggered: { try {
-  if (step === 0) { SpaceState.open("music",Quickshell.screens[0]); step++; return; }
-  const page = host.currentPage;
-  if (!page || !page.initialized || page.loading) return;
-  const toolbar = page.toolbarTarget;
-  if (step === 1) { input.mouseClick(find(toolbar,"musicDiscoverTab")); step++; return; }
-  const filters = find(toolbar,"musicFilters");
-  const playlists = find(toolbar,"musicPlaylists");
-  const picker = Array.from(page.data).find(item => item.objectName === "musicPicker");
-  if (step === 2) {
-   check(page.section === "discover" && page.category === "songs" && filters.visible,"legacy artist view hid Browse filters");
-   check(filters.contentItem.status === Image.Ready,"filter icon missing");
-   input.mouseClick(filters);
-   check(playlists.visible,"Playlists missing from Browse filters");
-   step++; return;
-  }
-  if (step === 3) {
-   input.mouseClick(playlists);
-   check(picker.visible && picker.category === "playlists","Playlists picker did not open");
-   find(picker.contentItem,"musicPickerSearch").text = "fixture";
-   step++; return;
-  }
-  if (step === 4 && picker.items.length) {
-   check(picker.items[0].title === "Fixture playlist","catalogue playlist missing");
-   input.keyClick(Qt.Key_Down);
-   input.keyClick(Qt.Key_Return);
-   step++; return;
-  }
-  if (step === 5) {
-   check(!picker.visible && page.entity?.kind === "playlist" && !filters.visible,"playlist mode did not open");
-   check(page.rows[0]?.title === "Playlist track","playlist tracks did not load");
-   page.back();
-   check(!page.entity && filters.visible && page.rows[0]?.title === "Fixture song","Back did not restore Browse");
-   SpaceState.close("music"); console.log("DISPLAY_PASS"); Qt.quit();
-  }
- } catch (error) { console.error("DISPLAY_FAIL",String(error)); Qt.quit(); } finally { driver.restart(); } } }
- Timer { interval: 7000; running: true; onTriggered: { console.error("DISPLAY_FAIL timeout",step); Qt.quit(); } }
-}""",
-            setup=legacy_settings,
-        )
-
-    def test_menu_and_direct_download_forward_the_selected_provider(self):
+    def test_browse_catalogue_and_late_search(self):
         def fixture(root):
             setup(root)
+            config = root / 'config/quickshell/desktop/spaces/music'
+            package = config / 'providers/youtube'
+            package.mkdir(parents=True)
+            registry = config / 'providers.json'
+            registry.touch(mode=0o600)
+            registry.write_text(
+                '{"providers":[{"id":"youtube","settings":{"catalogueFilters":["Songs","Albums","Artists","Playlists"]}}]}'
+            )
+            (config / 'music-ui.json').write_text('{"catalogueId":"youtube"}')
+            (package / 'manifest.json').write_text(
+                '{"id":"youtube","name":"YouTube Music","api_version":1,"capabilities":["catalogue","playback","download.track"],'
+                '"command":["python3","{plugin_dir}/fixture.py"]}'
+            )
+            (package / 'fixture.py').write_text("""import json,sys,time
+req=json.load(sys.stdin)
+cover="https://yt3.googleusercontent.com/album"
+artist="UC"+"a"*22
+album=dict(id='album:MPREtest',title='Release',artist='Artist',artistId=artist,cover=cover)
+song=dict(id='song:abcdefghijk',title='First',artistId=artist,albumId='MPREtest',cover=cover,recording=dict(artistNames=['Artist'],album='Release',duration=180))
+if req['op']=='catalogue-releases':
+ print(json.dumps(dict(success=True,items=[album,dict(album,id='album:MPREtest2',title='A much longer release title',artist='Another Artist'),dict(album,id='album:MPREtest3',title='Short',artist='Artist')])))
+elif req['op']=='catalogue-entity':
+ items=[song,album] if req['id']=='artist:'+artist else [song]
+ print(json.dumps(dict(success=True,items=items,cover=cover,biography='Fixture biography')))
+elif req['op']=='official-video':
+ print(json.dumps(dict(success=True,videoId='cdefghijklm' if req['videoId']=='abcdefghijk' else '')))
+elif req['op']=='download-formats':
+ print(json.dumps(dict(success=True,formats=[dict(id='251',name='Opus · 160 kbps',ext='webm',size=2097152)])))
+elif req['op']=='download':
+ path=req['outputTemplate'].replace('%(ext)s','webm')
+ import subprocess
+ subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','anullsrc','-t','0.1','-c:a','libopus',path],check=True)
+ print(json.dumps(dict(success=True,filename=path)))
+else:
+ assert req['filter']=='Songs'
+ if req['query']=='slow':time.sleep(.4)
+ recording=dict(artistNames=['Fixture Artist'],album='Release',duration=180)
+ print(json.dumps(dict(success=True,items=[
+  dict(id='playlist:PL123',title=req['query'],subtitle='Artist · Album'),
+  dict(id='song:abcdefghijk',title='First',recording=recording,subtitle='Song'),
+  dict(id='song:bcdefghijkl',title='A much longer second song title with enough text to test alignment',recording=recording,subtitle='Song')
+ ])))
+""")
             path = root / 'spaces/music/backend.py'
             path.write_text(
-                path.read_text().replace(
-                    '    if op == "download-capabilities": return dict(track=[],album=[])',
-                    """    if op == "download-capabilities":
-        return dict(track=[dict(id="first",name="First"),dict(id="second",name="Second")],album=[dict(id="only",name="Only")])
-    if op == "download_start":
-        return JOBS.start(args["providerId"], lambda: {})""",
+                path.read_text()
+                .replace(
+                    '    if op == "play":',
+                    '    if op == "play":\n        return dict(unavailable="No unique match")',
+                )
+                .replace(
+                    "directory = xdg_dir('XDG_MUSIC_DIR', 'Music')",
+                    "directory = DATA / 'Music'",
                 )
             )
 
         self.run_qml(
             """import QtQuick
-import QtTest
 import Quickshell
 import "ui"
 ShellRoot {
- id: root
- InteractionState{id:interactions}
- SpaceHost{id:host;interactionState:interactions}
- property int step:0
- function check(value,message){if(!value)throw Error(message);}
- function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
- Timer{interval:100;repeat:true;running:true;onTriggered:{try{
-  if(step===0){SpaceState.open("music",Quickshell.screens[0]);step++;return;}
-  const page=host.currentPage;if(!page||!page.initialized||page.loading)return;
-  const menu=Array.from(page.data).find(item=>item.objectName==="musicDownloadMenu");
-  const service=Array.from(page.data).find(item=>item.objectName==="musicService");
-  if(step===1){page.changeSection("discover");step++;return;}
-  const button=find(page,"musicDownload:0");
-  if(step===2){if(!button?.visible)return;button.clicked();step++;return;}
-  if(step===3){
-    check(menu.visible&&menu.count===2&&!service.jobs.length,"expected a menu without starting a job");
-    check(menu.itemAt(1).text==="Second","wrong provider order");
-    menu.itemAt(1).click();step++;return;
+ InteractionState { id: interactions }
+ SpaceHost { id: host; interactionState: interactions }
+ property int step: 0
+ function check(value,message) { if (!value) throw Error(message); }
+ function find(item,name) {
+  if (item.objectName === name) return item;
+  const children = Array.from(item.children ?? []);
+  for (const child of children) { if (child === item) continue; const match = find(child,name); if (match) return match; }
+  return null;
+ }
+ Timer { id: driver; interval: 100; running: true; onTriggered: { try {
+  if (!step) { SpaceState.open("music",Quickshell.screens[0]); step++; return; }
+  const page = host.currentPage;
+  if (!page || !page.initialized || page.loading) return;
+  const toolbar = page.toolbarTarget;
+  const search = find(toolbar,"musicSearch");
+  const choice = find(toolbar,"musicCatalogueChoice");
+  if (step === 1) {
+   check(page.section === "library" && !choice, "library changed");
+   page.changeSection("discover"); step++; return;
   }
-  const ids=Object.values(service.jobRequests).map(entry=>entry.args.providerId);
-  if(step===4){if(!ids.includes("second"))return;
-    check(!ids.includes("first"),"wrong provider started");
-    page.download({source:"apple",kind:"album",title:"Album"},button);step++;return;}
-  if(!ids.includes("only"))return;
-  check(!menu.visible&&ids.length===2,"single provider opened menu or started duplicate jobs");
-  SpaceState.close("music");console.log("DISPLAY_PASS");Qt.quit();
- }catch(error){console.error("DISPLAY_FAIL",String(error));Qt.quit();}}}
- Timer{interval:9000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",step);Qt.quit();}}
+  if (step === 2) {
+   check(!choice && search.visible, "selection missing");
+   check(page.rows[0]?.kind==="album" && find(page,"musicNewReleases").visible, "missing releases: "+page.error);
+   check(find(page,"musicCover:0").visible && page.rows[0].cover, "missing album cover");
+   page.compactRows = true; step=201; return;
+  }
+  if (step === 201) {
+   const play = find(page,"musicPlay:0"), left = play.mapToItem(page,0,0).x + play.width + 12;
+   for (const i of [0,1,2]) {
+    const title = find(page,"musicTitle:"+i);
+    check(Math.abs(title.mapToItem(page,0,0).x-left)<1, "compact album title not left aligned: "+i);
+   }
+   page.compactRows = false;
+   find(page,"musicPlay:0").clicked(); step=20; return;
+  }
+  if (step === 20) {
+   check(page.entity.kind==="album" && page.rows[0].kind==="song" && find(page,"musicAlbumCover").visible,"album tracks missing");
+   const save = find(page,"musicDownloadCollection");
+   check(save.visible && save.enabled && save.text==="Save this album in Music","album download missing");
+   save.clicked(); save.clicked(); step=202; return;
+  }
+  if (step === 202) {
+   const service = Array.from(page.data).find(item => item.objectName === "musicService");
+   if (!service.jobs.length || service.activeJobCount) return;
+   check(service.jobs.length === 1 && service.jobs[0].result?.saved === 1,"album was not saved once: "+JSON.stringify(service.jobs));
+   Array.from(page.data).find(item => item.objectName === "musicNotifications").close();
+   step = 20;
+   find(page,"musicArtist:0").clicked(); step++; return;
+  }
+  if (step === 21) {
+   check(!find(page,"musicDownloadCollection").visible,"artists cannot be downloaded");
+   check(page.entity.kind==="artist" && page.artistDetails.biography==="Fixture biography" && find(page,"musicArtistCover").visible,"artist missing");
+   check(find(page,"musicAlbum:0").visible,"album link missing");
+   find(page,"musicArtistAlbums").clicked(); step++; return;
+  }
+  if (step === 22) {
+   check(page.rows[0].kind==="album" && find(page,"musicArtistAlbums").highlighted,"artist albums unavailable");
+   find(page,"musicPlay:0").clicked(); step++; return;
+  }
+  if (step === 23) {
+   check(page.rows[0].kind==="song","nested album missing");
+   page.back();
+   check(page.category==="albums" && page.rows[0].kind==="album","lost artist albums");
+   page.back(); page.back();
+   check(!page.entity && !find(toolbar,"musicFilters").visible, "library controls leaked");
+   const filter = find(toolbar,"musicCatalogueFilter");
+   check(filter.visible && filter.model.join(",")==="All,Songs,Albums,Artists,Playlists","missing catalogue filters");
+   find(toolbar,"musicSearchButton").clicked();
+   check(!search.visible && !filter.visible,"filter stayed visible without search");
+   find(toolbar,"musicSearchButton").clicked();
+   check(search.visible && filter.visible,"search controls did not reopen");
+   search.text = "fixture"; filter.activated(1); step=3; return;
+  }
+  if (step === 3) {
+   check(page.rows[0]?.subtitle === "Artist · Album" && !page.rows[0].artist, "unexpected video");
+   check(page.rows[0].kind==="playlist" && !find(page,"musicOpenCatalogue:0"),"playlist should open in Music");
+   find(page,"musicPlay:0").clicked(); step++; return;
+  }
+  if (step === 4) {
+   check(page.entity.kind==="playlist" && page.rows[0].kind==="song","missing playlist tracks");
+   page.back(); step=25; return;
+  }
+  if (step === 25) {
+   page.compactRows = true; step=251; return;
+  }
+  if (step === 251) {
+   const player = Array.from(page.data).find(item => item.objectName === "musicPlayback");
+   check(!player.queueSongs.length && !player.currentTrack, "playlist navigation changed player");
+   const play = find(page,"musicPlay:1");
+   check(play.visible && !find(page,"musicOpenCatalogue:1"),"unexpected browser action");
+   check(find(page,"musicInfo:1").visible && find(page,"musicDownload:1").visible && find(page,"musicDuration:1").text==="3:00","song actions missing");
+   const list = find(page,"musicList");
+   list.currentIndex = 1;
+   list.forceActiveFocus();
+   if (!find(page,"musicVideo:1").visible) return;
+   for (const name of ["musicTitle:", "musicDuration:", "musicInfo:", "musicDownloadSlot:"]) {
+    const first = find(page,name+"1"), second = find(page,name+"2");
+    check(Math.abs(first.mapToItem(page,0,0).x-second.mapToItem(page,0,0).x)<1, "compact column moved: "+name);
+   }
+   const playButton = find(page,"musicPlay:1"), title = find(page,"musicTitle:1");
+   check(Math.abs(title.mapToItem(page,0,0).x-playButton.mapToItem(page,0,0).x-playButton.width-12)<1, "compact song title not left aligned");
+   check(Math.abs(find(page,"musicVideo:1").parent.mapToItem(page,0,0).x-find(page,"musicVideo:2").parent.mapToItem(page,0,0).x)<1, "video column moved");
+   const video = find(page,"musicVideo:1");
+   check(video.iconName==="film" && !find(page,"musicVideo:2").visible,"wrong video visibility");
+   find(page,"musicInfo:1").clicked();
+   const info = Array.from(page.data).find(item => item.objectName === "musicInformation");
+   check(info.visible && !info.editable && info.draft.artist==="Fixture Artist","missing read-only song information");
+   check(find(info.contentItem,"musicInfoOpen").visible && find(info.contentItem,"musicInfoRadio").visible,"missing catalogue actions");
+   info.close();
+   video.clicked();
+   check(player.currentTrack.videoId==="cdefghijklm","wrong video selected");
+   player.stopPlayback();
+   find(page,"musicDownload:1").clicked();
+   play.clicked(); step=5; return;
+  }
+  if (step === 5) {
+   const menu = Array.from(page.data).find(item => item.objectName === "musicDownloadMenu");
+   if (!menu.visible) return;
+   check(menu.count === 1 && menu.itemAt(0).text === "Opus · 160 kbps · 2.0 MB · Best","format choice missing: "+menu.itemAt(0).text);
+   menu.itemAt(0).triggered();
+   menu.close();
+   step++; return;
+  }
+  if (step === 6) {
+   const player = Array.from(page.data).find(item => item.objectName === "musicPlayback");
+   const service = Array.from(page.data).find(item => item.objectName === "musicService");
+   if (player.preparing || service.jobs.length < 2 || service.activeJobCount) return;
+   check(service.jobs.every(job => job.result?.saved === 1), "format download failed: " + JSON.stringify(service.jobs));
+   check(player.queueSongs.length === 2 && player.currentTrack.id === "song:bcdefghijkl","queue included external items or did not skip");
+   check(player.playFailed && player.playMessage === "No unique match","failure missing");
+   check(find(page,"musicPlayerMessage").text === "No unique match","hidden failure");
+   check(page.ownedSongs["song:abcdefghijk"] === true && find(page,"musicOwned:1") && !find(page,"musicOwned:2"),"library match missing");
+   search.clear();
+   check(!page.loading && page.rows[0]?.kind==="album","cached releases should restore synchronously");
+   step=24;return;
+  }
+  if (step === 24) {
+   check(page.newReleases && page.rows[0]?.kind==="album","clearing search lost new releases");
+   check(!page.error && !page.loading,"home did not restore from cache");
+   search.text = "fixture"; search.accepted(); step=26; return;
+  }
+  if (step === 26) {
+   check(find(page,"musicVideo:1").visible,"video lost on delegate recreation");
+   page.releaseRows = [];
+   search.clear(); step=27; return;
+  }
+  if (step === 27) {
+   check(!page.error && page.rows[0]?.kind==="album","cold return sent an empty search: "+page.error);
+   search.text = "slow"; search.accepted();
+   check(page.loading,"missing pending search");
+   page.changeSection("library"); step=7; return;
+  }
+  if (step++ < 11) return;
+  check(page.section === "library" && page.rows[0]?.source === "nextcloud","late result replaced library");
+  check(!search.text && !page.history.length && !page.cursor,"stale view");
+  SpaceState.close("music"); console.log("DISPLAY_PASS"); Qt.quit();
+ } catch (error) { console.error("DISPLAY_FAIL",step,String(error),error.stack); Qt.quit(); } finally { driver.restart(); } } }
+ Timer { interval: 11000; running: true; onTriggered: { console.error("DISPLAY_FAIL timeout",step); Qt.quit(); } }
+}""",
+            setup=fixture,
+        )
+
+    def test_artist_portrait_stays_stable_after_catalogue_details_load(self):
+        def fixture(root):
+            setup(root)
+            config = root / 'config/quickshell/desktop/spaces/music'
+            package = config / 'providers/youtube'
+            package.mkdir(parents=True)
+            registry = config / 'providers.json'
+            registry.touch(mode=0o600)
+            registry.write_text('{"providers":[{"id":"youtube"}]}')
+            (config / 'music-ui.json').write_text('{"catalogueId":"youtube"}')
+            (package / 'manifest.json').write_text(
+                '{"id":"youtube","name":"YouTube Music","api_version":1,'
+                '"capabilities":["catalogue"],"command":["python3","{plugin_dir}/fixture.py"]}'
+            )
+            (package / 'fixture.py').write_text("""import json,sys,time
+req=json.load(sys.stdin)
+if req['op']=='catalogue-entity':
+ time.sleep(.4)
+ print(json.dumps(dict(success=True,items=[],cover='https://yt3.googleusercontent.com/details',biography='Biography')))
+else:
+ print(json.dumps(dict(success=True,items=[])))
+""")
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ InteractionState { id: interactions }
+ SpaceHost { id: host; interactionState: interactions }
+ property int step: 0
+ property string originalIdentity: ""
+ function check(value, message) { if (!value) throw Error(message); }
+ function find(item, name) {
+  if (item.objectName === name) return item;
+  for (const child of item.children ?? []) { const found = find(child, name); if (found) return found; }
+  return null;
+ }
+ Timer { interval: 80; repeat: true; running: true; onTriggered: { try {
+  if (step === 0) { SpaceState.open("music", Quickshell.screens[0]); step++; return; }
+  const page = host.currentPage;
+  if (!page?.initialized || (step === 1 && page.loading)) return;
+  const cover = find(page, "musicArtistCover");
+  if (step === 1) { page.changeSection("discover"); step++; return; }
+  if (step === 2) {
+   if (page.loading) return;
+   page.select({kind:"artist",id:"artist:UCaaaaaaaaaaaaaaaaaaaaaa",source:"catalogue:youtube",name:"Artist",cover:"https://yt3.googleusercontent.com/search"});
+   check(page.loading && cover.visible, "initial portrait was not shown");
+   originalIdentity = cover.identity; step++; return;
+  }
+  if (step === 3) {
+   if (page.loading) return;
+   check(page.artistDetails.biography === "Biography", "artist details did not load: "+page.error);
+   check(page.entity.cover === "https://yt3.googleusercontent.com/search" && cover.identity === originalIdentity, "portrait changed after loading");
+   page.select({kind:"artist",id:"artist:UCbbbbbbbbbbbbbbbbbbbbbb",source:"catalogue:youtube",name:"Other"});
+   step++; return;
+  }
+  if (step === 4) {
+   if (page.loading) return;
+   check(page.entity.cover === "https://yt3.googleusercontent.com/details" && cover.visible, "missing detail portrait fallback");
+   SpaceState.close("music"); console.log("DISPLAY_PASS"); Qt.quit();
+  }
+ } catch (error) { console.error("DISPLAY_FAIL", step, String(error)); Qt.quit(); } } }
+ Timer { interval: 9000; running: true; onTriggered: { console.error("DISPLAY_FAIL timeout", step); Qt.quit(); } }
+}""",
+            setup=fixture,
+        )
+
+    def test_video_handoff_waits_for_playback_and_respects_space_changes(self):
+        def fixture(root):
+            setup(root)
+            path = root / 'spaces/music/backend.py'
+            source = path.read_text()
+            source = source.replace(
+                '    if op == "play":\n        import time',
+                '    if op == "player-state":\n'
+                '        global video_polls\n'
+                '        video_polls += 1\n'
+                '        return dict(ready=True,mediaReady=video_polls > 2,position=0,duration=120,paused=False,volume=70)\n'
+                '    if op == "play" and args["track"].get("videoId") == "failure":\n'
+                '        return dict(unavailable="Video unavailable")\n'
+                '    if op == "play":\n        import time',
+            )
+            source = source.replace(
+                '_original_dispatch = dispatch',
+                'video_polls = 0\n_original_dispatch = dispatch',
+            )
+            path.write_text(source)
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ InteractionState { id: interactions }
+ SpaceHost { id: host; interactionState: interactions }
+ property int step: 0
+ property var page: null
+ property var player: null
+ function check(value, message) { if (!value) throw Error(message); }
+ Timer { interval: 100; repeat: true; running: true; onTriggered: { try {
+  if (step === 0) { SpaceState.open("music", Quickshell.screens[0]); step++; return; }
+  if (step === 1) {
+   page = host.currentPage;
+   if (!page?.initialized || page.loading) return;
+   player = Array.from(page.data).find(item => item.objectName === "musicPlayback");
+   player.playSongs([{id:"fail",title:"Fail",videoId:"failure",source:"catalogue:youtube"}], 0);
+   check(host.opened, "Music hid before a failed launch"); step++; return;
+  }
+  if (step === 2) {
+   if (!player.playFailed) return;
+   check(host.opened && page.active, "Music hid on failure");
+   player.playSongs([{id:"video",title:"Video",videoId:"abcdefghijk",source:"catalogue:youtube"}], 0);
+   check(host.opened, "Music hid before mpv was ready"); step++; return;
+  }
+  if (step === 3) {
+   if (host.opened) return;
+   check(!page.active && player.playerProcess, "video did not hand off to mpv");
+   SpaceState.open("music", Quickshell.screens[0]); step++; return;
+  }
+  if (step === 4) {
+   check(host.opened && page.active, "Music did not reopen");
+   player.playSongs([{id:"later",title:"Later",videoId:"abcdefghijk",source:"catalogue:youtube"}], 0);
+   SpaceState.open("movies", Quickshell.screens[0]); step++; return;
+  }
+  if (step === 5) {
+   if (player.pendingVideoGeneration !== -1) return;
+   check(host.opened && SpaceState.currentId === "movies", "late video hid another Space");
+   SpaceState.close("music"); SpaceState.close("movies");
+   console.log("DISPLAY_PASS"); Qt.quit();
+  }
+ } catch (error) { console.error("DISPLAY_FAIL", step, String(error)); Qt.quit(); } } }
+ Timer { interval: 9000; running: true; onTriggered: { console.error("DISPLAY_FAIL timeout", step); Qt.quit(); } }
 }""",
             setup=fixture,
         )
@@ -368,7 +607,7 @@ ShellRoot {
   }
   if(root.step===4){page.changeSection("discover");root.step++;return;}
   if(root.step===5){
-   check(page.rows.length===1&&page.rows[0].source==="apple"&&!find(host.contentItem,"musicSearch").text,"Discover did not restore its own state: "+JSON.stringify(page.rows)+" / "+find(host.contentItem,"musicSearch").text+" / "+page.error);
+   check(page.rows.length===0&&!find(host.contentItem,"musicSearch").text,"Discover did not restore its own state: "+JSON.stringify(page.rows)+" / "+find(host.contentItem,"musicSearch").text+" / "+page.error);
    check(!find(host.contentItem,"musicPendingFilter").visible&&!find(host.contentItem,"musicPlaylists").visible,"library controls visible in Discover");page.searchOpen=true;find(host.contentItem,"musicSearch").text="catalogue";page.browse(false);root.step++;return;
   }
   if(root.step===6){page.changeSection("library");root.step++;return;}
@@ -380,7 +619,7 @@ ShellRoot {
    check(page.entity.kind==="artist"&&page.rows[0].title==="Artist track","artist songs missing");
    find(host.contentItem,"musicSearch").text="deep";page.browse(false);root.step=18;return;
   }
-  if(root.step===18){check(page.rows[0].title==="Deep artist track","search did not use full indexed artist catalogue");find(host.contentItem,"musicSearch").clear();page.changeCategory("albums");root.step=9;return;}
+  if(root.step===18){check(page.rows[0].title==="Deep artist track","search did not use full indexed artist catalogue");find(host.contentItem,"musicSearch").clear();const albums=find(page,"musicArtistAlbums");check(albums.visible,"album tab hidden");input.mouseClick(albums);root.step=9;return;}
   if(root.step===9){check(page.rows[0].kind==="album","artist albums missing");page.select(page.rows[0]);root.step++;return;}
   if(root.step===10){check(page.entity.kind==="album"&&page.rows[0].title==="Album track","album songs missing");page.back();page.back();root.step++;return;}
   if(root.step===11){
@@ -946,7 +1185,7 @@ ShellRoot {
 class MusicQueueTests(unittest.TestCase):
     run_qml = support.run_qml
 
-    def test_playback_advances_sources_then_tracks_without_repeat_loop(self):
+    def test_unavailable_tracks_advance_without_repeat_loop(self):
         self.run_qml("""import QtQuick
 import Quickshell
 import "spaces/music"
@@ -965,10 +1204,10 @@ ShellRoot {
   function request(op,args,callback) {
    let result={};
    if(op==="play"){
-    const id=args.track.id+args.providerIndex;
+    const id=args.track.id;
     root.attempts=root.attempts.concat([id]);
-    if (id==="b0") result={unavailable:"No matches"};
-    else result={command:id==="c0"&&root.step===1?["sleep","30"]:["false"],ipcPath:id,nextProvider:id==="a0"?1:0};
+    if (id!=="c") result={unavailable:"No matches"};
+    else result={command:id==="c"&&root.step===1?["sleep","30"]:["false"],ipcPath:id};
    }
    if(op==="player-cleanup") root.cleaned=root.cleaned.concat([args.ipcPath]);
    Qt.callLater(()=>callback(result,""));
@@ -982,15 +1221,86 @@ ShellRoot {
   }
   if(step===1){
    if(!playback.playerProcess||playback.currentTrack.id!=="c")return;
-   check(attempts.join()==="a0,a1,b0,c0","wrong fallback order "+attempts);
-   check(cleaned.join()==="a0,a1","failed tickets not released "+cleaned);
+   check(attempts.join()==="a,b,c","wrong queue order "+attempts);
+   check(cleaned.length===0,"failed tickets not released "+cleaned);
    playback.stopPlayback();attempts=[];step++;playback.playSongs(songs,0);return;
   }
   if(!playback.playFailed)return;
-  check(!playback.playerProcess&&!playback.preparing&&attempts.join()==="a0,a1,b0,c0","repeat loop or early stop "+attempts);
+  check(!playback.playerProcess&&!playback.preparing&&attempts.join()==="a,b,c","repeat loop or early stop "+attempts);
   console.log("DISPLAY_PASS");Qt.quit();
  }catch(error){console.error("DISPLAY_FAIL",String(error));Qt.quit();}}}
  Timer{interval:7000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",root.step,root.attempts.join(),playback.playMessage);Qt.quit();}}
+}""")
+
+    def test_next_song_is_preloaded_and_radio_replaces_only_what_follows(self):
+        self.run_qml("""import QtQuick
+import Quickshell
+import "spaces/music"
+ShellRoot {
+ id:root
+ property int step:0
+ property var sent:[]
+ property bool broken:false
+ property double position:0
+ function song(id){return {id:id,kind:"song",source:"catalogue:youtube",title:id};}
+ function recordKey(track){return track.id;}
+ function check(value,message){if(!value)throw new Error(message);}
+ function requests(op){return root.sent.filter(item=>item.op===op);}
+ QtObject {id:service
+  signal workerEvent(var payload)
+  function request(op,args,callback){
+   root.sent=root.sent.concat([{op:op,id:args.track?.id,fresh:args.fresh}]);
+   let result={};
+   if(op==="play")result={command:root.broken&&!args.fresh?["false"]:["sleep","30"],ipcPath:"/fixture.sock",reused:!args.fresh};
+   if(op==="player-state")result={ready:true,position:root.position,duration:200,paused:false};
+   if(op==="play"&&args.track.id==="gone")result={unavailable:"Gone."};
+   Qt.callLater(()=>callback(result,""));
+  }
+ }
+ MusicPlayback {id:playback;active:false;service:service;controller:root}
+ Timer {interval:50;running:true;repeat:true;onTriggered:{try{
+  if(step===0){playback.shuffleEnabled=true;playback.repeatAllEnabled=false;playback.playSongs(["a","b","c","d","e","f"].map(song),0);root.position=2;step++;return;}
+  if(step===1){
+   if(playback.position!==2)return;
+   check(!requests("preload").length,"preloaded while the listener may still be skipping");
+   root.position=6;step++;return;
+  }
+  if(step===2){
+   if(!requests("preload").length)return;
+   const planned=requests("preload")[0].id;
+   root.sent=[];playback.playNext(true);
+   check(playback.currentTrack.id===planned,"shuffle played "+playback.currentTrack.id+" after preloading "+planned);
+   step++;return;
+  }
+  if(step===3){
+   // Each song preloads one other, however long it plays.
+   if(requests("player-state").length<3)return;
+   check(requests("preload").length===1,"repeated preloads");
+   root.sent=[];playback.shuffleEnabled=false;
+   const current=playback.currentTrack.id,process=playback.playerProcess;
+   playback.continueWith([song("r1"),song("gone"),song("r2")]);
+   check(playback.playerProcess===process&&playback.currentTrack.id===current&&!requests("play").length,"radio interrupted the song");
+   check(playback.queueSongs.map(item=>item.id).join()===current+",r1,gone,r2","wrong radio queue");
+   step++;return;
+  }
+  if(step===4){
+   if(!requests("preload").length)return;
+   check(requests("preload").length===1&&requests("preload")[0].id==="r1","preloaded a song from the replaced queue");
+   // A preloaded stream that no longer opens is resolved again, once.
+   root.broken=true;root.position=0;root.sent=[];playback.playNext(true);step++;return;
+  }
+  if(step===5){
+   if(requests("play").length<2||!playback.playerProcess)return;
+   check(requests("play").map(item=>item.id+item.fresh).join()==="r1false,r1true","stale stream was not refreshed: "+JSON.stringify(requests("play")));
+   root.broken=false;playback.playNext(true);step++;return;
+  }
+  if(playback.preparing||!playback.playerProcess)return;
+  check(playback.currentTrack.id==="r2"&&playback.notice==="Skipped gone. Gone.","unavailable song was not skipped: "+playback.notice);
+  playback.stopPlayback();
+  check(!playback.notice,"stale notice");
+  console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",step,error.message);Qt.quit();}}}
+ Timer {interval:15000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout at "+root.step);Qt.quit();}}
 }""")
 
     def test_failed_start_previous_repeat_and_replaced_queue_positions(self):

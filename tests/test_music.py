@@ -1,13 +1,8 @@
 import json
 import os
-import shutil
 import tempfile
 import unittest
-import wave
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
 from unittest.mock import patch
 
 import sys
@@ -15,7 +10,6 @@ import support
 
 sys.path.insert(0, str(support.DESKTOP))
 from spaces.music import backend as music
-from spaces.music.records import clean_duration
 
 
 class MusicTests(unittest.TestCase):
@@ -32,6 +26,182 @@ class MusicTests(unittest.TestCase):
             context = patch.object(music, key, value)
             context.start()
             self.addCleanup(context.stop)
+
+    def test_player_state_distinguishes_socket_from_media_readiness(self):
+        values = {'pause': False, 'volume': 70, 'time-pos': None, 'duration': 0}
+        with (
+            patch.object(music.player_ipc, 'validate', return_value='socket'),
+            patch.object(
+                music.player_ipc,
+                'property',
+                side_effect=lambda path, name: values[name],
+            ),
+        ):
+            state = music.player_state({'ipcPath': 'socket'})
+            self.assertTrue(state['ready'])
+            self.assertFalse(state['mediaReady'])
+            values['time-pos'] = 0
+            self.assertTrue(music.player_state({'ipcPath': 'socket'})['mediaReady'])
+
+    def test_external_catalogue_is_scoped_and_browser_only(self):
+        package = self.config / 'providers' / 'youtube'
+        package.mkdir(parents=True)
+        (package / 'manifest.json').write_text(
+            json.dumps(
+                dict(
+                    id='youtube',
+                    name='Videos',
+                    api_version=1,
+                    capabilities=['catalogue'],
+                    command=['fixture-command'],
+                )
+            )
+        )
+        registry = self.config / 'providers.json'
+        registry.touch(mode=0o600)
+        registry.write_text(
+            json.dumps(
+                dict(
+                    providers=[
+                        dict(id='youtube', env=dict(TEST='private-value')),
+                        dict(id='apple-music', env=dict(CATALOG_TOKEN='private-value')),
+                    ]
+                )
+            )
+        )
+        with self.subTest('registry'):
+            initial = music.dispatch(dict(op='init'))
+            self.assertEqual(
+                initial['catalogues'],
+                [
+                    dict(id='youtube', name='Videos', downloadTrack=False),
+                ],
+            )
+            self.assertNotIn('private-value', json.dumps(initial))
+            request = dict(
+                op='catalogue-search',
+                providerId='youtube',
+                query='fixture',
+                cursor='opaque',
+            )
+            result = dict(
+                items=[
+                    dict(
+                        id='1',
+                        title='Video',
+                        subtitle='Artist · Album',
+                        source='untrusted',
+                        kind='song',
+                        artist='Wrong',
+                        url='private-value',
+                    )
+                ],
+                cursor='next',
+            )
+            with patch.object(music.COMMANDS, 'call', return_value=result) as call:
+                page = music.dispatch(request)
+                self.assertEqual(
+                    call.call_args.args[1],
+                    dict(op='catalogue-search', query='fixture', cursor='opaque'),
+                )
+                self.assertTrue(page['hasMore'])
+                (row,) = page['items']
+                self.assertEqual(
+                    row,
+                    dict(
+                        id='1',
+                        title='Video',
+                        subtitle='Artist · Album',
+                        source='catalogue:youtube',
+                        kind='external',
+                    ),
+                )
+                for change in [
+                    dict(providerId='unknown'),
+                    dict(cursor='next'),
+                    dict(query=''),
+                ]:
+                    with self.assertRaises(music.MusicError):
+                        music.dispatch(request | change)
+            with self.assertRaises(music.MusicError):
+                music.resolve_track(row)
+            with self.assertRaises(music.MusicError):
+                music.start_player(dict(track=row))
+            with self.assertRaises(music.MusicError):
+                music.open_download(dict(item=row, kind='track'))
+            with (
+                patch.object(music, 'open_browser') as browser,
+                patch.object(music.COMMANDS, 'call') as call,
+            ):
+                action = dict(op='catalogue-open', providerId='youtube', itemId='1')
+                call.return_value = dict(url='file:///private')
+                with self.assertRaises(music.MusicError):
+                    music.dispatch(action)
+                browser.assert_not_called()
+                call.return_value = dict(url='https://example.test/video/1')
+                music.dispatch(action)
+                browser.assert_called_once_with(call.return_value['url'])
+
+    def test_youtube_audio_formats_keep_download_on_the_selected_catalogue(self):
+        package = self.config / 'providers' / 'youtube'
+        package.mkdir(parents=True)
+        (package / 'manifest.json').write_text(
+            json.dumps(
+                dict(
+                    id='youtube',
+                    name='YouTube Music',
+                    api_version=1,
+                    capabilities=['catalogue', 'download.track'],
+                    command=['fixture-command'],
+                )
+            )
+        )
+        registry = self.config / 'providers.json'
+        registry.touch(mode=0o600)
+        registry.write_text(json.dumps({'providers': [{'id': 'youtube'}]}))
+        item = dict(
+            id='song:abcdefghijk',
+            kind='song',
+            source='catalogue:youtube',
+            title='Fixture',
+            artist='Artist',
+        )
+        with patch.object(music.COMMANDS, 'call') as call:
+            call.return_value = {
+                'formats': [
+                    dict(
+                        id='251', name='Opus · 160 kbps · webm', ext='webm', size=1234
+                    ),
+                    dict(id='bad format', name='invalid', ext='webm', size=0),
+                ]
+            }
+            result = music.dispatch(
+                dict(op='download-formats', providerId='youtube', item=item)
+            )
+            self.assertEqual(result['formats'][0]['id'], '251')
+            self.assertEqual(
+                call.call_args.args[1],
+                {'op': 'download-formats', 'videoId': 'abcdefghijk'},
+            )
+        with (
+            patch.object(
+                music, 'youtube_download', return_value={'saved': 1}
+            ) as download,
+        ):
+            result = music.open_download(
+                dict(
+                    kind='track',
+                    item=item,
+                    providerId='youtube',
+                    formatId='251',
+                )
+            )
+        self.assertEqual(result, {'saved': 1})
+        download.assert_called_once_with(
+            item,
+            music.music_config()['catalogues']['youtube'],
+            '251',
+        )
 
     def test_cached_song_information_keeps_server_play_count_and_local_tags(self):
         from spaces.music import cloud, local_files, tags
@@ -66,94 +236,6 @@ class MusicTests(unittest.TestCase):
             with self.assertRaises(cloud.MusicError):
                 music.song_information({'song': song})
 
-    def test_discovery_playlist_continues_past_500_and_genre_filter_preserves_cursor(
-        self,
-    ):
-        with (
-            patch.object(
-                music, 'music_config', return_value={'default_playlist': 'pl.fixture'}
-            ),
-            patch.object(
-                music,
-                'playlist_page',
-                return_value=(
-                    [{'id': '1', 'kind': 'song', 'genreNames': ['Rock']}],
-                    25,
-                    '/next',
-                ),
-            ) as page,
-        ):
-            result = music.search_page(
-                {
-                    'offset': 500,
-                    'category': 'songs',
-                    'genreId': '21',
-                    'genreName': 'Rock',
-                }
-            )
-            self.assertTrue(result['hasMore'])
-            self.assertEqual(result['limit'], 525)
-            self.assertEqual(len(result['items']), 1)
-            self.assertEqual(page.call_args.args[1], 500)
-
-    def test_catalogue_playlist_search_and_track_pagination(self):
-        cursor = '/v1/catalog/us/playlists/pl.fixture/tracks?offset=2'
-        playlist = {
-            'id': 'pl.fixture',
-            'type': 'playlists',
-            'attributes': {'name': 'Fixture playlist'},
-        }
-        first = {'id': '1', 'type': 'songs', 'attributes': {'name': 'First song'}}
-        video = {'id': '2', 'type': 'music-videos'}
-        last = {'id': '3', 'type': 'songs', 'attributes': {'name': 'Last song'}}
-        with (
-            patch.object(music, 'music_config', return_value={'storefront': 'us'}),
-            patch.object(
-                music,
-                'apple_url',
-                side_effect=[
-                    {'results': {'playlists': {'data': [playlist]}}},
-                    {'data': [first, video], 'next': cursor},
-                ],
-            ) as request,
-            patch.object(music, 'apple_get', return_value={'data': [last]}) as follow,
-        ):
-            result = music.dispatch(
-                {'op': 'search-page', 'category': 'playlists', 'query': 'fixture'}
-            )
-            choice = result['items'][0]
-            self.assertEqual(
-                (choice['kind'], choice['title'], choice['source']),
-                ('playlist', 'Fixture playlist', 'apple'),
-            )
-            details = music.dispatch({'op': 'playlist', 'playlist': choice})
-        self.assertEqual(request.call_args_list[0].args[1]['types'], 'playlists')
-        self.assertEqual(request.call_args.args[0], '/playlists/pl.fixture/tracks')
-        follow.assert_called_once_with('https://api.music.apple.com' + cursor)
-        self.assertEqual(details['playlist'], choice)
-        self.assertEqual([song['id'] for song in details['songs']], ['1', '3'])
-
-    def test_matching_preserves_non_latin_titles_and_artists(self):
-        wanted = {'title': '千本桜', 'artist': '初音ミク'}
-        self.assertEqual(music.score_candidate(wanted, dict(wanted)), 180)
-        self.assertEqual(
-            music.score_candidate(
-                wanted, {'title': '別の曲', 'artist': wanted['artist']}
-            ),
-            0,
-        )
-
-    def test_titles_match_whole_words_and_blank_artists_never_count(self):
-        def score(title, candidate_title, candidate_artist='Artist'):
-            return music.score_candidate(
-                {'title': title, 'artist': 'Artist'},
-                {'title': candidate_title, 'artist': candidate_artist},
-            )
-
-        self.assertGreaterEqual(score('Song', 'Song (Remastered 2011)'), 120)
-        self.assertLess(score('Intro', 'Introduction'), 120)
-        self.assertEqual(score('Song', 'Song', '???'), 100)
-
     def test_rejected_catalog_token_is_fetched_again_once(self):
         rejected = music.MusicError('A configured music endpoint returned HTTP 401.')
         rejected.status = 401
@@ -173,418 +255,63 @@ class MusicTests(unittest.TestCase):
             ['Bearer old', 'Bearer new'],
         )
 
-    def test_dropped_provider_connections_fall_back_to_the_next_provider(self):
-        import http.client
-
-        for failure in (
-            http.client.RemoteDisconnected('closed'),
-            ConnectionResetError(),
-            http.client.IncompleteRead(b''),
-        ):
-            with (
-                self.subTest(failure=type(failure).__name__),
-                patch.object(music.urllib.request, 'urlopen', side_effect=failure),
-                self.assertRaises(music.MusicError),
-            ):
-                music.request_body('https://fixture.invalid/search')
-        wanted = {'kind': 'song', 'id': '1', 'artist': 'Artist', 'title': 'Song'}
-        with patch.object(
-            music.COMMANDS,
-            'call',
-            side_effect=[
-                music.ProviderError('offline'),
-                {'results': [dict(id='7', title='Song', artist='Artist')]},
-                {'url': 'https://second.invalid/7'},
-            ],
-        ):
-            resolved = music.resolve_track(
-                wanted, providers=[{}, {}], local_first=False
-            )
-        self.assertEqual(resolved['url'], 'https://second.invalid/7')
-
-    def test_duration_units_preserve_long_song_lyrics_and_short_catalogue_tracks(self):
+    def test_duration_units_preserve_long_song_lyrics(self):
         from urllib.parse import parse_qs, urlsplit
 
         url = music.audio_lyrics.provider_url(
             {}, dict(title='Long track', artist='Artist', duration=1800)
         )
         self.assertEqual(parse_qs(urlsplit(url).query)['duration'], ['1800'])
-        song = music.normalize_apple(
-            dict(id='1', attributes={'durationInMillis': 1000}), 'songs'
-        )
-        self.assertEqual(song['duration'], 1)
-        self.assertEqual(clean_duration(float('nan')), 0)
 
-    def test_title_only_provider_search_still_requires_confident_artist_match(self):
-        wanted = {
-            'kind': 'song',
-            'id': '1',
-            'artist': 'Radiohead',
-            'title': 'Everything in Its Right Place',
-        }
-        provider = dict(id='fixture', capabilities=['playback'])
-        wrong = {'id': '2', 'artist': 'Other artist', 'title': wanted['title']}
-        right = {'id': '3', 'artist': 'Radiohead', 'title': wanted['title']}
+    def test_metadata_constraints_are_separate_from_youtube_search(self):
+        query = dict(category='songs', query='Title')
         with (
             patch.object(
-                music.COMMANDS,
-                'call',
-                return_value={'url': 'https://fixture.invalid/3'},
-            ),
+                music, 'apple_search_page', return_value=([dict(id='1')], 1, False)
+            ) as apple,
             patch.object(
-                music, 'provider_results', side_effect=[[], [wrong, right]]
-            ) as search,
+                music,
+                'catalogue_request',
+                return_value=dict(items=[dict(id='song:abcdefghijk')]),
+            ) as youtube,
         ):
-            resolved = music.resolve_track(
-                wanted, providers=[provider], local_first=False
-            )
-            self.assertEqual(resolved['url'], 'https://fixture.invalid/3')
-            self.assertEqual(search.call_args.args[1], wanted['title'])
-        with patch.object(music, 'provider_results', side_effect=[[], [wrong]]):
-            with self.assertRaisesRegex(music.MusicError, 'confident match'):
-                music.resolve_track(wanted, providers=[provider], local_first=False)
-
-    def test_download_capabilities_and_job_selection(self):
-        providers = [
-            dict(
-                id='a',
-                name='One',
-                capabilities=['download.track'],
-                env={'KEY': 'secret'},
-            ),
-            dict(id='b', name='Two', capabilities=['open.album', 'download.track']),
-        ]
-        with (
-            patch.object(music, 'music_config', return_value={'providers': providers}),
-            patch.object(music, 'save_stream_download') as save,
-        ):
-            options = music.download_capabilities()
             self.assertEqual(
-                options['track'],
-                [
-                    dict(id='a', name='One', external=False),
-                    dict(id='b', name='Two', external=False),
+                music.search_page(query)['items'][0]['id'], 'song:abcdefghijk'
+            )
+            apple.assert_not_called()
+            self.assertEqual(
+                music.search_page(query | dict(requireReleaseDate=True))['items'][0][
+                    'id'
                 ],
+                '1',
             )
-            self.assertEqual(
-                options['album'], [dict(id='b', name='Two', external=True)]
-            )
-            for key in ('a', 'missing', None):
-                with self.assertRaises(music.MusicError):
-                    music.open_download(dict(kind='album', item={}, providerId=key))
-            save.assert_not_called()
-            music.open_download(dict(kind='track', item={}, providerId='b'))
-            save.assert_called_once_with('track', {}, providers[1])
+            youtube.assert_called_once()
 
-    @unittest.skipUnless(
-        shutil.which('ffmpeg'), 'ffmpeg is needed for the stream save test'
-    )
-    def test_stream_download_copies_audio_to_music(self):
-        with tempfile.TemporaryDirectory() as root:
-            source = Path(root) / 'source.wav'
-            with wave.open(str(source), 'wb') as audio:
-                audio.setnchannels(1)
-                audio.setsampwidth(2)
-                audio.setframerate(8000)
-                audio.writeframes(b'\0\0' * 800)
-            destination = Path(root) / 'Music'
-
-            class QuietHandler(SimpleHTTPRequestHandler):
-                def do_GET(self):
-                    if self.headers.get('X-Music-Test') != 'ok':
-                        self.send_error(403)
-                        return
-                    super().do_GET()
-
-                def log_message(self, *args):
-                    pass
-
-            server = ThreadingHTTPServer(
-                ('127.0.0.1', 0), partial(QuietHandler, directory=root)
-            )
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.server_close)
-            self.addCleanup(server.shutdown)
-            provider = {
-                'id': 'test',
-                'capabilities': ['download.track'],
-                'headers': {'X-Music-Test': 'ok'},
-            }
-            song = {
-                'kind': 'song',
-                'id': '42',
-                'artist': 'A/B',
-                'title': 'Blue & Gold',
-                'album': 'Test Album',
-                'releaseDate': '2020-07-03',
-            }
-            with (
-                patch.object(
-                    music, 'music_config', return_value={'providers': [provider]}
-                ),
-                patch.object(
-                    music,
-                    'resolve_track',
-                    return_value={
-                        'url': f'http://127.0.0.1:{server.server_port}/source.wav',
-                        'headers': {'X-Music-Test': 'ok'},
-                    },
-                ) as resolve,
-                patch.dict(os.environ, {'XDG_MUSIC_DIR': str(destination)}),
-            ):
-                result = music.open_download(
-                    {'providerId': 'test', 'kind': 'track', 'item': song}
-                )
-                # The same catalogue song is reused, never saved twice.
-                again = music.open_download(
-                    {'providerId': 'test', 'kind': 'track', 'item': song}
-                )
-                # Another song with the same name keeps both files.
-                second = music.open_download(
-                    {'providerId': 'test', 'kind': 'track', 'item': song | {'id': '43'}}
-                )
-            self.assertEqual(result['saved'], 1)
-            self.assertEqual(again['path'], result['path'])
-            self.assertEqual(resolve.call_count, 2)
-            self.assertEqual(second['saved'], 1)
-            self.assertEqual(
-                Path(result['path']).name,
-                'Blue & Gold - A B - Test Album (2020-07-03).flac',
-            )
-            self.assertEqual(
-                Path(second['path']).name,
-                'Blue & Gold - A B - Test Album (2020-07-03) (2).flac',
-            )
-            self.assertEqual(Path(result['path']).parent, destination)
-            self.assertGreater(Path(result['path']).stat().st_size, 0)
-            self.assertEqual(list(destination.glob('.music-*')), [])
-            self.assertEqual(
-                resolve.call_args.kwargs,
-                {'providers': [provider], 'local_first': False},
-            )
-
-    def test_stream_download_needs_full_release_date(self):
-        provider = {'download': {'track': 'stream'}}
-        song = {
-            'kind': 'song',
-            'id': '42',
-            'title': 'Blue & Gold',
-            'artist': 'A/B',
-            'album': 'Test Album',
-            'releaseDate': '2020',
-        }
-        with patch.object(music, 'resolve_track') as resolve:
-            with self.assertRaisesRegex(music.MusicError, 'full release date'):
-                music.save_stream_track(song, provider, Path('/unused'))
-        resolve.assert_not_called()
-
-    def test_album_stream_download_reports_partial_results(self):
-        provider = {'download': {'album': 'stream'}}
-        tracks = [{'id': '1', 'title': 'First'}, {'id': '2', 'title': 'Second'}]
-        with (
-            tempfile.TemporaryDirectory() as root,
-            patch.object(
-                music,
-                'album_details',
-                return_value={
-                    'album': {'id': '7', 'artist': 'Artist', 'title': 'Album'},
-                    'songs': tracks,
-                },
-            ),
-            patch.object(music, 'tracks_for_album', return_value=tracks) as pages,
-            patch.object(
-                music,
-                'save_stream_track',
-                side_effect=['/tmp/first.mka', music.MusicError('Failed')],
-            ) as save,
-            patch.dict(os.environ, {'XDG_MUSIC_DIR': str(Path(root) / 'Music')}),
-        ):
-            result = music.save_stream_download('album', {'id': '7'}, provider)
-        self.assertEqual((result['saved'], result['failed']), (1, 1))
-        self.assertEqual(result['path'], str(Path(root) / 'Music'))
-        self.assertEqual(
-            [call.args[2] for call in save.call_args_list], [Path(root) / 'Music'] * 2
-        )
-        pages.assert_called_once_with(
-            {'id': '7', 'artist': 'Artist', 'title': 'Album'}, all_pages=True
-        )
-
-    def test_album_download_reads_later_track_pages(self):
-        def page(path, params):
-            self.assertEqual(path, '/albums/7/tracks')
-            if params['offset'] == 0:
-                return {
-                    'data': [
-                        {
-                            'id': '1',
-                            'attributes': {'name': 'First', 'artistName': 'Artist'},
-                        }
-                    ],
-                    'next': '/more',
-                }
-            return {
-                'data': [
-                    {
-                        'id': '2',
-                        'attributes': {'name': 'Second', 'artistName': 'Artist'},
-                    }
-                ]
-            }
-
-        with patch.object(music, 'apple_url', side_effect=page) as request:
-            self.assertEqual(
-                len(music.tracks_for_album({'id': '7'}, all_pages=True)), 2
-            )
-        self.assertEqual(request.call_count, 2)
-
-    @patch.object(
-        music.COMMANDS, 'call', return_value={'url': 'https://example.test/7'}
-    )
-    def test_download_open_failure_uses_music_error(self, call):
-        with (
-            patch.object(
-                music,
-                'music_config',
-                return_value={
-                    'providers': [dict(id='test', capabilities=['open.album'])]
-                },
-            ),
-            patch.object(music.subprocess, 'Popen', side_effect=OSError('missing')),
-        ):
-            with self.assertRaisesRegex(music.MusicError, 'Could not open'):
-                music.open_download(
-                    {'providerId': 'test', 'kind': 'album', 'item': {'id': '7'}}
-                )
-
-    @patch.object(
-        music.COMMANDS, 'call', return_value={'url': 'https://example.test/7'}
-    )
-    def test_download_uses_the_music_browser_override(self, call):
-        config = self.config / 'quickshell/desktop/browser.json'
-        config.parent.mkdir(parents=True)
-        config.write_text(
-            json.dumps({'modules': {'music': ['fixture-browser', '--kiosk']}})
+    def test_video_uses_streaming_window_and_validates_id(self):
+        track = dict(
+            id='song:abcdefghijk',
+            source='catalogue:youtube',
+            kind='song',
+            title='Fixture',
         )
         with (
-            patch.dict(os.environ, XDG_CONFIG_HOME=str(self.config)),
-            patch.object(
-                music,
-                'music_config',
-                return_value={
-                    'providers': [dict(id='test', capabilities=['open.album'])]
-                },
-            ),
-            patch.object(music.subprocess, 'Popen') as launch,
+            patch.object(music, 'youtube'),
+            patch.object(music, 'player_socket', return_value='/tmp/fixture.sock'),
+            patch.object(music, 'resolve_track') as resolve,
         ):
+            result = music.start_player(dict(track=track | dict(videoId='bcdefghijkl')))
+            self.assertIn('--force-window=immediate', result['command'])
+            self.assertIn('--save-position-on-quit=yes', result['command'])
             self.assertEqual(
-                music.open_download(
-                    {'providerId': 'test', 'kind': 'album', 'item': {'id': '7'}}
-                ),
-                {'started': True},
+                result['command'][-1], 'https://www.youtube.com/watch?v=bcdefghijkl'
             )
-        self.assertEqual(
-            launch.call_args.args[0],
-            [
-                'uwsm',
-                'app',
-                '-t',
-                'service',
-                '--',
-                'fixture-browser',
-                '--kiosk',
-                'https://example.test/7',
-            ],
-        )
-
-    def test_artist_selection_does_not_fetch_every_album_tracklist(self):
-        calls = []
-
-        def apple(path, params=None):
-            calls.append(path)
-            if path.endswith('/albums'):
-                return {
-                    'data': [
-                        {
-                            'id': str(n),
-                            'type': 'albums',
-                            'attributes': {'name': 'Album ' + str(n)},
-                        }
-                        for n in range(25)
-                    ],
-                    'next': '/next',
-                }
-            if path.endswith('/view/top-songs'):
-                return {'data': []}
-            return {
-                'data': [
-                    {'id': '123', 'type': 'artists', 'attributes': {'name': 'Artist'}}
-                ]
-            }
-
-        with patch.object(music, 'apple_url', side_effect=apple):
-            result = music.artist_details({'id': '123', 'source': 'apple'})
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(len(result['albums']), 25)
-        self.assertTrue(result['albumPaging']['hasMore'])
-        self.assertFalse(any('/tracks' in path for path in calls))
-
-    def test_more_artist_albums_does_not_load_tracks(self):
-        with (
-            patch.object(
-                music,
-                'apple_artist_albums',
-                return_value={'items': [], 'offset': 50, 'hasMore': True},
-            ),
-            patch.object(
-                music,
-                'tracks_for_album',
-                side_effect=AssertionError('Unnecessary track request'),
-            ),
-        ):
-            self.assertEqual(
-                music.artist_albums_page({'artistId': '123', 'offset': 25})['offset'],
-                50,
-            )
-
-    def test_artist_songs_continue_through_album_tracks_after_top_songs(self):
-        album = {'id': '456', 'title': 'Album', 'cover': ''}
-        song = {'kind': 'song', 'id': '789', 'title': 'Another song'}
-        with (
-            patch.object(
-                music, 'apple_artist_song_cursor', return_value={'data': [], 'next': ''}
-            ),
-            patch.object(
-                music,
-                'apple_artist_albums',
-                return_value={'items': [album], 'offset': 1, 'hasMore': False},
-            ) as albums,
-            patch.object(music, 'tracks_for_album', return_value=[song]),
-        ):
-            top = music.artist_songs_page(
-                {
-                    'artistId': '123',
-                    'cursor': '/v1/catalog/us/artists/123/view/top-songs?offset=25',
-                }
-            )
-            self.assertTrue(top['hasMore'])
-            page = music.artist_songs_page({'artistId': '123', 'albumOffset': 0})
-        self.assertEqual(page['items'], [song])
-        self.assertFalse(page['hasMore'])
-        albums.assert_called_once_with('123', offset=0, limit=2)
-
-    def test_artist_song_cursor_rejects_other_hosts_and_artists(self):
-        with patch.object(music, 'music_config', return_value={'storefront': 'us'}):
-            for cursor in (
-                'https://other.example/v1/catalog/us/artists/123/view/top-songs',
-                '/v1/catalog/us/artists/999/view/top-songs',
-            ):
-                with self.assertRaises(music.MusicError):
-                    music.apple_artist_song_cursor('123', cursor)
+            with self.assertRaises(music.MusicError):
+                music.start_player(dict(track=track | dict(videoId='invalid')))
+            resolve.assert_not_called()
 
 
 class MusicWorkerCloseTests(unittest.TestCase):
-    def test_close_cancels_running_transfer_removes_partials_and_reaps_converter(self):
+    def test_close_cancels_running_transfer_removes_partials_and_reaps_downloader(self):
         import signal
         import subprocess
         import time
@@ -593,35 +320,29 @@ class MusicWorkerCloseTests(unittest.TestCase):
             root = Path(temporary)
             config = root / 'config/quickshell/desktop/spaces/music'
             config.mkdir(parents=True)
-            package = config / 'providers/test'
+            package = config / 'providers/youtube'
             package.mkdir(parents=True)
             (package / 'manifest.json').write_text(
                 json.dumps(
                     dict(
-                        id='test',
+                        id='youtube',
                         name='Test',
                         api_version=1,
-                        capabilities=['download.track'],
-                        command=['false'],
+                        capabilities=['catalogue', 'download.track'],
+                        command=[str(root / 'worker-fixture')],
                     )
                 )
             )
             (config / 'providers.json').touch(mode=0o600)
             (config / 'providers.json').write_text(
-                json.dumps(dict(providers=[dict(id='test')]))
+                json.dumps(dict(providers=[dict(id='youtube')]))
             )
-            executable = root / 'ffmpeg'
+            executable = root / 'worker-fixture'
             executable.write_text(
-                '#!/usr/bin/env python3\nimport os,sys,time\nfrom pathlib import Path\nPath(sys.argv[-1]).write_bytes(b"partial")\nPath(os.environ["MUSIC_CONVERTER_PID"]).write_text(str(os.getpid()))\ntime.sleep(60)\n'
+                '#!/usr/bin/env python3\nimport os,sys,time,json\nfrom pathlib import Path\nPath(json.load(sys.stdin)["outputTemplate"]).write_bytes(b"partial")\nPath(os.environ["MUSIC_DOWNLOADER_PID"]).write_text(str(os.getpid()))\ntime.sleep(60)\n'
             )
             executable.chmod(0o700)
-            worker = root / 'backend.py'
-            source = (support.DESKTOP / 'spaces/music/backend.py').read_text()
-            source = source.replace(
-                '\ndef main():',
-                '\ndef resolve_track(*args, **kwargs):\n    return {"url":"https://fixture.invalid/audio", "headers":{}}\n\ndef main():',
-            )
-            worker.write_text(source)
+            worker = support.DESKTOP / 'spaces/music/backend.py'
             env = {
                 **os.environ,
                 'PYTHONPATH': os.pathsep.join(
@@ -634,7 +355,7 @@ class MusicWorkerCloseTests(unittest.TestCase):
                 'XDG_CACHE_HOME': str(root / 'cache'),
                 'XDG_RUNTIME_DIR': str(root / 'runtime'),
                 'XDG_MUSIC_DIR': str(root / 'Music'),
-                'MUSIC_CONVERTER_PID': str(root / 'converter.pid'),
+                'MUSIC_DOWNLOADER_PID': str(root / 'downloader.pid'),
             }
             process = subprocess.Popen(
                 [sys.executable, '-u', str(worker)],
@@ -650,10 +371,12 @@ class MusicWorkerCloseTests(unittest.TestCase):
                         {
                             'id': 1,
                             'op': 'download_start',
-                            'providerId': 'test',
+                            'providerId': 'youtube',
+                            'formatId': '251',
                             'kind': 'track',
                             'item': {
-                                'id': '1',
+                                'id': 'song:abcdefghijk',
+                                'source': 'catalogue:youtube',
                                 'kind': 'song',
                                 'title': 'Track',
                                 'artist': 'Artist',
@@ -669,22 +392,22 @@ class MusicWorkerCloseTests(unittest.TestCase):
                 self.assertIn('job_id', reply['result'])
                 deadline = time.monotonic() + 5
                 while (
-                    not (root / 'converter.pid').exists()
+                    not (root / 'downloader.pid').exists()
                     and time.monotonic() < deadline
                 ):
                     time.sleep(0.02)
                 self.assertTrue(
-                    (root / 'converter.pid').exists(), 'converter did not start'
+                    (root / 'downloader.pid').exists(), 'downloader did not start'
                 )
-                converter = int((root / 'converter.pid').read_text())
+                downloader = int((root / 'downloader.pid').read_text())
                 self.assertTrue(list((root / 'Music').glob('.music-*')))
                 process.send_signal(signal.SIGTERM)
                 process.wait(timeout=5)
                 self.assertEqual(list((root / 'Music').glob('.music-*')), [])
-                stat = Path(f'/proc/{converter}/stat')
+                stat = Path(f'/proc/{downloader}/stat')
                 self.assertTrue(
                     not stat.exists() or stat.read_text().split()[2] == 'Z',
-                    'converter survived worker close',
+                    'downloader survived worker close',
                 )
             finally:
                 if process.poll() is None:

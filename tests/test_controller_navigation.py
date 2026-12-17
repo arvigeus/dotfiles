@@ -10,7 +10,25 @@ class ControllerNavigationTests(unittest.TestCase):
     run_qml = support.run_qml
 
     def test_music_tabs_focus_the_catalogue_without_a_pointer_selection(self):
-        from test_music_space import setup
+        from test_music_space import setup as music_setup
+
+        def setup(root):
+            music_setup(root)
+            config = root / 'config/quickshell/desktop/spaces/music'
+            package = config / 'providers/youtube'
+            package.mkdir(parents=True)
+            registry = config / 'providers.json'
+            registry.touch(mode=0o600)
+            registry.write_text('{"providers":[{"id":"youtube"}]}')
+            (package / 'manifest.json').write_text(
+                '{"id":"youtube","name":"YouTube Music","api_version":1,'
+                '"capabilities":["catalogue"],"command":["python3","{plugin_dir}/fixture.py"]}'
+            )
+            (package / 'fixture.py').write_text(
+                'import json\n'
+                'print(json.dumps(dict(success=True,items=['
+                'dict(id="album:MPRE%d"%i,title="Release",artist="Artist") for i in range(3)])))\n'
+            )
 
         self.run_qml(
             """import QtQuick

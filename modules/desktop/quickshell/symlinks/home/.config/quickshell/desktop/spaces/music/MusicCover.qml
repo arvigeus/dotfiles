@@ -13,7 +13,7 @@ Rectangle {
     property string shownIdentity: ""
     readonly property bool imageReady: cover.status === Image.Ready
     readonly property string resolvedSource: imageReady ? String(cover.source) : ""
-    readonly property string identity: JSON.stringify([record?.source, record?.account, record?.albumId || record?.id, record?.localPath, record?.cover, record?.coverVersion, String(previewSource)])
+    readonly property string identity: JSON.stringify([record?.source, record?.account, record?.albumId || record?.id, record?.localPath, record?.coverPath, record?.coverArt, record?.cover, record?.coverVersion, String(previewSource)])
     color: "#211b24"
     radius: 4
     clip: true
@@ -33,8 +33,8 @@ Rectangle {
         anchors.fill: parent
         asynchronous: true
         fillMode: Image.PreserveAspectCrop
-        sourceSize.width: 128
-        sourceSize.height: 128
+        sourceSize.width: root.width > 100 ? 288 : 128
+        sourceSize.height: root.width > 100 ? 288 : 128
     }
     function invalidateRequest() {
         if (pendingRequest) {

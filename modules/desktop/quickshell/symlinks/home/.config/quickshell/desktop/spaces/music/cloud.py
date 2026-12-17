@@ -46,10 +46,15 @@ def record(raw, kind, account):
     )
     if kind == 'artist':
         return item | dict(name=str(raw.get('name') or 'Unknown artist'), genres=[])
+    # OpenSubsonic credits may include additional contributors on compilations.
+    artist_ids = [str(raw['artistId'])] if raw.get('artistId') else []
+    for artist in raw.get('artists') or []:
+        if isinstance(artist, dict) and artist.get('id'):
+            artist_ids.append(str(artist['id']))
     item.update(
         title=str(raw.get('title') or raw.get('name') or 'Untitled'),
         artist=str(raw.get('artist') or 'Unknown artist'),
-        artistIds=[str(raw['artistId'])] if raw.get('artistId') else [],
+        artistIds=list(dict.fromkeys(artist_ids)),
         genreNames=[str(raw['genre'])] if raw.get('genre') else [],
         releaseDate=str(raw.get('year') or ''),
     )
@@ -290,6 +295,8 @@ class CloudLibrary:
         }
 
     def artist_info(self, item):
+        if item.get('source') == 'music-local':
+            return dict(artist=item)
         result = self.request('getArtistInfo2', id=self.checked(item)).get(
             'artistInfo2', {}
         )
@@ -401,6 +408,10 @@ class CloudLibrary:
 
     def cover(self, item):
         identifier = self.checked(item)
+        if item.get('kind') == 'artist':
+            if not item.get('coverArt'):
+                return self.artist_info(item)['artist']['cover']
+            identifier = 'artist:' + identifier
         key = hashlib.sha256(
             str(item.get('albumId') or identifier).encode()
         ).hexdigest()
@@ -640,6 +651,9 @@ def handle(args):
     if op == 'index-status':
         library.index.start()
         return library.index.status()
+    if op == 'owned':
+        songs = args.get('items') or []
+        return dict(owned=library.index.owned(songs) if library.index.info() else {})
     if op == 'refresh-item':
         result = library.refresh_item(args.get('item'), args.get('action', ''))
     elif op == 'entity-browse':

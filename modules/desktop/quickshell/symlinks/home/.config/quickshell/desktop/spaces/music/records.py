@@ -1,4 +1,4 @@
-"""Catalogue record normalization, identity validation, and playback matching.
+"""Catalogue record normalization, identity validation.
 
 These functions do not fetch data, start players, or read configuration.
 """
@@ -7,7 +7,6 @@ import html
 import math
 import re
 import unicodedata
-import urllib.parse
 
 
 class MusicError(Exception):
@@ -28,34 +27,6 @@ def safe_catalog_id(value):
     value = str(value or '').strip()
     if not re.fullmatch(r'[0-9]{1,32}', value):
         raise MusicError('The selected catalog item has an invalid ID.')
-    return value
-
-
-def parse_playlist_id(value):
-    if value is None or value == '':
-        return ''
-    if not isinstance(value, str):
-        raise MusicError('default_playlist must be an Apple Music playlist ID or URL.')
-    value = value.strip()
-    if not value:
-        return ''
-    if '://' in value:
-        parsed = urllib.parse.urlsplit(value)
-        if parsed.scheme != 'https' or parsed.netloc != 'music.apple.com':
-            raise MusicError(
-                'default_playlist must be an Apple Music playlist ID or URL.'
-            )
-        parts = parsed.path.strip('/').split('/')
-        value = parts[-1] if parts else ''
-    if not re.fullmatch(r'pl\.[A-Za-z0-9._-]{1,120}', value):
-        raise MusicError('default_playlist must be an Apple Music playlist ID or URL.')
-    return value
-
-
-def safe_playlist_id(value):
-    value = str(value or '').strip()
-    if not re.fullmatch(r'pl\.[A-Za-z0-9._-]{1,120}', value):
-        raise MusicError('The Apple Music playlist ID is invalid.')
     return value
 
 
@@ -80,22 +51,6 @@ def clean_duration(value, *, milliseconds=False):
     return max(0, int(round(duration)))
 
 
-def raw_artists(item):
-    names = item.get('artistNames')
-    if isinstance(names, list) and names:
-        return [str(name).strip() for name in names if str(name).strip()]
-    artists = item.get('artists')
-    if isinstance(artists, list) and artists:
-        return [
-            str(artist.get('name') or artist.get('displayName') or '').strip()
-            for artist in artists
-            if isinstance(artist, dict)
-            and (artist.get('name') or artist.get('displayName'))
-        ]
-    artist = item.get('artistName') or item.get('artist')
-    return [str(artist).strip()] if artist else []
-
-
 def apple_cover(attributes):
     url = (attributes.get('artwork') or {}).get('url') or ''
     return str(url).replace('{w}', '640').replace('{h}', '640').replace('{f}', 'jpg')
@@ -105,7 +60,7 @@ def normalize_apple(item, kind):
     """Convert one Apple catalog resource of the requested type to a record."""
     if (
         not isinstance(item, dict)
-        or kind not in ('songs', 'albums', 'artists', 'playlists')
+        or kind not in ('songs', 'albums', 'artists')
         or item.get('type', kind) != kind
     ):
         return None
@@ -125,11 +80,6 @@ def normalize_apple(item, kind):
         'source': 'apple',
         'cover': apple_cover(attributes),
     }
-    if kind == 'playlists':
-        return record | {
-            'kind': 'playlist',
-            'title': str(attributes.get('name') or 'Untitled playlist'),
-        }
     if kind == 'artists':
         notes = attributes.get('editorialNotes')
         notes = notes if isinstance(notes, dict) else {}
@@ -173,40 +123,3 @@ def normalize_apple(item, kind):
         ),
         'isrc': str(attributes.get('isrc') or ''),
     }
-
-
-def score_candidate(wanted, candidate):
-    wanted_isrc = str(wanted.get('isrc') or '').strip().casefold()
-    candidate_isrc = str(candidate.get('isrc') or '').strip().casefold()
-    if wanted_isrc and candidate_isrc == wanted_isrc:
-        return 1000
-    wanted_title = normalized(wanted.get('title'))
-    candidate_title = normalized(candidate.get('title'))
-    if not wanted_title or not candidate_title:
-        return 0
-
-    def contains(longer, shorter):
-        # Whole words only: "Song" is within "Song Remastered", "Intro" is not
-        # within "Introduction".
-        return f' {shorter} ' in f' {longer} '
-
-    if wanted_title == candidate_title:
-        score = 100
-    elif contains(candidate_title, wanted_title) or contains(
-        wanted_title, candidate_title
-    ):
-        score = 60
-    else:
-        return 0
-    artist = normalized(wanted.get('artist'))
-    candidate_artists = [
-        value for value in map(normalized, raw_artists(candidate)) if value
-    ]
-    if artist and artist in candidate_artists:
-        score += 80
-    elif artist and any(
-        contains(value, artist) or contains(artist, value)
-        for value in candidate_artists
-    ):
-        score += 35
-    return score

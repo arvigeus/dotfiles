@@ -1,5 +1,6 @@
 """Music-owned lossless tag edits, verified before atomically replacing a cache file."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from mutagen import File, MutagenError
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import APIC, Frames, ID3, COMM, USLT, PictureType
 from mutagen.mp4 import MP4Cover, MP4Tags
+from mutagen.oggopus import OggOpus
 
 from spaces.music.records import MusicError
 
@@ -65,7 +67,8 @@ MP4_FIELDS = {
 }
 
 TAG_FORMATS = {'.mp3', '.flac', '.m4a', '.mp4', '.ogg', '.opus'}
-COVER_FORMATS = {'.mp3', '.flac', '.m4a', '.mp4'}
+COVER_FORMATS = {'.mp3', '.flac', '.m4a', '.mp4', '.opus'}
+COVER_ERROR = 'Cover editing supports MP3, FLAC, M4A and Opus files.'
 
 
 def text(value):
@@ -213,14 +216,20 @@ def replace_cover(path, data, mime):
         raise MusicError('This file has no supported tag container.')
     if audio.tags is None:
         audio.add_tags()
-    if isinstance(audio, FLAC):
+    if isinstance(audio, (FLAC, OggOpus)):
         picture = Picture()
         picture.type = PictureType.COVER_FRONT
         picture.mime = mime
         picture.desc = 'Cover'
         picture.data = data
-        audio.clear_pictures()
-        audio.add_picture(picture)
+        if isinstance(audio, FLAC):
+            audio.clear_pictures()
+            audio.add_picture(picture)
+        else:
+            # Ogg stores pictures as encoded comments, not as a video stream.
+            audio.tags['metadata_block_picture'] = [
+                base64.b64encode(picture.write()).decode('ascii')
+            ]
     elif isinstance(audio.tags, ID3):
         audio.tags.delall('APIC')
         audio.tags.add(
@@ -238,7 +247,7 @@ def replace_cover(path, data, mime):
         )
         audio.tags['covr'] = [MP4Cover(data, imageformat=image_format)]
     else:
-        raise MusicError('Cover editing supports MP3, FLAC and M4A files.')
+        raise MusicError(COVER_ERROR)
     audio.save()
 
 
@@ -377,7 +386,7 @@ def write(path, changes, run, signature, register, unregister, artwork=None):
         from urllib.parse import unquote, urlsplit
 
         if path.suffix.lower() not in COVER_FORMATS:
-            raise MusicError('Cover editing supports MP3, FLAC and M4A files.')
+            raise MusicError(COVER_ERROR)
         parsed = urlsplit(str(artwork))
         if parsed.scheme not in ('', 'file') or parsed.netloc not in ('', 'localhost'):
             raise MusicError('Choose a local image file.')

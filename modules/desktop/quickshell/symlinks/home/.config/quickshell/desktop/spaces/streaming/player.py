@@ -10,6 +10,29 @@ from spaces.streaming.storage import StreamingError
 from spaces.streaming.youtube import Commands, command_error, watch_url
 
 
+def player_command(binary, data, path, title, audio, name='Streaming'):
+    resume = data / 'resume'
+    resume.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resume.chmod(0o700)
+    return [
+        binary,
+        '--terminal=yes',
+        '--input-terminal=no',
+        '--msg-level=all=error',
+        '--force-window=' + ('no' if audio else 'immediate'),
+        '--keep-open=no',
+        '--idle=no',
+        '--input-ipc-server=' + path,
+        '--audio-client-name=' + name,
+        '--title=' + name,
+        '--force-media-title=' + title,
+        '--network-timeout=20',
+        '--ytdl-raw-options=ignore-config=,no-plugin-dirs=,no-remote-components=,no-playlist=',
+        '--save-position-on-quit=yes',
+        '--watch-later-directory=' + str(resume),
+    ]
+
+
 class Player:
     def __init__(self, data):
         self.data = data
@@ -28,29 +51,10 @@ class Player:
         ):
             raise StreamingError('Invalid chapter time.')
         self.stop()
-        resume = self.data / 'resume'
-        resume.mkdir(mode=0o700, parents=True, exist_ok=True)
-        resume.chmod(0o700)
         self.path = str(
             self.ipc.directory() / ('mpv-' + uuid.uuid4().hex[:16] + '.sock')
         )
-        command = [
-            binary,
-            '--terminal=yes',
-            '--input-terminal=no',
-            '--msg-level=all=error',
-            '--force-window=' + ('no' if audio else 'immediate'),
-            '--keep-open=no',
-            '--idle=no',
-            '--input-ipc-server=' + self.path,
-            '--audio-client-name=Streaming',
-            '--title=Streaming',
-            '--force-media-title=' + item['title'],
-            '--network-timeout=20',
-            '--ytdl-raw-options=ignore-config=,no-plugin-dirs=,no-remote-components=,no-playlist=',
-            '--save-position-on-quit=yes',
-            '--watch-later-directory=' + str(resume),
-        ]
+        command = player_command(binary, self.data, self.path, item['title'], audio)
         if audio:
             command += ['--vid=no', '--ytdl-format=bestaudio/best']
         if start is not None:

@@ -151,6 +151,36 @@ class CatalogueIndexTests(unittest.TestCase):
         self.assertEqual(scoped['items'][0]['id'], 's1200')
         self.assertEqual(self.client.calls, [])
 
+    def test_catalogue_songs_match_the_library_by_title_and_artist(self):
+        songs = [
+            dict(
+                id='same',
+                title='CAFE song 00001',
+                artistNames=['Guest', 'Artist 0'],
+                album='Album 0',
+            ),
+            dict(
+                id='other-album',
+                title='Café song 00001',
+                artistNames=['artist 0'],
+                album='Best of',
+            ),
+            # "Artist 1" must not match inside "Artist 10".
+            dict(id='part', title='Song 00100', artistNames=['Artist 1']),
+            dict(id='cover', title='Song 00002', artistNames=['Somebody']),
+            dict(id='unknown', title='Missing', artistNames=['Artist 0']),
+            dict(id='uncredited', title='Song 00002', artistNames=['']),
+        ]
+        with patch('spaces.music.cloud.CloudLibrary', return_value=self.library):
+            from spaces.music import cloud
+
+            request = dict(op='owned', items=songs)
+            self.assertEqual(cloud.handle(request), dict(owned={}))
+            self.build()
+            self.assertEqual(
+                cloud.handle(request), dict(owned={'same': True, 'other-album': False})
+            )
+
     def test_lyrics_search_is_offline_and_refreshes_only_changed_files(self):
         songs = {i: self.client.row('song', i) for i in range(3)}
         self.client.count = len(songs)

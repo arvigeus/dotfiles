@@ -99,11 +99,17 @@ registered with the command owner so close can remove partials while jobs settle
 Live/upcoming videos cannot be downloaded.
 
 Each download has a private staging directory on its destination filesystem.
-Video selects the best available stream, merges/remuxes into MKV, embeds
-available English subtitles and preserves metadata/chapters. Audio selects the
-best audio-only stream among Opus and AAC using yt-dlp's quality/codec ordering;
-there is no fixed codec preference ahead of source quality and no unsupported
-format or video fallback. Audio extraction/conversion postprocessors are omitted.
+Video and audio-only formats come from the selected video's metadata;
+format IDs are validated against that metadata before transfer. Video-only
+formats are paired with the best available audio; muxed formats are used as-is.
+Best audio means the best Opus or AAC, unless the video offers neither.
+Video merges/remuxes into MKV, embeds available English subtitles and preserves
+metadata/chapters. Opus and AAC are published to Music; other audio formats are
+verified and saved in their source container under Videos/Streaming.
+Optional time ranges use yt-dlp's section download. Audio is cut at the requested
+time; video starts at the keyframe before it.
+Partial downloads do not replace full-video offline playback associations.
+Audio extraction/conversion postprocessors are omitted.
 FFmpeg copies audio packets unchanged into Ogg Opus (`.opus`) or M4A (`.m4a`),
 with normalized title/artist/album/date/source tags. Thumbnail conversion only
 affects the image. AAC cover art is attached with FFmpeg; Opus cover art uses

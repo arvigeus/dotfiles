@@ -7,11 +7,10 @@ surface and controls as Radio. A fresh instance opens My Library, all songs, wit
 no filters. Tabs preserve in-memory queries, navigation, results and scroll.
 The general search filters songs; `MusicPicker.qml` owns searchable, virtualized
 artist/album/playlist menus. Artist and album pickers are grouped with Genres
-and Playlists behind the filter button in both tabs. Top-level views open in
-Songs, including when restoring older preferences with a different category.
-Library pickers read saved metadata immediately. Browse pickers wait for two
-query characters and search the Apple catalogue. Opening an Apple playlist
-follows the track cursors in order and loads the songs before enabling Play all.
+and Playlists behind the filter button in My Library. Top-level
+views open in Songs, including when restoring older preferences with a different
+category.
+Library pickers read saved metadata immediately.
 Artist pages enrich their header independently of song reads, first from
 Subsonic `getArtistInfo2`, then Apple when needed. Server artist images carry an
 access token, so the cloud worker caches them and QML gets a local file. Enrichment
@@ -102,12 +101,15 @@ thumbnails after scrolling settles, for the current viewport. Compact rows put
 metadata and its links alongside the title and skip row artwork reads. In-flight
 requests can fill a retained row with the same identity. The Info header and
 player request thumbnails independently.
+For catalogue artists, the header keeps the portrait used to open the page;
+the detail response supplies one only if the initial record has no portrait.
 `artwork.py` isolates thumbnail requests from browsing and file jobs. It prefers
 embedded art in cached files, uses authenticated Subsonic POST requests for remote
 art, and reuses the shared image cache for public catalogue art. Album/account
 identity coalesces server reads; local signatures invalidate extracted thumbnails.
-Only local image URLs reach QML for Nextcloud art. Download and upload-indicator
-slots remain reserved on every song row so caching does not move adjacent columns. Placeholder dimensions stay
+Only local image URLs reach QML for Nextcloud art. Download and status
+slots remain reserved on every song row so caching does not move adjacent columns.
+The status slot holds the upload indicator, or the library mark on catalogue songs. Placeholder dimensions stay
 fixed when art is absent or loading. Paging/search/network/file
 work stays in Python workers, outside the QML render thread. Popup requests and
 page requests have separate cancellation scopes. Escape dismisses popups, filters,
@@ -248,58 +250,90 @@ A cached file changes its local name as part of the action; an uncached song mov
 on the server without downloading. Baselines and pending catalogue associations
 follow the move. Filesystem changes never infer remote moves or deletes.
 
-## Browse providers and playback
+## Browse and playback
 
-`backend.py` owns Apple catalogue searches, artist/album expansion, lyrics,
-provider matching, downloads and player IPC. `records.py` normalizes provider
-identities and requires confident ISRC or artist/title matches. Public metadata
-reads use the bounded SQLite cache in `cache.py`; tokens/stream URLs are excluded.
-
-`music.json` contains `storefront` and optional `default_playlist`.
 The [registry](../../integrations/ARCHITECTURE.md#space-providers) supplies
-`apple-music` with `env.CATALOG_TOKEN` (token or endpoint). A rejected token is
-fetched once more. Lyrics use the shared Audio tools configuration.
+the private `youtube` command package. Its capabilities are `catalogue`,
+`playback` and `download.track`. The worker exposes only the catalogue
+ID, name, download availability and configured `settings.catalogueFilters`
+to QML. My Library opens independently of catalogue configuration.
 
-Only `playback` providers participate in automatic playback fallback. Search tries
-ISRC, artist/title and title-only queries. Endpoint failures skip the remaining
-queries for that provider. The worker gives each resolution request a
-35-second budget. If it needs more time for later providers, it returns
-the next position in the enabled playback list. A failed mpv stream releases
-its gateway ticket before retrying from that position. Missing players and
-configuration errors stop immediately. When all sources for a song fail,
-the queue skips to the next unplayed song without wrapping, even in Repeat All.
-A successful completion restores normal shuffle and repeat behavior.
-The per-command
-timeout is the smaller of the runner limit and `settings.timeout` (1–60 seconds,
-default 24). The backend keeps credentials and signed URLs out of QML.
+Browse sends explicit searches and opaque cursors to `catalogue-search`.
+Changing the query or filter invalidates pending pages. The request uses
+the current text directly because derived QML bindings may still reflect
+the previous query during textChanged. An empty query reuses a nonempty
+release list for 15 minutes. Refresh bypasses that interval and keeps
+the last successful list visible on failure. Results have
+`source=catalogue:youtube`. Only `song:` followed by an 11-character
+YouTube ID enters the queue. The command uses ytmusicapi for search and
+yt-dlp for direct resolution by ID. Artist names, album and duration are
+optional. Albums, artists and playlists use `catalogue-entity`. Desktop search also uses YouTube Music for ordinary text queries.
 
-`download.track` and `download.album` save locally via search and resolve.
-`open.track` and `open.album` open a browser via an `open` request with `kind`
-and `item`, returning a web URL. A provider can advertise one action per kind.
-The UI gets ordered lists of ID, name and external status. Zero choices hide the
-button, one starts directly, and multiple choices open a menu. The worker checks
-the ID and kind again. All tracks in a job use that provider. A user can retry
-failed tracks with another provider without saving completed tracks again.
-Nextcloud cache actions never use this list.
+Apple Music is a metadata source. The optional `apple-music` registry entry
+uses `env.CATALOG_TOKEN` (token or endpoint) and the US storefront. Desktop
+search uses it for charts, genre constraints and song year filters. Opening
+one of these cards searches YouTube Music so the listener can select a
+recording. The Movies file matcher needs full release dates and uses the
+same metadata source. Apple results never enter playback or downloads. A combined
+desktop search runs its song, album and artist lookups concurrently, because each
+starts a provider process.
 
-- `{"op":"search","query":"artist title","limit":30}` returns
-  `{"success":true,"results":[{"id":"opaque","title":"Song","artist":"Artist","artistNames":["Artist"],"isrc":"","ref":{}}]}`.
-  Artist/title or ISRC matching stays in Music. `ref` is opaque JSON passed to
-  resolution; candidate lists and references are never persisted or sent to QML.
-- `{"op":"resolve","ref":{}}` returns
-  `{"success":true,"url":"https://example.test/audio","headers":{}}`.
-  A provider that requires a session for all tracks can instead return
-  `{"success":true,"unavailable":"session_required"}`. Playback tries the next
-  source. A pinned download stops and retains any completed tracks.
-  Only HTTP(S) media URLs are accepted. Resolved headers stay inside
-  Python's existing stream gateway. Command errors become generic Music errors;
-  provider stderr and private locations are not presented by Music.
+`owned` on the cloud worker compares catalogue songs with the merged library:
+equal folded titles and an overlapping artist credit. QML keeps the answers by
+song ID until Browse is reopened and marks finished downloads itself.
 
-Catalogue access does not supply subscription authentication or downloadable
-full tracks. Stream downloads encode decoded audio losslessly as tagged FLAC,
-use the collection's title/artist/album/full-date filename convention, preserve
-collisions with numbered names, and register finished files locally. This does
-not imply the original stream was lossless. Album jobs report partial failures.
+`catalogue-radio` returns up to 50 songs. Catalogue songs seed it by ID; library
+songs by title and artist. The seed starts or keeps playing at once and
+`continueWith` replaces only what follows it. The reply is dropped if another song
+is playing by then.
+
+A validated official video ID on the song skips discovery. Otherwise,
+180 ms of hover or keyboard focus after scrolling triggers `official-video`
+on the enrichment pool. The page coalesces requests by song ID and retains
+up to 256 matches and misses across delegate recreation. Failed requests
+can be retried on the next hover. The adapter
+requires a unique official music video with the same title and primary artist
+channel, or a direct official watch-queue counterpart when credits are missing.
+An absent or ambiguous match leaves the slot empty. Video opens a single-item
+queue using Streaming's mpv window and resume options with Music's own IPC
+socket and resume directory. mpv asks yt-dlp to check the selected video
+and audio formats. Closing that window ends the queue even in repeat mode.
+Music hides when mpv reports a playback position for the selected video, while
+failed launches leave it open. A late result cannot hide a different Space.
+
+The stream gateway tries alternate audio formats for the same recording
+when the initial request returns HTTP 403, 404 or 410. A provider can announce
+`availableAt`, because YouTube refuses some new URLs for a few seconds. Until one
+second past that time a 403 is retried on the same URL, within 12 seconds in
+total. Once a request succeeds, all seeks use that encoding and its headers.
+
+Resolving takes seconds, so `preload` resolves the next song on the enrichment
+pool once the current one has played for five seconds. Shuffle fixes its choice at
+that point. `StreamCache` shares a running resolution with playback and keeps up
+to 64 results until an hour before `expiresAt`. A reused stream that fails before
+its first second is resolved afresh once, as is an explicit retry. Resolution
+failures return `unavailable`: the queue skips that song and names it in the
+player. The third in a row stops the queue, since it suggests a lost connection.
+
+`download-formats` returns audio-only choices for the selected song, best first.
+Reopening the menu with a failed job for that song requests availability
+checks. The selected encoding stays fixed for the download. A job
+passes its ID and the chosen format to yt-dlp. The command writes byte progress
+and the file in a hidden temporary directory under Music. The worker copies the
+audio packets into Ogg Opus or M4A, the containers Nextcloud Music indexes, then
+writes and verifies tags and a 1000-pixel cover before publishing
+`Title - Artist - Album (date)` without replacing existing files. The label's exact
+release date takes precedence over the catalogue year. A missing or unusable cover
+does not fail the song. Failure and cancellation clean up. Each song has a separate
+30-minute timeout.
+
+Albums and playlists are one `collection` job using the provider's `best` format.
+The `music_saved` table maps each saved file to its recording ID and follows moves
+made in Music. Songs whose file still exists are skipped. Individual failures do not stop the job, but three in a row do.
+The error reports how many songs are in Music, and a retry resumes there.
+Choosing a format for a single song always saves a new file.
+Offline tests cover the menu, gateway, format selection and worker shutdown
+in `tests/test_music*.py`.
 
 `MusicPlayback.qml` owns one mpv process, the QML queue and its IPC socket. The
 Music backend owns `org.mpris.MediaPlayer2.music` through Gio from the existing
@@ -314,9 +348,8 @@ The bottom player's Info action opens the same `MusicInfo.qml` view used by song
 rows. MPRIS OpenUri accepts local files and HTTP(S) URLs; external URI tracks
 have no Music library metadata editor.
 
-Local Music is preferred. Uncached Nextcloud songs and configured Browse
-providers use `cloud_stream.py`'s owned loopback gateway. Only temporary track
-capabilities reach mpv and FFmpeg. Nextcloud uses authenticated POST/range
+Local Music is preferred. Uncached Nextcloud songs and YouTube Music audio use `cloud_stream.py`'s owned loopback gateway. Only temporary track
+capabilities reach the audio player. Nextcloud uses authenticated POST/range
 requests with redirects disabled. Provider headers and signed URLs remain in
 Python; MPRIS OpenUri HTTP(S) URLs use the same gateway, while local files open
 directly. HLS references and DASH bases/templates are rewritten into the same
@@ -352,7 +385,7 @@ and keeps completed media files.
 ## Persistent state
 
 Persistent state consists of
-`music.json`, `providers.json`, `music-ui.json`, the local `music-playback.ini`, and the data
+`providers.json`, `music-ui.json`, the local `music-playback.ini`, and the data
 `library.sqlite` with local associations and cache baselines. Nextcloud credentials
 and `rclone.conf` are shared integrations.
 Private files use 0600 and leaf directories use 0700. Metadata

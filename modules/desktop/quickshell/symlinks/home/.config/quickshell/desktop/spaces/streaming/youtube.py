@@ -157,6 +157,50 @@ def members_only(item):
     return item.get('availability') in ('subscriber_only', 'premium_only')
 
 
+def download_formats(raw):
+    formats = []
+    seen = set()
+    for row in raw.get('formats') or []:
+        if not isinstance(row, dict) or row.get('has_drm'):
+            continue
+        identity = str(row.get('format_id') or '')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', identity) or identity in seen:
+            continue
+        video = row.get('vcodec') not in (None, '', 'none')
+        codec = str(row.get('acodec') or '')
+        audio = not video and codec not in ('', 'none')
+        if not video and not audio:
+            continue
+        seen.add(identity)
+
+        def safe_number(value):
+            return (
+                int(value)
+                if isinstance(value, (int, float)) and 0 < value < 10**10
+                else 0
+            )
+
+        formats.append(
+            dict(
+                id=identity,
+                audio=audio,
+                ext=str(row.get('ext') or '')[:20],
+                resolution=str(row.get('resolution') or row.get('format_note') or '')[
+                    :80
+                ],
+                height=safe_number(row.get('height')),
+                fps=safe_number(row.get('fps')),
+                bitrate=safe_number(row.get('abr') if audio else row.get('tbr')),
+                codec=(codec if audio else str(row.get('vcodec') or ''))[:80],
+                musicCompatible=audio
+                and (codec in ('opus', 'aac') or codec.startswith('mp4a.40.')),
+                size=safe_number(row.get('filesize') or row.get('filesize_approx')),
+                hasAudio=video and codec not in ('', 'none'),
+            )
+        )
+    return formats
+
+
 def record(raw):
     identity = str(raw.get('id') or '')
     if not VIDEO_ID.fullmatch(identity):
@@ -218,6 +262,7 @@ def record(raw):
         date=date,
         description=str(raw.get('description') or '')[:30000],
         chapters=chapters,
+        formats=download_formats(raw),
         artist=str(
             raw.get('artist')
             or raw.get('uploader')

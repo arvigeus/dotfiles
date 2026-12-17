@@ -15,7 +15,7 @@ background values never replace your edits. **Fetch lyrics** explicitly looks fo
 lyrics and opens an editable draft, ready to save. Lyrics providers share
 `~/.config/audio-tools/lyrics.json` with Audio tools.
 **Save** downloads the song into `~/Music` if needed, applies your changes and uploads it; cover
-editing supports MP3, FLAC and M4A and keeps the song's other tags. Failed uploads keep local edits for an explicit
+editing supports MP3, FLAC, M4A and Opus and keeps the song's other tags. Failed uploads keep local edits for an explicit
 retry. An unavailable field stays marked as not loaded; typing replaces its value,
 and its clear button explicitly removes it.
 
@@ -26,20 +26,30 @@ The path and **Move** action at the bottom are separate from metadata editing.
 Moves preserve the audio extension and do not download uncached songs.
 The notifications bell holds transfer progress and controls.
 
-**Browse** opens your configured Apple Music playlist and searches the Apple
-Music catalogue. Open the filter button to find genres, artists, albums and
-public playlists. Downloads save
-tagged FLAC files named `Title - Artist - Album (YYYY-MM-DD).flac` in `~/Music`,
-ready to review and upload. FLAC preserves the source's decoded audio; it does not
-improve a lossy source. Downloads try configured sources in order when a source
-cannot match or save a song; songs already saved are reused.
+**Browse** opens YouTube Music’s New releases. Press Enter to search across
+categories or choose Songs, Albums, Artists or Playlists beside the search
+field. Clear the search to return to releases. Playlists show up to 100 tracks.
+A check mark shows songs already in My Library; a faint one means another album.
+Songs YouTube Music cannot play are skipped.
 
+**Download** lists the audio formats of a song, best first. Albums and playlists
+save every song in its best format; repeating one fetches only what is missing.
+Audio is never re-encoded. Songs are tagged with cover art and appear in My
+Library for review and upload.
+
+The antenna in the player keeps the current song and follows it with similar ones
+from YouTube Music. It also works for songs in My Library.
+
+Hover over a song or focus its row to check for an official video. When
+YouTube Music identifies one, **Video** appears beside the duration. It opens
+in an mpv window and replaces the audio queue. Some official videos may
+be missed when titles or artist credits differ.
+
+Browse requires the private YouTube Music package, uv and a JavaScript
+runtime such as Deno. The first search may need to install dependencies.
 My Library uses the shared Nextcloud account, Music API key and rclone remote.
-For Browse, set the Apple Music catalogue token in
-`~/.config/quickshell/desktop/spaces/music/providers.json` (mode 0600).
-Playback tries providers in order, then skips unavailable songs.
-Choose one download source for a song or album. If some tracks fail, choose
-another source to retry the missing tracks.
+Optional Apple Music metadata supplies charts, release dates and missing
+artist details. Close and reopen Music after changing provider settings.
 
 Music never evicts cached songs or propagates filesystem deletions. Server errors
 keep local edits; overwritten server versions are retained in `Music-history`.

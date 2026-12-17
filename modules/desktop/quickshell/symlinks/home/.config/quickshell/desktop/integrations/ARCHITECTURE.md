@@ -25,9 +25,9 @@ For example, a Music registry can contain
 {
     "providers": [
         {"id": "apple-music", "env": {"CATALOG_TOKEN": "private-token-or-endpoint"}},
-        {"id": "example", "settings": {"timeout": 8},
-         "env": {"API_KEY": {"credential": "SHARED_KEY"}},
-         "capabilities": ["download.track"]}
+        {"id": "youtube", "settings": {
+            "catalogueFilters": ["Songs", "Albums", "Artists", "Playlists"]
+        }}
     ]
 }
 ```
@@ -51,9 +51,9 @@ A command package lives at `<space>/providers/<id>/`. For example, a matching
 ```json
 {
     "api_version": 1,
-    "id": "example",
-    "name": "Example",
-    "capabilities": ["playback", "download.track"],
+    "id": "youtube",
+    "name": "YouTube Music",
+    "capabilities": ["catalogue", "playback", "download.track"],
     "command": ["python3", "{plugin_dir}/provider.py"]
 }
 ```

@@ -7,8 +7,8 @@ import "../movies"
 Popup {
     id: root
     objectName: "musicPicker"
+    required property var coverService
     required property var service
-    property bool discover: false
     property real maximumWidth: 380
     property string category: "artists"
     property var items: []
@@ -41,14 +41,8 @@ Popup {
             return;
         const token = ++generation;
         error = "";
-        if (discover && query.text.trim().length < 2) {
-            items = [];
-            hasMore = false;
-            loading = false;
-            return;
-        }
         loading = true;
-        service.request(discover ? "search-page" : "browse", {
+        service.request("browse", {
             category: category,
             query: query.text.trim(),
             offset: append ? offset : 0,
@@ -92,6 +86,10 @@ Popup {
             onAccepted: root.load(false)
             Keys.onDownPressed: choices.forceActiveFocus()
         }
+        Timer {
+            id: settle
+            interval: 180
+        }
         ListView {
             id: choices
             Layout.fillWidth: true
@@ -101,17 +99,36 @@ Popup {
             model: root.items
             keyNavigationEnabled: true
             activeFocusOnTab: true
-            onContentYChanged: if (contentY + height > contentHeight - 300)
-                root.load(true)
+            onContentYChanged: {
+                settle.restart();
+                if (contentY + height > contentHeight - 300)
+                    root.load(true);
+            }
             Keys.onReturnPressed: if (currentIndex >= 0) {
                 root.chosen(root.items[currentIndex]);
                 root.close();
             }
             delegate: MovieButton {
+                id: option
                 required property var modelData
                 required property int index
                 width: choices.width
                 text: modelData.name || modelData.title || ""
+                contentItem: RowLayout {
+                    MusicCover {
+                        visible: option.modelData.kind !== "playlist"
+                        Layout.preferredWidth: 36
+                        Layout.preferredHeight: 36
+                        record: option.modelData
+                        service: root.coverService
+                        fetchEnabled: root.visible && visible && !settle.running && !choices.moving && option.y + option.height >= choices.contentY && option.y <= choices.contentY + choices.height
+                    }
+                    MovieText {
+                        Layout.fillWidth: true
+                        text: option.text
+                        elide: Text.ElideRight
+                    }
+                }
                 highlighted: choices.activeFocus && choices.currentIndex === index
                 onClicked: {
                     root.chosen(modelData);
@@ -128,7 +145,7 @@ Popup {
             wrapMode: Text.Wrap
             color: MovieStyle.muted
             visible: root.loading || !!root.error || !root.items.length
-            text: root.error || (root.loading ? "Loading…" : root.discover && query.text.trim().length < 2 ? "Type to search Apple Music." : "No matches.")
+            text: root.error || (root.loading ? "Loading…" : "No matches.")
         }
     }
 }

@@ -31,6 +31,15 @@ Item {
     property bool repeatAllEnabled: false
     property bool preferencesLoaded: false
     property string artworkUrl: ""
+    property int pendingVideoGeneration: -1
+    // The song shuffle will pick, so it can be resolved while this one plays.
+    property int plannedNext: -1
+    property int preloadGeneration: -1
+    property bool streamReused: false
+    property int unavailableRun: 0
+    // Shown beside the song that replaced an unavailable one.
+    property string notice: ""
+    signal videoReady
 
     Settings {
         id: preferences
@@ -47,10 +56,12 @@ Item {
     }
 
     onShuffleEnabledChanged: {
+        preloadGeneration = -1;
         savePreferences();
         syncMprisState();
     }
     onRepeatAllEnabledChanged: {
+        preloadGeneration = -1;
         savePreferences();
         syncMprisState();
     }
@@ -199,8 +210,9 @@ Item {
 
     function togglePause() {
         if (!playerProcess) {
+            // A failed stream may have expired early; ask for a new one.
             if (currentTrack && currentTrackIndex >= 0)
-                playTrackAt(currentTrackIndex);
+                playTrackAt(currentTrackIndex, true, playFailed);
             return;
         }
         if (!ipcPath)
@@ -225,10 +237,49 @@ Item {
         playHistory = [];
         queueSongs = songs.slice();
         shuffleHistory = [index];
+        unavailableRun = 0;
         playTrackAt(index, true);
     }
 
-    function playTrackAt(index, fromHistory, providerIndex = 0) {
+    // Replace what follows the current song without interrupting it.
+    function continueWith(songs) {
+        if (!currentTrack || !songs.length)
+            return;
+        queueSongs = [currentTrack].concat(songs);
+        currentTrackIndex = 0;
+        shuffleHistory = [0];
+        playHistory = [];
+        plannedNext = -1;
+        preloadGeneration = -1;
+        if (playerProcess || preparing)
+            syncMprisState();
+        else if (playFailed)
+            playNext(true);
+        else
+            playTrackAt(0, true);
+    }
+
+    // Catalogue songs take seconds to resolve. Do it while this song plays.
+    function preloadNext() {
+        if (preloadGeneration === playGeneration || currentTrack?.videoId || !canGoNext())
+            return;
+        preloadGeneration = playGeneration;
+        let index = currentTrackIndex + 1;
+        if (shuffleEnabled && queueSongs.length > 1) {
+            const others = queueSongs.map((track, index) => index).filter(index => index !== currentTrackIndex);
+            const unplayed = others.filter(index => !shuffleHistory.includes(index));
+            const candidates = unplayed.length ? unplayed : others;
+            index = candidates[Math.floor(Math.random() * candidates.length)];
+            plannedNext = index;
+        } else if (index >= queueSongs.length)
+            index = 0;
+        if (index !== currentTrackIndex && queueSongs[index]?.source?.startsWith("catalogue:"))
+            service.request("preload", {
+                track: queueSongs[index]
+            }, () => {});
+    }
+
+    function playTrackAt(index, fromHistory, fresh) {
         if (!queueSongs.length || index < 0 || index >= queueSongs.length)
             return;
         const track = queueSongs[index];
@@ -239,6 +290,7 @@ Item {
         if (!shuffleHistory.includes(index))
             shuffleHistory = shuffleHistory.concat([index]);
         const generation = ++playGeneration;
+        pendingVideoGeneration = track.videoId ? generation : -1;
         const previousProcess = playerProcess;
         const previousIpcPath = ipcPath;
         playerProcess = null;
@@ -252,18 +304,20 @@ Item {
         currentTrack = track;
         currentTrackKey = recordKey(track);
         currentTrackIndex = index;
-        if (!providerIndex)
-            artworkUrl = "";
+        artworkUrl = "";
         position = 0;
         duration = Number(track.duration) || 0;
         playerPaused = false;
         preparing = true;
         playFailed = false;
+        plannedNext = -1;
+        streamReused = false;
+        notice = "";
         playMessage = "Loading " + (track.title || "song") + "…";
         syncMprisState();
         service.request("play", {
             track: track,
-            providerIndex: providerIndex,
+            fresh: !!fresh,
             volume: volume
         }, (result, failure) => {
             if (generation !== root.playGeneration) {
@@ -277,10 +331,6 @@ Item {
                 skipUnavailable(result.unavailable);
                 return;
             }
-            if (!failure && !result?.command && result?.nextProvider > providerIndex) {
-                playTrackAt(index, true, result.nextProvider);
-                return;
-            }
             if (failure || !result || !Array.isArray(result.command)) {
                 preparing = false;
                 playFailed = true;
@@ -290,8 +340,7 @@ Item {
                 return;
             }
             const process = playerComponent.createObject(root, {
-                playerCommand: result.command,
-                nextProvider: result.nextProvider ?? -1
+                playerCommand: result.command
             });
             if (!process) {
                 preparing = false;
@@ -305,6 +354,7 @@ Item {
                 return;
             }
             ipcPath = result.ipcPath || "";
+            streamReused = !!result.reused;
             playerProcess = process;
             preparing = false;
             playMessage = "Playing";
@@ -313,11 +363,15 @@ Item {
     }
 
     function skipUnavailable(message) {
-        // Failed songs never wrap, even with Repeat All enabled.
-        if (hasUnplayedNext()) {
+        // Failed songs never wrap, even with Repeat All enabled. A run of them
+        // means no connection, so stop instead of racing through the queue.
+        if (++unavailableRun < 3 && hasUnplayedNext()) {
+            const skipped = "Skipped " + (currentTrack?.title || "a song") + ". " + message;
             playNext(true);
+            notice = skipped;
             return;
         }
+        unavailableRun = 0;
         preparing = false;
         playerPaused = true;
         playFailed = true;
@@ -330,8 +384,8 @@ Item {
         if (playerProcess !== process)
             return;
         const completedTrack = currentTrack;
-        const nextProvider = process.nextProvider;
         const socketPath = ipcPath;
+        const retry = !!code && streamReused && position < 1;
         playerProcess = null;
         ipcPath = "";
         process.destroy();
@@ -339,18 +393,16 @@ Item {
             service.request("player-cleanup", {
                 ipcPath: socketPath
             }, () => {});
+        // A stream resolved ahead of time can be revoked before it is needed.
+        if (retry) {
+            playTrackAt(currentTrackIndex, true, true);
+            return;
+        }
         playerPaused = true;
         playFailed = false;
         position = 0;
-        if (code !== null && code !== 0 && nextProvider >= 0) {
-            if (nextProvider > 0)
-                playTrackAt(currentTrackIndex, true, nextProvider);
-            else
-                skipUnavailable("None of the playback providers could play this song.");
-            return;
-        }
         if (code === 0 && completedTrack && queueSongs.length > 0) {
-            if (canGoNext()) {
+            if (completedTrack.videoId ? hasUnplayedNext() : canGoNext()) {
                 playNext(true);
                 return;
             }
@@ -384,7 +436,7 @@ Item {
                     return;
                 }
             }
-            nextIndex = candidates[Math.floor(Math.random() * candidates.length)];
+            nextIndex = candidates.includes(plannedNext) ? plannedNext : candidates[Math.floor(Math.random() * candidates.length)];
         } else {
             nextIndex = currentTrackIndex + 1;
         }
@@ -424,6 +476,7 @@ Item {
 
     function stopPlayback() {
         ++playGeneration;
+        pendingVideoGeneration = -1;
         const process = playerProcess;
         const socketPath = ipcPath;
         playerProcess = null;
@@ -444,6 +497,9 @@ Item {
         playHistory = [];
         preparing = false;
         playFailed = false;
+        plannedNext = -1;
+        unavailableRun = 0;
+        notice = "";
         playMessage = "Playback stopped.";
         artworkUrl = "";
         syncMprisState();
@@ -478,9 +534,18 @@ Item {
                 root.playerPollPending = false;
                 if (socketPath !== root.ipcPath || failure || !result || !result.ready)
                     return;
+                if (root.pendingVideoGeneration === root.playGeneration && result.mediaReady) {
+                    root.pendingVideoGeneration = -1;
+                    root.videoReady();
+                }
                 root.position = Number(result.position) || 0;
                 root.duration = Number(result.duration) || root.duration;
                 root.playerPaused = !!result.paused;
+                if (root.position > 0)
+                    root.unavailableRun = 0;
+                // Skipping quickly through a queue should not resolve every song.
+                if (root.position >= 5)
+                    root.preloadNext();
                 // A poll racing mpv's exit has no volume; keep the listener's level.
                 if (typeof result.volume === "number")
                     root.volume = result.volume;
@@ -494,7 +559,6 @@ Item {
         Process {
             id: streamPlayer
             property var playerCommand: []
-            property int nextProvider: -1
             command: playerCommand
             running: true
             onExited: (code, status) => root.playerExited(streamPlayer, code)

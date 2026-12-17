@@ -433,7 +433,7 @@ Item {
                         detailTab = "summary";
                     }
                     if (value.kind === "download") {
-                        notice = value.audio ? "Saved to Music. Review and upload it in My Library." : "Video saved to Videos/Streaming.";
+                        notice = value.audio && value.musicCompatible ? "Saved to Music. Review and upload it in My Library." : "Saved to Videos/Streaming.";
                     }
                 }
                 if (job.state !== "cancelled")

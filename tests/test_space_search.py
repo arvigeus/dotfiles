@@ -427,12 +427,15 @@ class SpaceCardTests(unittest.TestCase):
                 'play',
                 {
                     'item': dict(
-                        id='music-card', kind='song', source='apple', title='Card song'
+                        id='song:abcdefghijk',
+                        kind='song',
+                        source='catalogue:youtube',
+                        title='Card song',
                     )
                 },
                 'track',
                 'id',
-                'music-card',
+                'song:abcdefghijk',
             ),
             (
                 'radio',

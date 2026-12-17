@@ -1,12 +1,35 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import Quickshell
 import "../movies"
 
 ColumnLayout {
     id: root
     required property var controller
     readonly property var video: controller.selected || ({})
+    property string rangeVideoId: video.id || ""
+    onRangeVideoIdChanged: {
+        rangeToggle.checked = false;
+        rangeStart.clear();
+        rangeEnd.clear();
+        downloads.shown = 12;
+        moreFormats.checked = false;
+    }
+    function seconds(value) {
+        if (!value.trim())
+            return null;
+        const parts = value.trim().split(":");
+        if (parts.length > 3 || parts.some(part => !/^\d+$/.test(part)))
+            return NaN;
+        if (parts.length > 1 && parts.slice(1).some(part => Number(part) >= 60))
+            return NaN;
+        return parts.reduce((total, part) => total * 60 + Number(part), 0);
+    }
+    function formatLabel(format) {
+        const size = format.size ? (format.size / 1048576).toFixed(1) + " MB" + (!format.audio && !format.hasAudio ? " video" : "") : "";
+        return [format.resolution || (format.height ? format.height + "p" : ""), format.fps > 30 ? format.fps + " fps" : "", format.ext.toUpperCase(), format.codec, format.bitrate ? format.bitrate + " kbps" : "", size, "ID " + format.id].filter(Boolean).join(" · ");
+    }
     readonly property string accessNotice: {
         if (["private", "needs_auth"].includes(video.availability))
             return "This video requires an eligible signed-in YouTube account.";
@@ -219,29 +242,143 @@ ColumnLayout {
                     }
                 }
             }
-            Flow {
+            ColumnLayout {
                 visible: root.controller.detailTab === "downloads"
                 Layout.fillWidth: true
-                spacing: 8
-                MovieButton {
-                    objectName: "streamingDownload"
-                    text: "Download video"
-                    iconName: "download"
-                    enabled: !root.controller.commandPending && !root.accessNotice
-                    onClicked: root.controller.startJob("download", {
-                        videoId: root.video.id,
-                        audio: false
-                    })
+                spacing: 10
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    MovieButton {
+                        objectName: "streamingBestVideo"
+                        text: "Best video"
+                        iconName: "film"
+                        enabled: downloads.canDownload
+                        onClicked: root.controller.startJob("download", {
+                            videoId: root.video.id,
+                            audio: false,
+                            start: downloads.start,
+                            end: downloads.end
+                        })
+                    }
+                    MovieButton {
+                        objectName: "streamingBestAudio"
+                        text: "Best audio"
+                        iconName: "music"
+                        enabled: downloads.canDownload
+                        onClicked: root.controller.startJob("download", {
+                            videoId: root.video.id,
+                            audio: true,
+                            start: downloads.start,
+                            end: downloads.end
+                        })
+                    }
+                    MovieButton {
+                        id: moreFormats
+                        objectName: "streamingMoreFormats"
+                        text: checked ? "Hide formats" : "More formats"
+                        iconName: "list"
+                        checkable: true
+                    }
                 }
-                MovieButton {
-                    objectName: "streamingAudio"
-                    text: "Download audio"
-                    iconName: "music"
-                    enabled: !root.controller.commandPending && !root.accessNotice
-                    onClicked: root.controller.startJob("download", {
-                        videoId: root.video.id,
-                        audio: true
-                    })
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    MovieIconButton {
+                        id: rangeToggle
+                        objectName: "streamingRangeToggle"
+                        text: "Select time range"
+                        iconName: "clock"
+                        checkable: true
+                    }
+                    MovieInput {
+                        id: rangeStart
+                        objectName: "streamingRangeStart"
+                        visible: rangeToggle.checked
+                        Layout.preferredWidth: 140
+                        Layout.minimumWidth: 0
+                        placeholderText: "Start (0:00)"
+                        maximumLength: 12
+                    }
+                    MovieInput {
+                        id: rangeEnd
+                        objectName: "streamingRangeEnd"
+                        visible: rangeToggle.checked
+                        Layout.preferredWidth: 140
+                        Layout.minimumWidth: 0
+                        placeholderText: "End (optional)"
+                        maximumLength: 12
+                    }
+                    Item {
+                        Layout.fillWidth: true
+                    }
+                }
+                MovieText {
+                    visible: rangeToggle.checked
+                    Layout.fillWidth: true
+                    text: downloads.validRange ? "Times use mm:ss or hh:mm:ss. Video may start a few seconds early." : "Enter a valid time range within the video."
+                    color: downloads.validRange ? MovieStyle.muted : MovieStyle.danger
+                    wrapMode: Text.Wrap
+                }
+                ColumnLayout {
+                    id: downloads
+                    Layout.fillWidth: true
+                    property int shown: 12
+                    readonly property var start: rangeToggle.checked ? root.seconds(rangeStart.text) : null
+                    readonly property var end: rangeToggle.checked ? root.seconds(rangeEnd.text) : null
+                    readonly property bool validRange: !rangeToggle.checked || (!isNaN(start) && !isNaN(end) && (start !== null || end !== null) && (end === null || end > (start || 0)) && (!root.video.duration || ((start === null || start < root.video.duration) && (end === null || end <= root.video.duration))))
+                    readonly property bool canDownload: !root.controller.detailLoading && !root.controller.commandPending && !root.accessNotice && validRange && !root.video.live && !root.video.upcoming
+                    Timer {
+                        interval: 30
+                        repeat: true
+                        running: root.controller.detailTab === "downloads" && moreFormats.checked && downloads.shown < (root.video.formats || []).length
+                        onTriggered: downloads.shown += 12
+                    }
+                    Repeater {
+                        model: [false, true]
+                        ColumnLayout {
+                            required property bool modelData
+                            visible: moreFormats.checked
+                            Layout.fillWidth: true
+                            // yt-dlp lists its best formats last.
+                            readonly property var options: (root.video.formats || []).filter(format => format.audio === modelData).reverse()
+                            MovieText {
+                                text: modelData ? "Audio" : "Video"
+                                font.bold: true
+                            }
+                            MovieText {
+                                visible: !options.length
+                                text: root.controller.detailLoading ? "Loading formats…" : "No available formats."
+                                color: MovieStyle.muted
+                            }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    // Keeps existing buttons while the list grows.
+                                    model: ScriptModel {
+                                        objectProp: "id"
+                                        values: root.controller.detailTab === "downloads" && moreFormats.checked ? options.slice(0, downloads.shown) : []
+                                    }
+                                    MovieButton {
+                                        required property var modelData
+                                        objectName: (modelData.audio ? "streamingAudio:" : "streamingVideo:") + modelData.id
+                                        width: Math.min(implicitWidth, parent.width)
+                                        text: root.formatLabel(modelData)
+                                        iconName: modelData.audio ? "music" : "film"
+                                        enabled: downloads.canDownload
+                                        onClicked: root.controller.startJob("download", {
+                                            videoId: root.video.id,
+                                            audio: modelData.audio,
+                                            formatId: modelData.id,
+                                            start: downloads.start,
+                                            end: downloads.end
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

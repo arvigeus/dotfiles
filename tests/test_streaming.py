@@ -100,6 +100,186 @@ class StreamingTests(unittest.TestCase):
             record(dict(RAW, thumbnail='file:///etc/passwd'))['thumbnail'], ''
         )
 
+    def test_format_selection_ranges_and_full_offline_association(self):
+        item = record(
+            dict(
+                RAW,
+                formats=[
+                    dict(
+                        format_id='137',
+                        vcodec='avc1',
+                        acodec='none',
+                        ext='mp4',
+                        height=1080,
+                    ),
+                    dict(format_id='18', vcodec='avc1', acodec='aac', ext='mp4'),
+                    dict(format_id='251', vcodec='none', acodec='opus', ext='webm'),
+                    dict(format_id='extra', vcodec='none', acodec='vorbis', ext='ogg'),
+                    dict(format_id='bad+selector', vcodec='avc1', acodec='none'),
+                    dict(format_id='drm', vcodec='avc1', has_drm=True),
+                ],
+            )
+        )
+        self.assertEqual(
+            [f['id'] for f in item['formats']], ['137', '18', '251', 'extra']
+        )
+        self.backend.commands.details.return_value = item
+        result = dict(path='/tmp/fixture', audio=False, video=item)
+        with patch(
+            'spaces.streaming.backend.download', return_value=result
+        ) as transfer:
+            request = dict(
+                op='download', videoId=item['id'], formatId='137', start=10, end=60
+            )
+            job = wait_job(self.backend, self.backend.handle(request)['job_id'])
+            self.assertEqual(job['state'], 'finished', job)
+            self.assertEqual(self.backend.library.read()['downloads'], {})
+            self.assertEqual(transfer.call_args.kwargs['start'], 10)
+            self.assertEqual(transfer.call_args.kwargs['end'], 60)
+            job = wait_job(
+                self.backend,
+                self.backend.handle(dict(request, start=None, end=None))['job_id'],
+            )
+            self.assertEqual(job['state'], 'finished', job)
+            self.assertIn(
+                item['id'] + ':video', self.backend.library.read()['downloads']
+            )
+            job = wait_job(
+                self.backend,
+                self.backend.handle(dict(request, audio=True, formatId='extra'))[
+                    'job_id'
+                ],
+            )
+            self.assertEqual(job['state'], 'finished', job)
+            self.assertEqual(transfer.call_args.args[2], self.backend.videos)
+            self.assertFalse(transfer.call_args.kwargs['music_compatible'])
+            job = wait_job(
+                self.backend, self.backend.handle(dict(request, audio=True))['job_id']
+            )
+            self.assertEqual(job['state'], 'failed')
+            self.assertIn('no longer available', job['error'])
+            # Vorbis ranks higher here, but Music cannot keep it.
+            job = wait_job(
+                self.backend,
+                self.backend.handle(
+                    dict(op='download', videoId=item['id'], audio=True, start=0)
+                )['job_id'],
+            )
+            self.assertEqual(job['state'], 'finished', job)
+            self.assertEqual(transfer.call_args.args[2], self.backend.music)
+            self.assertEqual(transfer.call_args.kwargs['format_id'], '251')
+            self.assertIsNone(transfer.call_args.kwargs['start'])
+            self.assertIn(
+                item['id'] + ':audio', self.backend.library.read()['downloads']
+            )
+        for changes in (
+            dict(formatId='137+best'),
+            dict(start=-1),
+            dict(start=60, end=60),
+            dict(start=True),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(StreamingError):
+                self.backend.handle(dict(request, **changes))
+        job = wait_job(
+            self.backend, self.backend.handle(dict(request, end=126))['job_id']
+        )
+        self.assertEqual(job['state'], 'failed')
+        self.assertIn('duration', job['error'])
+
+    def test_selected_video_and_audio_section_arguments(self):
+        from spaces.streaming.downloads import download
+
+        item = record(
+            dict(
+                RAW,
+                formats=[
+                    dict(format_id='137', vcodec='avc1', acodec='none'),
+                    dict(format_id='18', vcodec='avc1', acodec='aac'),
+                    dict(format_id='251', vcodec='none', acodec='opus'),
+                ],
+            )
+        )
+
+        class Capture(Commands):
+            def ytdlp(self, args, **kwargs):
+                self.args = args
+                raise StreamingError('Captured')
+
+        commands = Capture()
+        for identity, audio, expected in [
+            ('137', False, '137+bestaudio'),
+            ('18', False, '18'),
+            ('251', True, '251'),
+        ]:
+            with (
+                self.subTest(identity=identity),
+                self.assertRaisesRegex(StreamingError, 'Captured'),
+            ):
+                download(
+                    commands,
+                    item,
+                    self.root / 'output',
+                    audio,
+                    format_id=identity,
+                    start=10,
+                    end=60,
+                )
+            self.assertEqual(commands.args[commands.args.index('-f') + 1], expected)
+            self.assertEqual(
+                commands.args[commands.args.index('--download-sections') + 1], '*10-60'
+            )
+
+    @unittest.skipUnless(
+        shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is required'
+    )
+    def test_other_audio_formats_are_verified_and_published_in_original_container(self):
+        source = self.root / 'source.ogg'
+        subprocess.run(
+            [
+                'ffmpeg',
+                '-nostdin',
+                '-v',
+                'error',
+                '-f',
+                'lavfi',
+                '-i',
+                'sine=duration=0.2',
+                '-c:a',
+                'libvorbis',
+                str(source),
+            ],
+            check=True,
+        )
+        item = record(
+            dict(
+                RAW,
+                formats=[
+                    dict(format_id='extra', vcodec='none', acodec='vorbis', ext='ogg')
+                ],
+            )
+        )
+
+        class FixtureCommands(Commands):
+            def ytdlp(inner, args, **kwargs):
+                destination = Path(args[args.index('-o') + 1].replace('%(ext)s', 'ogg'))
+                shutil.copy(source, destination)
+                kwargs['on_line']('__file__' + json.dumps(str(destination)))
+
+        self.backend.commands.close()
+        self.backend.commands = FixtureCommands()
+        self.backend.commands.details = Mock(return_value=item)
+        job = wait_job(
+            self.backend,
+            self.backend.handle(
+                dict(op='download', videoId=item['id'], audio=True, formatId='extra')
+            )['job_id'],
+        )
+        self.assertEqual(job['state'], 'finished', job)
+        output = Path(job['result']['path'])
+        self.assertEqual(output.parent, self.backend.videos)
+        self.assertEqual(output.read_bytes(), source.read_bytes())
+        self.assertFalse(job['result']['musicCompatible'])
+
     def test_search_channel_feed_pagination_partial_failure_and_known_details(self):
         self.backend.handle(dict(op='subscribe', url='@fixture'))
         self.backend.handle(dict(op='subscribe', url='@fixture'))

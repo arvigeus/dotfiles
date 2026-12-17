@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import threading
+import time
 import urllib.parse
 
 from integrations.providers import ProviderError
@@ -68,11 +69,13 @@ class CommandRunner:
             for process in self._processes:
                 self._kill(process)
 
-    def call(self, provider, request):
+    def call(self, provider, request, *, timeout=None, cancelled=None, on_poll=None):
         env = os.environ.copy()
         env.update(provider['env'])
         if provider.get('settings'):
             request = dict(request, settings=provider['settings'])
+        if cancelled:
+            cancelled()
         process = None
         try:
             with self._lock:
@@ -88,10 +91,37 @@ class CommandRunner:
                 )
                 self._processes.add(process)
             try:
-                stdout, stderr = process.communicate(
-                    (json.dumps(request, ensure_ascii=False) + '\n').encode(),
-                    timeout=min(self.timeout, provider.get('timeout', self.timeout)),
+                limit = (
+                    min(self.timeout, provider.get('timeout', self.timeout))
+                    if timeout is None
+                    else timeout
                 )
+                payload = (json.dumps(request, ensure_ascii=False) + '\n').encode()
+                if cancelled is None and on_poll is None:
+                    stdout, stderr = process.communicate(payload, timeout=limit)
+                else:
+                    deadline = time.monotonic() + limit
+                    sent = False
+                    while True:
+                        if cancelled:
+                            cancelled()
+                        if on_poll:
+                            on_poll()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(process.args, limit)
+                        try:
+                            stdout, stderr = process.communicate(
+                                None if sent else payload,
+                                timeout=min(0.25, remaining),
+                            )
+                            break
+                        except subprocess.TimeoutExpired:
+                            sent = True
+                    if cancelled:
+                        cancelled()
+                    if on_poll:
+                        on_poll()
             except subprocess.TimeoutExpired:
                 self._kill(process)
                 process.communicate()
@@ -133,5 +163,8 @@ class CommandRunner:
         finally:
             if process is not None:
                 self._kill(process)
+                if process.returncode is None:
+                    # Cancellation can interrupt communicate while the child is live.
+                    process.communicate()
                 with self._lock:
                     self._processes.discard(process)

@@ -1,5 +1,6 @@
 """Shared, bounded Space discovery for the launcher and assistant. No playback."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 from itertools import zip_longest
@@ -189,6 +190,8 @@ def card(kind, item, *, local=False, saved=False, episode=None):
         title += ' · S%02dE%02d' % (int(episode['season']), int(episode['number']))
         if episode.get('title'):
             subtitle.insert(0, str(episode['title']))
+    if item.get('source') == 'apple':
+        playable = False
     if kind == 'game':
         playable = bool(item.get('installedBy'))
     if kind == 'tv':
@@ -687,6 +690,7 @@ def online_results(args):
         )
     if kind in ('music', 'song', 'album', 'artist'):
         from spaces.music.backend import (
+            COMMANDS,
             search_page,
             load_genres,
             charts,
@@ -702,12 +706,30 @@ def online_results(args):
         music_query = query or ' '.join(
             filters[name] for name in ('artist', 'album') if filters.get(name)
         )
-        for category in kinds:
-            try:
-                # Empty discovery uses genre charts, independently of the user's
-                # configured landing playlist. Artists can be found by genre text.
-                if not music_query:
-                    if category == 'artist':
+        # Every catalogue search starts its own provider process. Run them together.
+        pool = ThreadPoolExecutor(len(kinds))
+        pages = {
+            category: pool.submit(
+                search_page,
+                dict(
+                    query=music_query,
+                    category=category + 's',
+                    requireYear=category == 'song'
+                    and bool({'min_year', 'max_year'} & filters.keys()),
+                    genreId=genre_id,
+                    genreName=genre_name,
+                ),
+            )
+            for category in (kinds if music_query else ())
+        }
+        try:
+            for category in kinds:
+                try:
+                    # Empty discovery uses genre charts, independently of the user's
+                    # configured landing playlist. Artists can be found by genre text.
+                    if music_query:
+                        items = pages[category].result()['items']
+                    elif category == 'artist':
                         songs = chart_items(charts('songs', genre_id), 'songs')[0]
                         items = catalog_artist_records(
                             [
@@ -720,21 +742,18 @@ def online_results(args):
                         items = chart_items(
                             charts(category + 's', genre_id), category + 's'
                         )[0]
-                else:
-                    items = search_page(
-                        dict(
-                            query=music_query,
-                            category=category + 's',
-                            genreId=genre_id,
-                            genreName=genre_name,
-                        )
-                    )['items']
-                results += filtered([card(category, item) for item in items], args)
-            except SEARCH_ERRORS as error:
-                warnings.append(category.capitalize() + ': ' + str(error))
-            except SearchDeadline:
-                warnings.append(DEADLINE_MESSAGE)
-                break
+                    results += filtered([card(category, item) for item in items], args)
+                except SEARCH_ERRORS as error:
+                    warnings.append(category.capitalize() + ': ' + str(error))
+                except SearchDeadline:
+                    warnings.append(DEADLINE_MESSAGE)
+                    break
+        except (SystemExit, KeyboardInterrupt):
+            # A replaced query must not leave provider processes behind.
+            COMMANDS.close()
+            raise
+        finally:
+            pool.shutdown(cancel_futures=True)
         return results, ' '.join(warnings)
     if kind == 'radio':
         from spaces.radio.backend import RadioBackend

@@ -15,12 +15,32 @@ Item {
     property var toolbarTarget: null
     property var backdropTarget: null
     property real toolbarHeight: 46
-    property var initialFocus: searchOpen ? search : list
+    // Browse always shows its search, but a new tab belongs to arrow navigation.
+    property var initialFocus: searchOpen && !externalCatalogue ? search : list
     readonly property Item catalogueFocus: list
     readonly property list<Item> navigationTabs: [libraryTab, browseTab]
     property bool initialized: false
     property string section: "library"
     property var viewStates: ({})
+    property var selectedCatalogue: null
+    readonly property string catalogueId: selectedCatalogue?.id || ""
+    property int formatRequest: 0
+    property bool loadingFormats: false
+    property string catalogueError: ""
+    property var releaseRows: []
+    property double releasesUpdated: 0
+    property var videoResults: ({})
+    // Catalogue songs already in My Library: true for the same album.
+    property var ownedSongs: ({})
+    property int radioRequest: 0
+    property bool startingRadio: false
+    property bool catalogueQueryPending: false
+    property string catalogueFilter: ""
+    readonly property string catalogueName: selectedCatalogue?.name || "YouTube Music"
+    readonly property var catalogueFilters: selectedCatalogue?.filters || []
+    readonly property bool externalCatalogue: section === "discover"
+    readonly property bool catalogueRoot: externalCatalogue && !entity
+    readonly property bool newReleases: catalogueRoot && !search.text.trim()
     property var savedViews: ({})
     // Actionable degraded states stay inline (shared header contract): the view's
     // saved-results warning, and local library problems shown in My Library.
@@ -72,11 +92,6 @@ Item {
     property var artistDetails: ({})
     property int artistGeneration: 0
     property bool checkingLocal: false
-    property var capabilities: ({
-            track: [],
-            album: []
-        })
-
     ListModel {
         id: catalogue
     }
@@ -102,6 +117,11 @@ Item {
                 if (!notified && job.state !== "cancelled")
                     root.error = failure;
             } else {
+                const args = service.jobRequests[job.job_id]?.args || {};
+                const saved = ({});
+                for (const song of (args.items || [args.item]).filter(Boolean))
+                    saved[song.id] = true;
+                root.markOwned(saved);
                 root.observeFiles();
             }
         }
@@ -139,6 +159,8 @@ Item {
         service: service
         controller: root
         active: root.active
+        onVideoReady: if (root.active)
+            root.host?.hide()
     }
     Worker {
         id: covers
@@ -325,9 +347,6 @@ Item {
         if (active)
             initialFocus.forceActiveFocus();
     }
-    function currentService(item) {
-        return (item ? ["nextcloud", "music-local"].includes(item.source) : section === "library") ? cloudService : service;
-    }
     function initialize() {
         loading = true;
         error = "";
@@ -339,6 +358,8 @@ Item {
             }
             const settings = result.settings || {};
             section = "library";
+            selectedCatalogue = result.catalogues?.[0] || null;
+            catalogueError = result.catalogueError || "";
             savedViews = settings.views || ({});
             compactRows = settings.compactRows === true;
             includeLyrics = settings.includeLyrics !== false;
@@ -349,25 +370,20 @@ Item {
             initialized = true;
             browse(false);
             observeFiles();
-            service.request("download-capabilities", {}, (value, failure) => {
-                if (failure)
-                    error = failure;
-                else
-                    capabilities = value;
-            });
         });
     }
     function persist() {
         if (!initialized)
             return;
-        savedViews = Object.assign({}, savedViews, {
-            [section]: {
-                category: entity ? (history[0]?.category || "songs") : category,
-                genreId: genreId,
-                genreName: genreName,
-                pending: pendingOnly
-            }
-        });
+        if (!externalCatalogue)
+            savedViews = Object.assign({}, savedViews, {
+                [section]: {
+                    category: entity ? (history[0]?.category || "songs") : category,
+                    genreId: genreId,
+                    genreName: genreName,
+                    pending: pendingOnly
+                }
+            });
         service.request("settings-save", {
             settings: {
                 section: section,
@@ -380,10 +396,10 @@ Item {
     function loadGenres() {
         if (genres.length || genresLoading)
             return;
-        const owner = section;
+        const owner = section, provider = catalogueId;
         genresLoading = true;
-        currentService().request("genres", {}, (result, failure) => {
-            if (owner !== section)
+        cloudService.request("genres", {}, (result, failure) => {
+            if (owner !== section || provider !== catalogueId)
                 return;
             genresLoading = false;
             if (failure)
@@ -399,6 +415,84 @@ Item {
             list.positionViewAtBeginning();
         }
         pagination.restart();
+        if (externalCatalogue)
+            checkOwned();
+    }
+    function markOwned(songs) {
+        ownedSongs = Object.assign({}, ownedSongs, songs);
+    }
+    function checkOwned() {
+        const songs = rows.filter(row => row.kind === "song" && ownedSongs[row.id] === undefined).map(row => ({
+                    id: row.id,
+                    title: row.title,
+                    artistNames: row.artistNames || [],
+                    album: row.album || ""
+                }));
+        if (songs.length)
+            cloudService.request("owned", {
+                items: songs
+            }, (result, failure) => {
+                if (!failure)
+                    markOwned(result.owned);
+            });
+    }
+    function startRadio(song) {
+        const key = recordKey(song), token = ++radioRequest;
+        if (playback.currentTrackKey !== key)
+            playback.playSongs([song], 0);
+        startingRadio = true;
+        error = "";
+        service.request("catalogue-radio", {
+            providerId: catalogueId,
+            item: song
+        }, (result, failure) => {
+            if (token !== radioRequest)
+                return;
+            startingRadio = false;
+            if (failure) {
+                error = failure;
+                return;
+            }
+            // The listener may have moved on while the station loaded.
+            if (playback.currentTrackKey !== key)
+                return;
+            const title = String(song.title || "").toLocaleLowerCase();
+            playback.continueWith(result.items.filter((item, index) => item.id !== song.id && (index || item.title.toLocaleLowerCase() !== title)));
+        });
+    }
+    function checkVideo(song) {
+        const id = song.id;
+        if (videoResults[id] !== undefined)
+            return;
+        // Coalesce checks even if scrolling destroys the requesting delegate.
+        videoResults[id] = null;
+        service.request("official-video", {
+            providerId: catalogueId,
+            item: song
+        }, (result, failure) => {
+            if (failure) {
+                delete videoResults[id];
+                return;
+            }
+            videoResults[id] = result.videoId || "";
+            const keys = Object.keys(videoResults);
+            if (keys.length > 256)
+                delete videoResults[keys.find(key => videoResults[key] !== null)];
+            videoResultsChanged();
+        });
+    }
+    function clearCatalogueSearch() {
+        ++formatRequest;
+        loadingFormats = false;
+        downloadMenu.close();
+        catalogueQueryPending = true;
+        ++generation;
+        loading = false;
+        error = "";
+        cursor = "";
+        total = 0;
+        hasMore = false;
+        updateRows([], false);
     }
     function browse(append, refresh, preserveScroll) {
         if (!initialized)
@@ -422,6 +516,55 @@ Item {
             offset = 0;
             cursor = "";
             hasMore = false;
+        }
+        if (externalCatalogue && entity) {
+            if (!entityReady || refresh)
+                loadEntity(entity, refresh);
+            else
+                renderEntity(false);
+            return;
+        }
+        if (catalogueRoot) {
+            if (!catalogueId) {
+                error = catalogueError || "Enable a music catalogue in providers.json.";
+                return;
+            }
+            // onTextChanged can run before the newReleases binding updates.
+            const query = search.text.trim();
+            catalogueQueryPending = false;
+            if (!query && releaseRows.length) {
+                updateRows(releaseRows, false);
+                if (!refresh && Date.now() - releasesUpdated < 15 * 60 * 1000)
+                    return;
+            }
+            loading = true;
+            service.request(query ? "catalogue-search" : "catalogue-releases", {
+                providerId: catalogueId,
+                filter: catalogueFilter,
+                query: query,
+                cursor: cursor
+            }, (result, failure) => {
+                if (token !== generation)
+                    return;
+                loading = false;
+                if (failure) {
+                    error = catalogueName + ": " + failure;
+                    return;
+                }
+                if (!query) {
+                    if (!result.items.length) {
+                        error = "No new releases available. Try again later.";
+                        return;
+                    }
+                    releaseRows = result.items;
+                    releasesUpdated = Date.now();
+                }
+                const previous = rows.length;
+                updateRows(result.items, append);
+                cursor = result.cursor;
+                hasMore = result.hasMore && (!append || rows.length > previous);
+            });
+            return;
         }
         if (entity) {
             if (["nextcloud", "music-local"].includes(entity.source) && entity.kind !== "playlist" && libraryIndexed && entityReady && !refresh) {
@@ -460,7 +603,7 @@ Item {
             if (append && entity.kind === "artist" && ["songs", "albums"].includes(category)) {
                 const state = entityPaging[category] || {};
                 loading = true;
-                currentService(entity).request(category === "songs" ? "artist-songs-page" : "artist-albums-page", state, (result, failure) => {
+                cloudService.request(category === "songs" ? "artist-songs-page" : "artist-albums-page", state, (result, failure) => {
                     if (token !== generation)
                         return;
                     loading = false;
@@ -493,10 +636,10 @@ Item {
             return;
         }
         loading = true;
-        currentService().request(section === "library" ? "browse" : "search-page", {
+        cloudService.request("browse", {
             query: search.text.trim(),
             includeLyrics: lyricSearch,
-            category: section === "discover" && !search.text.trim() ? "songs" : category,
+            category: category,
             genreId: category === "artists" ? "" : genreId,
             genreName: category === "artists" ? "" : genreName,
             pending: pendingOnly,
@@ -562,9 +705,11 @@ Item {
     function changeSection(value) {
         if (value === section)
             return;
-        viewStates = Object.assign({}, viewStates, {
-            [section]: snapshot()
-        });
+        searchDelay.stop();
+        if (value !== section)
+            viewStates = Object.assign({}, viewStates, {
+                [section]: snapshot()
+            });
         ++generation;
         loading = false;
         genresLoading = false;
@@ -572,7 +717,10 @@ Item {
         closeMenus();
         section = value;
         restoringView = true;
-        const view = viewStates[value] || savedViews[value] || {};
+        const defaults = externalCatalogue ? {
+            searchOpen: !!catalogueId
+        } : savedViews[value] || {};
+        const view = viewStates[value] || defaults;
         // Only artist pages have a category selector. Old top-level settings
         // can still contain a category that the toolbar no longer offers.
         category = view.entity?.kind === "artist" ? (view.category || "songs") : "songs";
@@ -596,12 +744,14 @@ Item {
         offset = view.offset || 0;
         cursor = view.cursor || "";
         hasMore = !!view.hasMore;
+        // The library may have changed since these songs were last compared.
+        ownedSongs = ({});
         updateRows(view.rows || [], false);
         restoringView = false;
         error = "";
         warning = view.warning || "";
         persist();
-        if (!view.rows || view.needsBrowse)
+        if (!view.rows || view.needsBrowse || (newReleases && !view.rows.length))
             browse(false);
         else
             Qt.callLater(() => {
@@ -626,11 +776,11 @@ Item {
     }
     function openArtist(song) {
         select({
-            id: (song.artistIds || [])[0] || "name:" + song.artist,
+            id: externalCatalogue ? "artist:" + song.artistId : (song.artistIds || [])[0] || "name:" + song.artist,
             source: song.source,
             account: song.account,
             kind: "artist",
-            name: song.artist
+            name: song.artistName || song.artist
         });
     }
     function openAlbum(song) {
@@ -640,7 +790,8 @@ Item {
             account: song.account,
             kind: "album",
             title: song.album,
-            artist: song.artist
+            artist: song.artist,
+            cover: song.cover
         });
     }
     function renderEntity(append) {
@@ -653,7 +804,28 @@ Item {
         hasMore = !!entityPaging[category]?.hasMore;
         pagination.restart();
     }
+    function openCatalogue(item) {
+        if (item.source !== "catalogue:" + catalogueId)
+            return;
+        const token = generation;
+        error = "";
+        service.request("catalogue-open", {
+            providerId: catalogueId,
+            itemId: item.id
+        }, (_, failure) => {
+            if (token === generation && failure)
+                error = failure;
+        });
+    }
     function select(item) {
+        if (item.kind === "external") {
+            openCatalogue(item);
+            return;
+        }
+        if (entity && recordKey(item) === recordKey(entity))
+            return;
+        if (externalCatalogue && item.source !== "catalogue:" + catalogueId)
+            return;
         if (item.kind === "song") {
             if (playback.currentTrackKey === recordKey(item) && playback.playerProcess)
                 playback.togglePause();
@@ -675,17 +847,21 @@ Item {
                 cursor: cursor,
                 hasMore: hasMore,
                 scroll: list.contentY,
-                total: total
+                total: total,
+                needsBrowse: loading && !appending
             }
         ]);
         entity = item;
+        hasMore = false;
         entityRows = ({
                 songs: [],
                 artists: [],
                 albums: []
             });
         entityPaging = ({});
+        restoringView = true;
         search.clear();
+        restoringView = false;
         category = "songs";
         searchDelay.stop();
         entityReady = false;
@@ -708,9 +884,29 @@ Item {
             const item = payload?.item;
             if (!item?.id)
                 return;
-            ++root.generation;
-            root.loading = false;
-            root.section = ["nextcloud", "music-local"].includes(item.source) ? "library" : "discover";
+            if (item.source === "apple") {
+                root.changeSection("discover");
+                root.entity = null;
+                root.history = [];
+                root.catalogueFilter = "";
+                root.searchOpen = true;
+                search.text = [item.title || item.name, item.artist].filter(Boolean).join(" ");
+                root.browse(false);
+                return;
+            }
+            if (item.source === "catalogue:youtube") {
+                root.changeSection("discover");
+                if (payload.play && item.kind === "song")
+                    playback.playSongs([item], 0);
+                else if (["artist", "album", "playlist"].includes(item.kind))
+                    root.select(item);
+                else
+                    root.openCatalogue(item);
+                return;
+            }
+            if (!["nextcloud", "music-local"].includes(item.source))
+                return;
+            root.changeSection("library");
             if (item.kind === "song") {
                 if (payload.play)
                     playback.playSongs([item], 0);
@@ -726,7 +922,12 @@ Item {
         loading = true;
         error = "";
         updateRows([], false);
-        currentService(item).request(item.kind, {
+        const remote = item.source === "catalogue:youtube";
+        const worker = remote ? service : cloudService;
+        worker.request(remote ? "catalogue-entity" : item.kind, remote ? {
+            providerId: catalogueId,
+            itemId: item.id
+        } : {
             [item.kind]: item,
             refresh: !!refresh
         }, (result, failure) => {
@@ -741,6 +942,18 @@ Item {
             warning = result.warning || "";
             entityReady = true;
             entity = result[item.kind] || item;
+            if (remote) {
+                entity = Object.assign({}, item, {
+                    // Artist search and detail thumbnails can use different crops.
+                    cover: item.kind === "artist" ? item.cover || result.cover || "" : result.cover || item.cover || "",
+                    biography: result.biography || ""
+                });
+                if (item.kind === "artist") {
+                    artistDetails = entity;
+                    if (!result.songs.length && result.albums.length)
+                        category = "albums";
+                }
+            }
             entityRows = ({
                     songs: result.songs || [],
                     artists: result.artists || [],
@@ -756,6 +969,7 @@ Item {
     function back() {
         ++generation;
         loading = false;
+        error = "";
         if (!history.length) {
             entity = null;
             browse(false);
@@ -780,7 +994,7 @@ Item {
         // A restored query keeps filtering, so keep it visible.
         searchOpen = searchOpen || !!previous.query;
         searchDelay.stop();
-        if (canSearchLyrics && search.text.trim() && previous.includeLyrics !== includeLyrics) {
+        if (previous.needsBrowse || (newReleases && !previous.rows.length) || (canSearchLyrics && search.text.trim() && previous.includeLyrics !== includeLyrics)) {
             updateRows([], false);
             browse(false);
             return;
@@ -833,37 +1047,73 @@ Item {
     }
     function loadArtistInfo(item) {
         const token = ++artistGeneration;
+        if (item.source === "catalogue:youtube") {
+            artistDetails = item;
+            return;
+        }
         artistDetails = ({});
-        const provider = currentService(item);
-        provider.request("artist-info", {
+        cloudService.request("artist-info", {
             artist: item
         }, (result, failure) => {
             if (token !== artistGeneration || !entity || recordKey(entity) !== recordKey(item))
                 return;
             if (!failure)
                 artistDetails = result.artist || ({});
-            // Metadata enrichment never changes the library's artist identity or songs.
-            if (failure || (!artistDetails.cover && !artistDetails.biography))
+            if (failure || !artistDetails.cover || !artistDetails.biography)
                 service.request("artist-info", {
                     artist: {
                         kind: "artist",
                         name: item.name
                     }
                 }, (extra, error) => {
-                    if (token === artistGeneration && !error)
-                        artistDetails = extra.artist || ({});
+                    if (token !== artistGeneration || error || !extra?.available)
+                        return;
+                    artistDetails = Object.assign({}, artistDetails, {
+                        cover: artistDetails.cover || extra.artist.cover,
+                        biography: artistDetails.biography || extra.artist.biography,
+                        editorialNotes: artistDetails.editorialNotes || extra.artist.editorialNotes
+                    });
                 });
         });
     }
-    function downloadLabel(kind, title) {
-        const options = capabilities[kind];
-        if (options.length > 1)
-            return "Choose download provider for " + title;
-        if (options[0]?.external)
-            return "Open download page for " + title;
-        return "Download " + title;
-    }
     function download(item, button) {
+        if (item.source === "catalogue:youtube" && item.kind === "song") {
+            const token = ++formatRequest;
+            loadingFormats = true;
+            error = "";
+            service.request("download-formats", {
+                providerId: "youtube",
+                verify: service.jobs.some(job => job.state === "failed" && service.jobRequests[job.job_id]?.args.item?.id === item.id),
+                item: item
+            }, (result, failure) => {
+                if (token !== formatRequest)
+                    return;
+                loadingFormats = false;
+                if (!button || !button.visible || !root.active || !rows.some(row => row.id === item.id))
+                    return;
+                if (failure) {
+                    error = failure;
+                    return;
+                }
+                downloadMenu.item = item;
+                downloadMenu.options = result.formats || [];
+                downloadMenu.popup(button, 0, button.height);
+            });
+            return;
+        }
+        if (item.source === "catalogue:youtube") {
+            // Two jobs for one collection would save its songs twice.
+            if (!service.startingJobs && !service.jobs.some(job => ["queued", "running"].includes(job.state) && service.jobRequests[job.job_id]?.args.collectionId === item.id))
+                service.startJob("download_start", {
+                    providerId: "youtube",
+                    kind: "collection",
+                    collectionId: item.id,
+                    items: entityRows.songs,
+                    title: "Save " + item.title
+                });
+            activity.showActivity();
+            return;
+        }
         if (["nextcloud", "music-local"].includes(item.source)) {
             const cache = songs => cacheService.startJob("file-job", {
                     action: "cache-collection",
@@ -885,21 +1135,14 @@ Item {
             });
             return;
         }
-        const options = capabilities[item.kind === "album" ? "album" : "track"];
-        if (options.length === 1)
-            startDownload(item, options[0].id);
-        else if (options.length > 1) {
-            downloadMenu.item = item;
-            downloadMenu.options = options;
-            downloadMenu.popup(button, 0, button.height);
-        }
     }
-    function startDownload(item, providerId) {
+    function startDownload(item, format) {
         service.startJob("download_start", {
-            providerId: providerId,
-            kind: item.kind === "album" ? "album" : "track",
+            providerId: "youtube",
+            kind: "track",
             item: item,
-            title: "Save " + item.title
+            formatId: format.id,
+            title: "Save " + item.title + " · " + format.name
         });
         activity.showActivity();
     }
@@ -912,8 +1155,9 @@ Item {
             model: downloadMenu.options
             delegate: MenuItem {
                 required property var modelData
-                text: modelData.name + (modelData.external ? " (opens browser)" : "")
-                onTriggered: root.startDownload(downloadMenu.item, modelData.id)
+                required property int index
+                text: modelData.name + (modelData.size ? " · " + (modelData.size / 1048576).toFixed(1) + " MB" : "") + (index ? "" : " · Best")
+                onTriggered: root.startDownload(downloadMenu.item, modelData)
             }
             onObjectAdded: (index, object) => downloadMenu.insertItem(index, object)
             onObjectRemoved: (index, object) => downloadMenu.removeItem(object)
@@ -922,7 +1166,9 @@ Item {
     function closeMenus() {
         downloadMenu.close();
         genreMenu.close();
-        categoryChoice.popup.close();
+        ++formatRequest;
+        loadingFormats = false;
+        catalogueFilterChoice.popup.close();
         picker.close();
     }
     function dismissTransient() {
@@ -934,7 +1180,7 @@ Item {
             activity.close();
             return true;
         }
-        if (downloadMenu.visible || genreMenu.visible || categoryChoice.popup.visible || picker.visible) {
+        if (downloadMenu.visible || genreMenu.visible || catalogueFilterChoice.popup.visible || picker.visible) {
             closeMenus();
             return true;
         }
@@ -1118,14 +1364,26 @@ Item {
             }
         }
         MovieChoice {
-            id: categoryChoice
-            objectName: "musicCategory"
-            enabled: root.entityReady
-            visible: root.entity?.kind === "artist"
-            Layout.preferredWidth: 120
-            model: ["Songs", "Albums"]
-            currentIndex: root.category === "albums" ? 1 : 0
-            onActivated: index => root.changeCategory(index ? "albums" : "songs")
+            id: catalogueFilterChoice
+            objectName: "musicCatalogueFilter"
+            visible: root.catalogueRoot && root.searchOpen && root.catalogueFilters.length > 0
+            Layout.preferredWidth: 140
+            model: ["All"].concat(root.catalogueFilters)
+            currentIndex: root.catalogueFilters.indexOf(root.catalogueFilter) + 1
+            Accessible.name: "Catalogue filter"
+            onActivated: index => {
+                const selected = root.catalogueFilters[index - 1] || "";
+                if (selected === root.catalogueFilter)
+                    return;
+                root.catalogueFilter = selected;
+                if (!search.text.trim()) {
+                    root.searchOpen = true;
+                    search.forceActiveFocus();
+                    return;
+                }
+                root.clearCatalogueSearch();
+                root.browse(false);
+            }
         }
         MovieInput {
             id: search
@@ -1134,10 +1392,14 @@ Item {
             visible: root.searchOpen
             Layout.preferredWidth: Math.min(280, root.width * 0.23)
             Layout.minimumWidth: 90
-            placeholderText: root.canSearchLyrics ? (root.lyricSearch ? "Search songs or lyrics…" : "Search songs…") : root.entity ? "Search this " + root.entity.kind + "…" : root.section === "library" ? "Search My Library…" : "Search music…"
+            placeholderText: root.catalogueRoot ? "Search " + root.catalogueName + "…" : root.canSearchLyrics ? (root.lyricSearch ? "Search songs or lyrics…" : "Search songs…") : root.entity ? "Search this " + root.entity.kind + "…" : root.section === "library" ? "Search My Library…" : "Search music…"
             Accessible.name: "Search music"
             onTextChanged: if (root.initialized && !root.restoringView) {
-                if (root.active)
+                if (root.catalogueRoot) {
+                    root.clearCatalogueSearch();
+                    if (!text.trim())
+                        root.browse(false);
+                } else if (root.active)
                     searchDelay.restart();
                 else
                     root.needsBrowse = true;
@@ -1168,7 +1430,7 @@ Item {
                 active: root.active
                 spinnerName: "musicLoadingIndicator"
                 jobs: service.jobs.concat(cacheService.jobs)
-                tasks: [task(root.loading, "browse", "Loading music…"), task(root.section === "library" && !!root.libraryIndexMessage, "index", root.libraryIndexMessage), task(root.genresLoading, "genres", "Loading genres…"), task(service.startingJobs + cacheService.startingJobs > 0, "queue", "Queuing operation…"), task(info.lookingUp, "lyrics", "Finding lyrics…"), task(info.reading, "song", "Loading song details…"), task(playback.preparing, "player", playback.playMessage || "Opening player…")]
+                tasks: [task(root.loadingFormats, "formats", "Loading audio formats…"), task(root.startingRadio, "radio", "Starting radio…"), task(root.loading, "browse", root.newReleases ? "Loading new releases…" : root.catalogueRoot ? "Searching " + root.catalogueName + "…" : "Loading music…"), task(root.section === "library" && !!root.libraryIndexMessage, "index", root.libraryIndexMessage), task(root.genresLoading, "genres", "Loading genres…"), task(service.startingJobs + cacheService.startingJobs > 0, "queue", "Queuing operation…"), task(info.lookingUp, "lyrics", "Finding lyrics…"), task(info.reading, "song", "Loading song details…"), task(playback.preparing, "player", playback.playMessage || "Opening player…")]
             }
         }
         MovieIconButton {
@@ -1188,7 +1450,7 @@ Item {
         MovieIconButton {
             toolbar: true
             objectName: "musicFilters"
-            visible: !root.entity
+            visible: !root.entity && !root.externalCatalogue
             iconName: "sliders-horizontal"
             text: "Music filters"
             highlighted: root.filtersOpen || !!root.genreId
@@ -1261,15 +1523,47 @@ Item {
                 onClicked: root.initialized ? root.browse(false, true) : root.initialize()
             }
         }
+        MovieText {
+            objectName: "musicNewReleases"
+            visible: root.newReleases && !!root.catalogueId
+            text: "New releases"
+            font.bold: true
+            font.pixelSize: MovieStyle.fontSize * 1.4
+        }
         RowLayout {
             visible: !!root.entity
             Layout.fillWidth: true
+            MusicCover {
+                objectName: "musicAlbumCover"
+                visible: root.entity?.kind === "album"
+                record: root.entity
+                service: covers
+                fetchEnabled: visible && root.active
+                Layout.preferredWidth: 64
+                Layout.preferredHeight: 64
+            }
             MovieText {
                 Layout.fillWidth: true
                 text: root.entity?.title || root.entity?.name || ""
                 font.bold: true
                 font.pixelSize: MovieStyle.fontSize * 1.4
                 elide: Text.ElideRight
+            }
+            MovieTab {
+                objectName: "musicArtistSongs"
+                visible: root.entity?.kind === "artist"
+                enabled: root.entityReady
+                text: "Songs"
+                highlighted: root.category === "songs"
+                onClicked: root.changeCategory("songs")
+            }
+            MovieTab {
+                objectName: "musicArtistAlbums"
+                visible: root.entity?.kind === "artist"
+                enabled: root.entityReady
+                text: "Albums"
+                highlighted: root.category === "albums"
+                onClicked: root.changeCategory("albums")
             }
             MovieButton {
                 text: "Play all"
@@ -1282,25 +1576,28 @@ Item {
                 }
             }
             MovieIconButton {
-                visible: root.entity?.kind === "album" && (root.entity?.source === "nextcloud" || root.capabilities.album.length > 0)
+                objectName: "musicDownloadCollection"
+                readonly property bool catalogueCollection: ["album", "playlist"].includes(root.entity?.kind) && root.entity?.source === "catalogue:youtube"
+                visible: catalogueCollection ? root.selectedCatalogue?.downloadTrack === true : root.entity?.kind === "album" && root.entity?.source === "nextcloud"
+                enabled: !catalogueCollection || (root.entityReady && root.entityRows.songs.length > 0)
                 iconName: "download"
-                text: root.entity?.source === "nextcloud" ? "Cache album in Music" : root.downloadLabel("album", "album")
+                text: catalogueCollection ? "Save this " + root.entity.kind + " in Music" : "Cache album in Music"
                 onClicked: root.download(root.entity, this)
             }
         }
         RowLayout {
-            visible: root.entity?.kind === "artist"
+            visible: root.entity?.kind === "artist" && (!!root.artistDetails.cover || !!root.artistDetails.biography || !!root.artistDetails.editorialNotes?.standard || !!root.entity.coverPath || !!root.entity.coverArt)
             Layout.fillWidth: true
             spacing: 20
-            Image {
+            MusicCover {
+                objectName: "musicArtistCover"
                 Layout.preferredWidth: 144
                 Layout.preferredHeight: 144
-                visible: !!root.artistDetails.cover
-                source: root.artistDetails.cover || ""
-                asynchronous: true
-                fillMode: Image.PreserveAspectCrop
-                sourceSize.width: 288
-                sourceSize.height: 288
+                visible: !!root.artistDetails.cover || !!root.entity?.coverPath || !!root.entity?.coverArt
+                record: root.entity
+                service: covers
+                previewSource: root.externalCatalogue ? "" : root.artistDetails.cover || ""
+                fetchEnabled: visible && root.active
             }
             ScrollArea {
                 clip: true
@@ -1310,7 +1607,7 @@ Item {
                 MovieText {
                     width: parent.width
                     text: root.artistDetails.biography || root.artistDetails.editorialNotes?.standard || ""
-                    textFormat: Text.StyledText
+                    textFormat: root.externalCatalogue ? Text.PlainText : Text.StyledText
                     wrapMode: Text.Wrap
                     color: MovieStyle.muted
                 }
@@ -1352,6 +1649,16 @@ Item {
                     required property string payload
                     required property int index
                     readonly property var record: JSON.parse(payload)
+                    readonly property bool linkArtist: !!record.artist && (!fromCatalogue || !!record.artistId)
+                    readonly property bool linkAlbum: !!record.album && (!fromCatalogue || !!record.albumId) && (!root.entity || record.albumId !== root.entity.id)
+                    readonly property bool fromCatalogue: record.source?.startsWith("catalogue:") ?? false
+                    readonly property bool catalogueSong: fromCatalogue && record.kind === "song"
+                    readonly property string officialVideo: catalogueSong ? (record.officialVideo || root.videoResults[record.id] || "") : ""
+                    Timer {
+                        interval: 180
+                        running: row.catalogueSong && root.active && !list.moving && !coverScrollDelay.waiting && !row.officialVideo && root.videoResults[row.record.id] === undefined && (hover.containsMouse || (list.activeFocus && list.currentIndex === row.index))
+                        onTriggered: root.checkVideo(row.record)
+                    }
                     readonly property bool playing: playback.currentTrackKey === root.recordKey(record)
                     width: list.width
                     height: root.compactRows ? MovieStyle.controlHeight + 8 : Math.max(80, details.implicitHeight + 24)
@@ -1364,10 +1671,15 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         onClicked: {
+                            if (["artist", "album", "playlist"].includes(row.record.kind)) {
+                                root.select(row.record);
+                                return;
+                            }
                             list.currentIndex = row.index;
                             list.forceActiveFocus();
                         }
-                        onDoubleClicked: root.select(row.record)
+                        onDoubleClicked: if (row.record.kind === "song" || row.record.kind === "external")
+                            root.select(row.record)
                     }
                     RowLayout {
                         anchors.fill: parent
@@ -1376,6 +1688,7 @@ Item {
                         anchors.bottomMargin: anchors.topMargin
                         spacing: 12
                         MovieIconButton {
+                            visible: row.record.kind !== "external"
                             objectName: "musicPlay:" + row.index
                             iconName: row.record.kind !== "song" ? "chevron-right" : row.playing && playback.playerProcess && !playback.playerPaused ? "pause" : "play"
                             text: (row.record.kind === "song" ? "Play " : "Browse ") + (row.record.title || row.record.name)
@@ -1383,7 +1696,7 @@ Item {
                         }
                         MusicCover {
                             objectName: "musicCover:" + row.index
-                            visible: !root.compactRows
+                            visible: !root.compactRows && (!row.fromCatalogue || !!row.record.cover)
                             Layout.preferredWidth: 56
                             Layout.preferredHeight: 56
                             record: row.record
@@ -1393,12 +1706,18 @@ Item {
                         GridLayout {
                             id: details
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.preferredWidth: 0
+                            Layout.maximumWidth: Infinity
                             columns: root.compactRows ? 2 : 1
                             rowSpacing: 5
                             columnSpacing: 12
                             MovieText {
+                                objectName: "musicTitle:" + row.index
+                                Layout.minimumWidth: 0
+                                Layout.alignment: Qt.AlignLeft | Qt.AlignVCenter
                                 Layout.fillWidth: !root.compactRows || !metadata.visible
-                                Layout.maximumWidth: root.compactRows && metadata.visible ? details.width * 0.6 : Infinity
+                                Layout.maximumWidth: root.compactRows && metadata.visible ? root.width * 0.3 : Infinity
                                 text: row.record.title || row.record.name || ""
                                 font.bold: true
                                 font.pixelSize: MovieStyle.fontSize * 1.2
@@ -1406,43 +1725,61 @@ Item {
                             }
                             RowLayout {
                                 id: metadata
-                                visible: !root.compactRows || !!(row.record.artist || row.record.album || row.record.releaseDate || row.record.genres?.length)
+                                visible: !root.compactRows || !!(row.record.subtitle || row.record.artist || row.record.album || row.record.releaseDate || row.record.genres?.length)
+                                Layout.minimumWidth: 0
+                                Layout.maximumWidth: Infinity
                                 Layout.fillWidth: true
                                 spacing: 10
                                 MusicLink {
                                     objectName: "musicArtist:" + row.index
-                                    visible: !!row.record.artist
+                                    visible: row.linkArtist
                                     Layout.maximumWidth: Math.min(300, root.width * .25)
                                     text: row.record.artist || ""
                                     Accessible.name: "Browse artist " + text
                                     onClicked: root.openArtist(row.record)
                                 }
                                 MovieText {
-                                    visible: !!row.record.album
+                                    visible: row.linkArtist && row.linkAlbum
                                     text: "/"
                                     color: MovieStyle.muted
                                 }
                                 MusicLink {
                                     objectName: "musicAlbum:" + row.index
-                                    visible: !!row.record.album
+                                    visible: row.linkAlbum
                                     Layout.fillWidth: true
                                     text: row.record.album || ""
                                     Accessible.name: "Browse album " + text
                                     onClicked: root.openAlbum(row.record)
                                 }
                                 MovieText {
-                                    visible: !row.record.album
+                                    visible: !row.linkAlbum && !!text
                                     Layout.fillWidth: true
-                                    text: row.record.releaseDate || (row.record.genres || []).join(" · ")
+                                    text: row.fromCatalogue && row.linkArtist ? String(row.record.year || (!row.record.albumId && row.record.album) || "") : row.record.subtitle || row.record.releaseDate || (row.record.genres || []).join(" · ")
                                     color: MovieStyle.muted
                                     elide: Text.ElideRight
                                 }
                             }
                         }
+                        Item {
+                            visible: row.catalogueSong
+                            Layout.preferredWidth: MovieStyle.controlHeight
+                            Layout.preferredHeight: MovieStyle.controlHeight
+                            MovieIconButton {
+                                objectName: "musicVideo:" + row.index
+                                anchors.fill: parent
+                                visible: !!row.officialVideo
+                                iconName: "film"
+                                text: "Video"
+                                onClicked: playback.playSongs([Object.assign({}, row.record, {
+                                        videoId: row.officialVideo,
+                                        duration: 0
+                                    })], 0)
+                            }
+                        }
                         MovieText {
                             objectName: "musicDuration:" + row.index
                             visible: row.record.kind === "song"
-                            text: root.timeLabel(row.record.duration || 0)
+                            text: row.record.duration ? root.timeLabel(row.record.duration) : "—"
                             color: MovieStyle.muted
                             Layout.preferredWidth: 50
                         }
@@ -1457,6 +1794,22 @@ Item {
                             objectName: "musicUploadSlot:" + row.index
                             Layout.preferredWidth: 16
                             Layout.preferredHeight: 16
+                            Loader {
+                                anchors.fill: parent
+                                active: row.catalogueSong && root.ownedSongs[row.record.id] !== undefined
+                                sourceComponent: MovieIcon {
+                                    id: ownedMark
+                                    objectName: "musicOwned:" + row.index
+                                    readonly property bool sameAlbum: !!root.ownedSongs[row.record.id]
+                                    name: "check"
+                                    opacity: sameAlbum ? .9 : .45
+                                    Accessible.name: sameAlbum ? "In My Library" : "In My Library on another album"
+                                    PassiveToolTip {
+                                        target: ownedMark
+                                        text: ownedMark.Accessible.name
+                                    }
+                                }
+                            }
                             MovieIcon {
                                 anchors.fill: parent
                                 visible: !!row.record.notUploaded || !!row.record.pendingUpload
@@ -1472,9 +1825,9 @@ Item {
                             MovieIconButton {
                                 objectName: "musicDownload:" + row.index
                                 anchors.fill: parent
-                                visible: row.record.source === "nextcloud" ? !row.record.local : row.record.source === "apple" && (row.record.kind === "song" ? root.capabilities.track.length > 0 : row.record.kind === "album" && root.capabilities.album.length > 0)
+                                visible: row.record.source === "nextcloud" ? !row.record.local : row.fromCatalogue && row.record.kind === "song" && root.selectedCatalogue?.downloadTrack === true
                                 iconName: "download"
-                                text: row.record.source === "nextcloud" ? "Cache song in Music" : root.downloadLabel(row.record.kind === "album" ? "album" : "track", row.record.title)
+                                text: row.record.source === "nextcloud" ? "Cache song in Music" : "Choose audio format for " + row.record.title
                                 onClicked: row.record.source === "nextcloud" ? root.fileAction("download", row.record) : root.download(row.record, this)
                             }
                         }
@@ -1497,7 +1850,16 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
                 color: MovieStyle.muted
-                text: root.pendingOnly ? "No unuploaded songs match this view." : root.section === "library" ? "No music matches this library view." : "No music matches this view."
+                text: {
+                    if (root.newReleases)
+                        return "No new releases available.";
+                    if (root.catalogueRoot) {
+                        if (search.text.trim() && !root.catalogueQueryPending)
+                            return "No results found on " + root.catalogueName + ".";
+                        return "Type a query and press Enter to search " + root.catalogueName + ".";
+                    }
+                    return root.pendingOnly ? "No unuploaded songs match this view." : root.section === "library" ? "No music matches this library view." : "No music matches this view.";
+                }
             }
         }
         Rectangle {
@@ -1557,11 +1919,19 @@ Item {
                 }
                 MovieText {
                     Layout.fillWidth: true
-                    visible: playback.playFailed
-                    text: playback.playMessage
+                    objectName: "musicPlayerMessage"
+                    visible: !!text
+                    text: playback.playFailed ? playback.playMessage : playback.notice
                     elide: Text.ElideRight
-                    color: MovieStyle.danger
+                    color: playback.playFailed ? MovieStyle.danger : MovieStyle.muted
                 }
+            }
+            MovieIconButton {
+                objectName: "musicRadio"
+                iconName: "antenna"
+                text: "Continue with similar songs"
+                enabled: !!root.catalogueId && !!playback.currentTrack?.artist && !root.startingRadio
+                onClicked: root.startRadio(playback.currentTrack)
             }
             MovieIconButton {
                 objectName: "musicCurrentInfo"
@@ -1638,8 +2008,8 @@ Item {
         maximumWidth: root.width
         y: parent.height + 4
         x: Math.min(0, (root.toolbarTarget || root).width - parent.mapToItem(root.toolbarTarget || root, 0, 0).x - width)
-        discover: root.section === "discover"
-        service: root.currentService()
+        service: cloudService
+        coverService: covers
         onChosen: item => root.select(item)
     }
     MusicInfo {
@@ -1648,6 +2018,9 @@ Item {
         files: cacheService
         catalogue: service
         coverService: covers
+        radioAvailable: !!root.catalogueId
+        onRadioRequested: song => root.startRadio(song)
+        onCatalogueRequested: song => root.openCatalogue(song)
         onSaved: (song, result) => {
             root.observeFiles(true);
             if (result.synced)

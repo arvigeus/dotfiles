@@ -156,6 +156,12 @@ class CloudLibraryTests(unittest.TestCase):
         self.assertEqual(len(self.library.browse({'genreName': 'Rock'})['items']), 1)
         self.assertEqual(self.client.calls[-1][0], 'getSongsByGenre')
 
+    def test_guest_artists_keep_album_links(self):
+        from spaces.music.cloud import record
+
+        raw = dict(id='b1', artistId='a1', artists=[dict(id='a1'), dict(id='a2')])
+        self.assertEqual(record(raw, 'album', 'account')['artistIds'], ['a1', 'a2'])
+
     def test_artist_all_albums_and_progressive_tracks_and_album_drilldown(self):
         artist = self.library.browse({'category': 'artists'})['items'][0]
         result = self.library.artist(artist)

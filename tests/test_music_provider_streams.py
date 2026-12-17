@@ -23,6 +23,69 @@ from integrations.subsonic import MusicError
 
 
 class ProviderReferenceTests(unittest.TestCase):
+    def test_rejected_format_switches_once_before_playback_and_pins_seeks(self):
+        primary = 'https://provider.example/first'
+        alternate = 'https://provider.example/second'
+        session = ProviderSession(
+            primary,
+            {'Authorization': 'first'},
+            'http://127.0.0.1:1234/ticket',
+            [
+                (alternate, {'Authorization': 'second'}, 0),
+                ('https://provider.example/third', {}, 0),
+            ],
+        )
+
+        def denied():
+            return HTTPError(primary, 403, 'Forbidden', {}, io.BytesIO())
+
+        with patch(
+            'spaces.music.cloud_stream.urlopen', side_effect=[denied(), 'ok', denied()]
+        ) as fetch:
+            self.assertEqual(session.open(primary, {}), 'ok')
+            with self.assertRaises(HTTPError) as caught:
+                session.open(primary, {'Range': 'bytes=123-'})
+            caught.exception.close()
+        first, second, seek = [call.args[0] for call in fetch.call_args_list]
+        self.assertEqual(
+            [first.full_url, second.full_url, seek.full_url],
+            [primary, alternate, alternate],
+        )
+        self.assertEqual(second.get_header('Authorization'), 'second')
+        self.assertEqual(seek.get_header('Range'), 'bytes=123-')
+
+    def test_a_url_that_is_not_served_yet_is_retried_before_its_alternatives(self):
+        url = 'https://provider.example/first'
+        base = 'http://127.0.0.1:1234/ticket'
+
+        def denied():
+            return HTTPError(url, 403, 'Forbidden', {}, io.BytesIO())
+
+        with (
+            patch('spaces.music.cloud_stream.time') as clock,
+            patch('spaces.music.cloud_stream.urlopen') as fetch,
+        ):
+            clock.time.return_value = 1000
+            session = ProviderSession(
+                url, {}, base, [('https://provider.example/second', {}, 0)], 1004
+            )
+            clock.sleep.side_effect = lambda _: setattr(
+                clock.time, 'return_value', clock.time.return_value + 2
+            )
+            fetch.side_effect = [denied(), denied(), 'ok']
+            self.assertEqual(session.open(url, {}), 'ok')
+            self.assertEqual(
+                [call.args[0].full_url for call in fetch.call_args_list], [url] * 3
+            )
+            # A promise far ahead cannot hold the player past its own timeout.
+            clock.time.return_value = 1000
+            session = ProviderSession(url, {}, base, (), 9000)
+            fetch.side_effect = lambda *_, **__: (_ for _ in ()).throw(denied())
+            with self.assertRaises(HTTPError) as caught:
+                session.open(url, {})
+            caught.exception.close()
+            self.assertLess(clock.time.return_value, 1020)
+
     def test_playlists_cannot_open_local_files_or_other_protocols(self):
         session = ProviderSession(
             'https://provider.example/stream', {}, 'http://127.0.0.1:1234/ticket'
@@ -123,9 +186,9 @@ class ProviderStreamTests(unittest.TestCase):
         self.url = f'http://127.0.0.1:{self.server.server_port}/entry.m3u8?token=fixture-url-secret'
         self.headers = {'Authorization': 'Bearer fixture-header-secret,with-comma'}
         self.song = dict(
-            id='one',
+            id='song:abcdefghijk',
             kind='song',
-            source='apple',
+            source='catalogue:youtube',
             title='Title',
             artist='Artist',
             album='Album',
@@ -138,11 +201,12 @@ class ProviderStreamTests(unittest.TestCase):
         self.stack.enter_context(
             patch.object(backend.player_ipc, 'directory', return_value=self.root)
         )
+        self.resolve_track = backend.resolve_track
         self.stack.enter_context(
             patch.object(
                 backend,
                 'resolve_track',
-                return_value={'url': self.url, 'headers': self.headers},
+                return_value=({'url': self.url, 'headers': self.headers}, False),
             )
         )
 
@@ -152,18 +216,57 @@ class ProviderStreamTests(unittest.TestCase):
         self.assertNotIn('fixture-header-secret', serialized)
         self.assertNotIn('Authorization', serialized)
 
-    def test_missing_local_file_uses_private_gateway_for_provider_fallback(self):
-        result = backend.start_player(
-            dict(
-                track=dict(
-                    self.song, source='local', localPath=str(self.root / 'missing.flac')
-                )
-            )
+    def test_youtube_catalogue_stream_stays_on_its_selected_provider(self):
+        youtube = dict(
+            id='youtube',
+            name='YouTube Music',
+            settings={},
+            env={},
+            capabilities=['catalogue', 'playback', 'download.track'],
         )
+        config = dict(catalogues={'youtube': youtube}, providers=[])
+        calls = []
+
+        def invoke(runner, provider, request):
+            calls.append((provider['id'], request['op']))
+            if request['op'] == 'catalogue-search':
+                return dict(
+                    items=[
+                        dict(
+                            id='song:abcdefghijk',
+                            title='Title',
+                            recording=dict(
+                                artistNames=['Artist'], album='Album', duration=180
+                            ),
+                        )
+                    ]
+                )
+            self.assertEqual(request, dict(op='resolve', ref='abcdefghijk'))
+            return dict(url=self.url, headers=self.headers)
+
+        with (
+            patch.object(backend, 'resolve_track', self.resolve_track),
+            patch.object(backend, 'music_config', return_value=config),
+            patch.object(backend, 'invoke', side_effect=invoke),
+        ):
+            page = backend.dispatch(
+                dict(op='catalogue-search', providerId='youtube', query='Title')
+            )
+            (track,) = page['items']
+            self.assertEqual(track['kind'], 'song')
+            result = backend.dispatch(dict(op='play', track=track))
+        self.assertEqual(
+            calls, [('youtube', 'catalogue-search'), ('youtube', 'resolve')]
+        )
+        self.assertNotIn('nextProvider', result)
+        self.assert_private(result)
+        self.assertNotIn('abcdefghijk', json.dumps(result))
         try:
-            self.assert_private(result)
-            self.assertNotEqual(result['command'][-1], self.url)
-            self.assertTrue(self.broker.tickets)
+            result['command'].insert(1, '--ao=null')
+            subprocess.run(
+                result['command'], check=True, capture_output=True, timeout=8
+            )
+            self.assertGreaterEqual(len(self.requests), 2)
         finally:
             backend.cleanup_player(dict(ipcPath=result['ipcPath']))
         self.assertFalse(self.broker.tickets)
@@ -183,20 +286,6 @@ class ProviderStreamTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as error:
             urlopen(public_url, timeout=1)
         error.exception.close()
-
-    def test_real_ffmpeg_downloads_authenticated_hls_without_secrets_in_argv(self):
-        real_popen = subprocess.Popen
-        with patch.object(backend.subprocess, 'Popen', wraps=real_popen) as start:
-            path = backend.save_stream_track(
-                self.song, {'headers': self.headers}, self.root / 'Music'
-            )
-        self.assert_private(start.call_args.args[0])
-        self.assertTrue(Path(path).is_file())
-        self.assertGreaterEqual(len(self.requests), 2)
-        self.assertTrue(
-            all(auth == self.headers['Authorization'] for _, auth in self.requests)
-        )
-        self.assertEqual(self.broker.tickets, {})
 
     def test_manifest_references_are_revoked_with_the_main_ticket(self):
         url = self.broker.provider_url(self.url, self.headers)
@@ -236,18 +325,12 @@ class ProviderStreamTests(unittest.TestCase):
             ],
             check=True,
         )
-        with patch.object(
-            backend,
-            'resolve_track',
-            return_value={
-                'url': self.url.replace('entry.m3u8', 'entry.mpd'),
-                'headers': self.headers,
-            },
-        ):
-            path = backend.save_stream_track(
-                self.song, {'headers': self.headers}, self.root / 'Music'
-            )
-        self.assertTrue(Path(path).is_file())
+        url = self.broker.provider_url(
+            self.url.replace('entry.m3u8', 'entry.mpd'), self.headers
+        )
+        command = ['ffmpeg', '-v', 'error', '-i', url, '-f', 'null', '-']
+        self.assert_private(command)
+        subprocess.run(command, check=True, capture_output=True, timeout=8)
         self.assertTrue(any('.m4s' in url for url, _ in self.requests))
         self.assertTrue(
             all(auth == self.headers['Authorization'] for _, auth in self.requests)

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -423,6 +424,21 @@ class StreamingBackend:
         if type(audio) is not bool:
             raise StreamingError('Invalid download type.')
 
+        format_id = request.get('formatId')
+        if format_id is not None and (
+            not isinstance(format_id, str)
+            or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', format_id)
+        ):
+            raise StreamingError('Invalid download format.')
+        start, end = request.get('start'), request.get('end')
+        if any(
+            value is not None and (type(value) is not int or value < 0 or value > 10**7)
+            for value in (start, end)
+        ) or (end is not None and end <= (start or 0)):
+            raise StreamingError('Invalid download time range.')
+        # Starting at zero with no end is the whole video.
+        start = start or None
+
         commands = self.source('download')
 
         def action():
@@ -433,12 +449,48 @@ class StreamingBackend:
                 raise StreamingError(
                     'Wait for the live video to finish before downloading it.'
                 )
+            selected = next(
+                (
+                    row
+                    for row in item.get('formats', [])
+                    if row['id'] == format_id and row['audio'] == audio
+                ),
+                None,
+            )
+            if format_id is not None and not selected:
+                raise StreamingError('This download format is no longer available.')
+            if audio and format_id is None:
+                # yt-dlp returns formats in quality order, with its best last.
+                # Surround codecs can outrank the audio Music is able to keep.
+                choices = [row for row in item.get('formats', []) if row['audio']]
+                choices = [row for row in choices if row['musicCompatible']] or choices
+                selected = choices[-1] if choices else None
+            if item.get('duration') and (
+                start is not None
+                and start >= item['duration']
+                or end is not None
+                and end > item['duration']
+            ):
+                raise StreamingError(
+                    'The download time range exceeds the video duration.'
+                )
+            music_compatible = audio and (
+                selected is None or selected['musicCompatible']
+            )
             result = download(
-                commands, item, self.music if audio else self.videos, audio
+                commands,
+                item,
+                self.music if music_compatible else self.videos,
+                audio,
+                format_id=selected['id'] if audio and selected else format_id,
+                start=start,
+                end=end,
+                music_compatible=music_compatible,
             )
-            self.library.put(
-                'downloads', identity + (':audio' if audio else ':video'), result
-            )
+            if start is None and end is None:
+                self.library.put(
+                    'downloads', identity + (':audio' if audio else ':video'), result
+                )
             return dict(kind='download', videoId=identity, **result)
 
         return self.jobs.start('Download audio' if audio else 'Download video', action)
