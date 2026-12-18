@@ -79,7 +79,7 @@ independent. Hidden idle job polling stops; active imports continue intentionall
 
 User configuration and state:
 
-- `media.json` holds region and player preferences. `providers.json` follows
+- `media.json` holds region and player preferences. `spaces/video/providers.json` is shared with
   [Movies](../movies/ARCHITECTURE.md#private-configuration-and-provisioning).
 - `~/.config/quickshell/desktop/spaces/series/media-ui.ini`: layout preference.
 - `~/.local/share/quickshell/desktop/spaces/series/library.sqlite`: favorites,

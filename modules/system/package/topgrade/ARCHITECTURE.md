@@ -37,8 +37,8 @@ Topgrade's installed build has no self-update feature enabled.
 
 Topgrade's built-in `config_update` launches pacdiff as root and preserves
 DIFFPROG, but does not use pacdiff's sudoedit mode. This fragment disables that
-step. Run `package-maintenance` explicitly to review orphans, run the Meld
-module's `pacnew-review`, and review services in a fixed order. Topgrade does not
+step. Run `package-maintenance` explicitly to review orphans and run the Meld
+module's `pacnew-review`. Topgrade does not
 launch that interactive command.
 Topgrade's native distribution summary still lists pacnew/pacsave files.
 
@@ -72,27 +72,9 @@ queries again, drops packages no longer orphaned and invokes
 `sudo -- pacman -Rns -- <selected>` with native package confirmation still enabled.
 A failed query never becomes an empty healthy result or a removal target list.
 
-Service candidates come from `sudo -- /usr/local/libexec/pacman-report-services`,
-the same bounded read-only helper used by the hook. Only full-line quoted service
-names are accepted from its C-locale output; diagnostics stop the review rather
-than supplying targets. Display managers, getty/user-manager instances, logind,
-D-Bus and auditd are excluded in addition to checkservices' default exclusions.
-Chosen units are handled individually with `sudo -- systemctl try-restart --
-<unit>`, so a service stopped after inspection is not started. One restart failure
-does not prevent attempts for other selected units, but retains an overall failure
-status. No reload/reexec or automatic-confirmation flags are added.
-
-Meld configuration review runs before services are offered; a failure in that
-step skips service review. Orphan-review failures are reported but do not prevent
-configuration review. EOF skips a selection; Ctrl+C cancels the remaining workflow.
-Without interactive stdin, only the existing orphan reporter and pacnew file
-listing run, with no sudo invocation or service restart scan. This interactive
-workflow is outside pacman's transaction lock; the ALPM hooks remain report-only.
-
-[Pacman reports](../pacman/ARCHITECTURE.md) cover orphan packages and stale
-services for updates made with any pacman frontend. Their findings are re-read
-at interactive review time rather than stored as an actionable snapshot. Existing
-mirror, cache and boot-image mechanisms are not duplicated.
+Orphan review failures preserve a nonzero exit status while allowing configuration
+review to run. Without interactive stdin, only orphan reports and pacnew listings
+run. The [pacman hooks](../pacman/ARCHITECTURE.md) handle restart checks.
 
 References: [Topgrade configuration](https://github.com/topgrade-rs/topgrade/blob/main/config.example.toml),
 [Arch updater](https://github.com/topgrade-rs/topgrade/blob/main/src/steps/os/archlinux.rs),

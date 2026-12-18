@@ -5,9 +5,11 @@ trailers, seasons and episodes. It shares Movies’ cinematic appearance and
 supports provider playback, local episodes, subtitles and qBittorrent imports.
 My Library filters use saved title metadata.
 
-Configure `~/.config/quickshell/desktop/spaces/series/providers.json` (mode 0600)
+Configure `~/.config/quickshell/desktop/spaces/video/providers.json` (mode 0600)
 for TMDB discovery, optional OMDb search, playback and subtitles.
-Movies and Series can reference the same [credentials](../../integrations/ARCHITECTURE.md#space-providers).
+Movies and Series share this file. Give a playback provider `movie_url`,
+`series_url` or both. See [provider configuration](../movies/ARCHITECTURE.md#private-configuration-and-provisioning)
+for Space-specific entries.
 Keep region and player preferences in [media.json](../movies/media.example.json).
 Playback templates use
 `series_url`; with `{season}`/`{episode}`, Watch online opens Episodes to pick

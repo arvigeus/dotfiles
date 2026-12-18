@@ -120,7 +120,9 @@ def _package(root, key, runtime):
     return manifest, {'command': [x.replace('{plugin_dir}', str(root)) for x in argv]}
 
 
-def registry(directory, builtins, *, packages=(), adapters=None):
+def registry(
+    directory, builtins, *, packages=(), adapters=None, space=None, shared_spaces=()
+):
     """Return validated descriptors in preference order. Never import discovered files."""
     directory = Path(directory)
     config = _object(directory / 'providers.json', optional=True)
@@ -139,6 +141,8 @@ def registry(directory, builtins, *, packages=(), adapters=None):
             )
         return secrets
 
+    if shared_spaces and space not in shared_spaces:
+        raise ProviderError('Invalid registry space.')
     result = {}
     names = set()
     for row in rows:
@@ -150,8 +154,14 @@ def registry(directory, builtins, *, packages=(), adapters=None):
             'runtime',
             'adapter',
             'name',
+            'space',
         }:
             raise ProviderError('Invalid provider entry.')
+        if 'space' in row:
+            if row['space'] not in shared_spaces:
+                raise ProviderError('Invalid provider space.')
+            if row['space'] != space:
+                continue
         key = row.get('id')
         if (
             not isinstance(key, str)

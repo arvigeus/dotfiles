@@ -143,7 +143,8 @@ def local_setup(root):
         ),
     )
     template = 'https://example.invalid/'
-    registry = backend.config_path.with_name('providers.json')
+    registry = backend.config_path.parent.parent / 'video' / 'providers.json'
+    registry.parent.mkdir(exist_ok=True)
     registry.touch(mode=0o600)
     registry.write_text(
         json.dumps(

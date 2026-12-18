@@ -43,7 +43,7 @@ class MediaTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.backend = m.Backend(
-            root / 'config/media.json', root / 'data', root / 'cache'
+            root / 'movies/media.json', root / 'data', root / 'cache'
         )
         self.movie = dict(id='tt123', imdbId='tt123', kind='movie', title='Movie')
 
@@ -70,7 +70,8 @@ class MediaTests(unittest.TestCase):
                         settings=settings,
                     )
                 )
-        config = self.backend.config_path.with_name('providers.json')
+        config = self.backend.config_path.parent.parent / 'video' / 'providers.json'
+        config.parent.mkdir(exist_ok=True)
         config.touch(mode=0o600)
         config.write_text(json.dumps(dict(providers=entries)))
         self.backend.config_path.write_text(json.dumps(value))
@@ -227,6 +228,7 @@ class MediaTests(unittest.TestCase):
             return {'results': [{'id': 2, 'name': 'Example series'}], 'total_pages': 1}
 
         anime_row = {
+            'id': 42,
             'idMal': 1,
             'title': {'english': 'Example anime', 'romaji': 'Example anime'},
             'format': 'TV',
@@ -253,6 +255,7 @@ class MediaTests(unittest.TestCase):
                 }
             )
             self.assertEqual(anime['items'][0]['id'], 'mal:1')
+            self.assertEqual(anime['items'][0]['anilistId'], 42)
             self.assertEqual(anime['items'][0]['ratings'], [])
             self.assertEqual(anime['next'], 'anilist:2')
             self.assertEqual(anime_api.call_args.args[1]['search'], 'example')
@@ -1015,7 +1018,7 @@ class MediaTests(unittest.TestCase):
         script.write_text(
             'import json, sys\n'
             'request = json.load(sys.stdin)\n'
-            "assert request['op'] == 'resolve' and request['malId'] == 7\n"
+            "assert request['op'] == 'resolve' and request['malId'] == 7 and request['anilistId'] == 42\n"
             "assert request['episode'] == 2 and request['mode'] == 'dub'\n"
             'print(json.dumps(dict(success=True, url=sys.argv[1], '
             "referer='https://example.org/', subtitle='https://example.org/en.vtt')))\n"
@@ -1032,14 +1035,15 @@ class MediaTests(unittest.TestCase):
         }
         self.configure({'anime_sources': [provider]})
         private_config = private_dir / 'providers.json'
-        self.backend.config_path.with_name('providers.json').replace(private_config)
-        self.backend.config_path.with_name('providers.json').symlink_to(private_config)
+        registry = self.backend.config_path.parent.parent / 'video' / 'providers.json'
+        registry.replace(private_config)
+        registry.symlink_to(private_config)
         self.assertEqual(
             self.backend.init({'kind': 'tv'})['animeProviders'], ['Fixture (Dub)']
         )
         request = {
             'op': 'play',
-            'title': {'id': 'mal:7', 'malId': 7, 'kind': 'tv'},
+            'title': {'id': 'mal:7', 'malId': 7, 'kind': 'tv', 'anilistId': 42},
             'episode': 2,
         }
         with patch.object(m.shutil, 'which', return_value='/usr/bin/mpv'):
@@ -1061,6 +1065,29 @@ class MediaTests(unittest.TestCase):
                 ],
             ),
         )
+
+    def test_anilist_url_uses_known_id_or_resolves_from_mal(self):
+        source = {
+            'name': 'Browser',
+            'strategy': 'web',
+            'url': 'https://example.org/{anilistId}/{malId}/{episode}',
+        }
+        self.configure({'anime_sources': [source]})
+        title = dict(id='mal:7', malId=7, kind='movie', anilistId=42)
+        request = dict(op='play', title=title, episode=1)
+        expected = 'https://example.org/42/7/1'
+        with patch.object(m, 'anilist', return_value={'Media': None}) as api:
+            self.assertEqual(self.backend.handle(request)['url'], expected)
+            api.assert_not_called()
+            del title['anilistId']
+            title['kind'] = 'tv'
+            with self.assertRaisesRegex(m.MediaError, 'anilistId is unavailable'):
+                self.backend.handle(request)
+            api.return_value = {'Media': {'id': 42}}
+            for _ in range(2):
+                self.assertEqual(self.backend.handle(request)['url'], expected)
+            self.assertEqual(api.call_count, 2)
+            self.assertEqual(api.call_args.args[1], {'malId': 7})
 
     def test_anime_web_source_opens_an_encoded_title_in_the_browser(self):
         source = {
@@ -1117,6 +1144,7 @@ class MediaTests(unittest.TestCase):
                 'call',
                 return_value={'success': True, 'url': watch_url},
             ) as command,
+            patch.object(m, 'anilist', return_value={'Media': {'id': 42}}),
         ):
             result = self.backend.handle({'op': 'play', 'title': title, 'episode': 2})
         self.assertEqual(result, {'type': 'web', 'url': watch_url})
@@ -1125,6 +1153,7 @@ class MediaTests(unittest.TestCase):
             {
                 'op': 'resolve',
                 'malId': 7,
+                'anilistId': 42,
                 'episode': 2,
                 'mode': 'sub',
                 'title': 'English title',
@@ -1132,6 +1161,22 @@ class MediaTests(unittest.TestCase):
                 'aliases': ['Romanized title'],
             },
         )
+
+    def test_web_command_can_use_mal_when_anilist_is_down(self):
+        source = {'name': 'Browser', 'strategy': 'web', 'command': ['provider']}
+        self.configure({'anime_sources': [source]})
+        with (
+            patch.object(m, 'anilist', side_effect=m.MediaError('Unavailable')),
+            patch.object(
+                self.backend.anime_commands,
+                'call',
+                return_value={'success': True, 'url': 'https://example.org/'},
+            ) as command,
+        ):
+            self.backend.play(dict(title=dict(id='mal:7', malId=7, kind='tv')))
+        payload = command.call_args.args[1]
+        self.assertEqual(payload['malId'], 7)
+        self.assertIsNone(payload['anilistId'])
 
     def test_anime_audio_is_owned_by_the_selected_provider(self):
         source = {'name': 'Example (Dub)', 'strategy': 'mal_embed', 'audio_mode': 'dub'}
@@ -1388,6 +1433,42 @@ class MediaTests(unittest.TestCase):
             {'providers': [{'name': 'Example', 'url': 'https://example.org/{imdbId}'}]}
         )
         with self.assertRaisesRegex(m.MediaError, 'name and movie_url'):
+            self.backend.config()
+
+    def test_shared_registry_filters_before_resolving_credentials_and_names(self):
+        root = self.backend.config_path.parent.parent
+        self.configure({'tmdb_key': 'shared'})
+        path = root / 'video/providers.json'
+        rows = json.loads(path.read_text())['providers']
+        for space in ('movies', 'series'):
+            rows.append(dict(id='mal', space=space, env=dict(CLIENT_ID=space)))
+            rows.append(
+                dict(
+                    id='web',
+                    space=space,
+                    name='Web',
+                    adapter='anime',
+                    settings=dict(strategy='web', url=f'https://example.org/{space}'),
+                )
+            )
+        rows.append(
+            dict(id='omdb', space='series', env=dict(API_KEY={'credential': 'missing'}))
+        )
+        path.write_text(json.dumps(dict(providers=rows)))
+        self.assertEqual(self.backend.config()['mal_client_id'], 'movies')
+        rows.pop()
+        path.write_text(json.dumps(dict(providers=rows)))
+        for space in ('movies', 'series'):
+            data = m.media_config(root / space / 'media.json')
+            self.assertEqual(data['tmdb_key'], 'shared')
+            self.assertEqual(data['mal_client_id'], space)
+            self.assertEqual(
+                [row['url'] for row in data['anime_sources']],
+                [f'https://example.org/{space}'],
+            )
+        rows[0]['space'] = 'typo'
+        path.write_text(json.dumps(dict(providers=rows)))
+        with self.assertRaisesRegex(m.MediaError, 'Invalid provider space'):
             self.backend.config()
 
     def test_separate_movie_and_series_provider_urls(self):
@@ -1836,7 +1917,8 @@ class MediaTests(unittest.TestCase):
         with self.assertRaisesRegex(m.MediaError, 'mode 0600'):
             self.backend.config()
         path.write_text('{}')
-        path = path.with_name('providers.json')
+        path = path.parent.parent / 'video' / 'providers.json'
+        path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(dict(providers=[])))
         path.chmod(0o644)
         with self.assertRaisesRegex(m.MediaError, 'mode 0600'):

@@ -31,6 +31,10 @@ SOURCES = {
 }
 
 
+def video_registry(path):
+    return Path(path).parent.parent / 'video' / 'providers.json'
+
+
 def media_config(path):
     """Join space preferences and enabled native service bindings for this worker."""
     try:
@@ -61,8 +65,10 @@ def media_config(path):
             raise ConfigError('Configure media providers in providers.json.')
     try:
         entries = registry(
-            Path(path).parent,
+            video_registry(path).parent,
             SOURCES,
+            space=Path(path).parent.name,
+            shared_spaces=('movies', 'series'),
             adapters={'playback': ('playback',), 'anime': ('anime',)},
         )
     except ProviderError as error:

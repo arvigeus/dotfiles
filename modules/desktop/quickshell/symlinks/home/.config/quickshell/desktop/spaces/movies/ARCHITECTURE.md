@@ -213,8 +213,31 @@ large media, sockets and generated OpenSubtitles sessions are not portable input
 
 ## Private configuration and provisioning
 
-Private files are stored alongside their owning Space under the current shell's
-XDG namespace:
+Movies and Series read the same ordered registry at
+`~/.config/quickshell/desktop/spaces/video/providers.json` (0600).
+Region, player, library and UI state remain per Space.
+
+An entry applies to both Spaces by default. For playback, include only the
+routes the provider supports. Each Space skips providers missing its URL.
+For separate bindings, put `"space": "movies"` or `"space": "series"`
+on the entry alongside `id`. Filtering happens before credential resolution
+and ID/name uniqueness checks, so disjoint entries may reuse names and IDs.
+Use separate entries for different anime commands or service credentials.
+
+```json
+{
+    "providers": [
+        {"id": "example", "adapter": "playback", "name": "Example",
+         "settings": {"movie_url": "https://example.org/movie/{tmdbId}",
+                      "series_url": "https://example.org/tv/{tmdbId}/{season}/{episode}"}},
+        {"id": "anime", "space": "series", "adapter": "anime", "name": "Anime",
+         "settings": {"strategy": "web", "url": "https://example.org/anime/{anilistId}/{episode}"}}
+    ]
+}
+```
+
+These examples show playback entries only. Keep the other integrations in
+the same array.
 
 - `media.json` holds the region and optional player argv. A player requires mode 0600.
 - The [registry](../../integrations/ARCHITECTURE.md#space-providers) supplies
@@ -233,15 +256,15 @@ The anime adapter settings can use `strategy: "command"` with a
 The worker starts the command only for a playback request, without a shell.
 `{config_dir}` expands to the directory containing the resolved `providers.json`
 target. The command reads one JSON object with `op: "resolve"`, `malId`,
+`anilistId` (null if unavailable),
 `episode` (defaults to 1 for a film) and `mode`. It returns one JSON object
 with `success: true`, an HTTPS `url`, and optional HTTPS `referer` and
 `subtitle` URLs for mpv. Failures return `success: false` and an `error`
 message. The worker allows up to 40 seconds and stops the command when the
-Space closes. Movies and Series can point to the same command from their
-respective media configurations.
+Space closes. Movies and Series can share a single command entry.
 
 An anime source with `strategy: "web"` opens an HTTPS URL in the browser. Give
-it either a `url` template using `{title}`, `{malId}`, `{episode}` and `{mode}`,
+it either a `url` template using `{title}`, `{malId}`, `{anilistId}`, `{episode}` and `{mode}`,
 or a `command` using the same protocol as stream commands. Web commands also
 receive `title`, `originalTitle` and `aliases`, and only need to return a URL
 on success.

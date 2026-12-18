@@ -24,6 +24,8 @@ class SourceError(Exception):
 def _url(template, values):
     if not isinstance(template, str) or not template:
         raise SourceError('This anime source is incomplete in providers.json.')
+    if '{anilistId}' in template and not values.get('anilistId'):
+        raise SourceError('anilistId is unavailable for this selection.')
     try:
         url = re.sub(
             r'\{([a-zA-Z][a-zA-Z0-9]*)\}',
@@ -183,6 +185,7 @@ def resolve(source, title, episode, mode, *, runner=None, config_path=None):
         raise SourceError('Choose sub or dub audio.')
     values = {
         'malId': mal_id,
+        'anilistId': title.get('anilistId'),
         'episode': episode,
         'mode': mode,
         'title': title.get('title', ''),
@@ -199,6 +202,7 @@ def resolve(source, title, episode, mode, *, runner=None, config_path=None):
         request = {
             'op': 'resolve',
             'malId': int(mal_id),
+            'anilistId': values['anilistId'],
             'episode': episode,
             'mode': mode,
         }

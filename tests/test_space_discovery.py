@@ -132,7 +132,7 @@ class DiscoveryTests(unittest.TestCase):
         from spaces.movies.backend import Backend
 
         backend = Backend(
-            self.root / 'media.json', self.root / 'media', self.root / 'cache'
+            self.root / 'movies/media.json', self.root / 'media', self.root / 'cache'
         )
         raw = {
             'id': 42,

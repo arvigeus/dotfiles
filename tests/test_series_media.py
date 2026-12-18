@@ -22,9 +22,10 @@ class SeriesEpisodeTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.backend = Backend(
-            self.root / 'config/media.json', self.root / 'data', self.root / 'cache'
+            self.root / 'series/media.json', self.root / 'data', self.root / 'cache'
         )
-        path = self.backend.config_path.with_name('providers.json')
+        path = self.backend.config_path.parent.parent / 'video' / 'providers.json'
+        path.parent.mkdir(exist_ok=True)
         path.touch(mode=0o600)
         path.write_text(
             json.dumps(dict(providers=[dict(id='tmdb', env=dict(API_KEY='fixture'))]))
@@ -159,7 +160,8 @@ assert DATA.name == CONFIG_DIR.name == "series"
 assert media.config_path == subtitles.config_path == CONFIG_DIR / "media.json"
 assert torrents.config_path == CONFIG_DIR.parents[1] / "integrations/torrents.json"
 assert torrents.job_tag("fixture") == "series-job-fixture"
-registry=media.config_path.with_name('providers.json')
+registry=media.config_path.parent.parent / 'video' / 'providers.json'
+registry.parent.mkdir(exist_ok=True)
 registry.touch(mode=0o600)
 registry.write_text(json.dumps(dict(providers=[dict(id='fixture',adapter='playback',name='Fixture',settings=dict(series_url='https://example.invalid/{imdbId}/{season}/{episode}'))])))
 show = dict(id="tt101",imdbId="tt101",kind="tv",title="Fixture series",season=2,episode=3)

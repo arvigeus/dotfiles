@@ -2,10 +2,13 @@
 
 Run `system-update`, or use **Update system** in the System drawer. Topgrade updates
 supported installed tools and shows Arch news through paru/yay. Arch package and
-Flatpak upgrades run without confirmation prompts. To review orphan packages,
-configuration changes, or services using replaced files, run
-`package-maintenance` separately. Updates do not start that interactive review. Login/session services are left for logout or
-reboot.
+Flatpak upgrades run without confirmation prompts. After Arch upgrades,
+needrestart offers service restarts
+when it has an interactive terminal. Run `sudo needrestart -r i` to review
+them again or `sudo needrestart -k` to check for a pending kernel reboot.
+
+Run `package-maintenance` separately to review orphan packages and configuration
+changes.
 
 Claude Code and Pi update through the system package manager; their plugins and
 extensions update separately through Topgrade.

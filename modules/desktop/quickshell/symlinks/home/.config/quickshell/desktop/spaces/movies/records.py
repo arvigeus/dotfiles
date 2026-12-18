@@ -194,6 +194,7 @@ def anilist_title(d, kind):
     return dict(
         id=f'mal:{mal_id}',
         malId=mal_id,
+        anilistId=d.get('id'),
         kind=kind,
         title=names.get('english') or names.get('romaji') or names.get('native') or '',
         originalTitle=names.get('native') or names.get('romaji') or '',
@@ -248,6 +249,11 @@ def anime_related(rows, *, anilist_edges=False):
         result.append(
             dict(
                 id=f'mal:{mal_id}',
+                **(
+                    {'anilistId': node['id']}
+                    if anilist_edges and node.get('id')
+                    else {}
+                ),
                 malId=mal_id,
                 title=name or f'Anime {mal_id}',
                 kind=anime_kind(format_name) if format_name else '',

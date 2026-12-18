@@ -71,53 +71,6 @@ class PackageMaintenanceTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn('Could not check', output)
 
-    def test_stale_service_hook_has_no_mutating_checkservices_defaults(self):
-        source = (
-            PACMAN / 'files/etc/pacman.d/hooks/99-report-stale-services.hook'
-        ).read_text()
-        self.assertIn('When = PostTransaction', source)
-        self.assertNotIn('AbortOnFail', source)
-        self.assertIn('Exec = /usr/local/libexec/pacman-report-services', source)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            systemd = root / 'systemd'
-            detect = root / 'detect'
-            detect.write_text('#!/bin/sh\nexit "$CHROOT"\n')
-            detect.chmod(0o755)
-            timeout = root / 'timeout'
-            timeout.write_text(
-                '#!/usr/bin/python3\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n'
-            )
-            timeout.chmod(0o755)
-            source = (
-                PACMAN / 'files/usr/local/libexec/pacman-report-services'
-            ).read_text()
-            source = (
-                source.replace('/run/systemd/system', str(systemd))
-                .replace('/usr/bin/systemd-detect-virt', str(detect))
-                .replace('/usr/bin/timeout', str(timeout))
-            )
-            wrapper = root / 'report'
-            wrapper.write_text(source)
-            for live, chroot in [(False, False), (True, True), (True, False)]:
-                if live:
-                    systemd.mkdir(exist_ok=True)
-                result = subprocess.run(
-                    ['/usr/bin/bash', str(wrapper)],
-                    env=dict(os.environ, CHROOT='0' if chroot else '1'),
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                if live and not chroot:
-                    self.assertEqual(
-                        json.loads(result.stdout),
-                        ['30s', '/usr/bin/checkservices', '-F', '-P', '-L', '-R'],
-                    )
-                else:
-                    self.assertEqual(result.stdout, '')
-
     def run_pacnew(self, graphical, status=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -289,48 +242,7 @@ class InteractiveMaintenanceTests(unittest.TestCase):
                     maintenance.review_orphans()
                 prompt.assert_not_called()
 
-    def test_service_review_only_restarts_selected_reported_non_session_units(self):
-        output = """Services with broken maps files
-'sddm.service'
-'systemd-logind.service'
-'dbus.service'
-'user@1000.service'
-'getty@tty1.service'
-'one.service'
-'two.service'
-'--unsafe.service'
-systemctl restart 'not-a-candidate.service'
-"""
-        with (
-            patch.object(maintenance.Path, 'is_dir', return_value=True),
-            patch.object(maintenance, 'query', return_value=output) as query,
-            patch('builtins.input', side_effect=['9', '2']),
-            patch.object(maintenance, 'run', return_value=0) as run,
-        ):
-            self.assertEqual(maintenance.review_services(), 0)
-            query.assert_called_once_with(
-                ['sudo', '--', '/usr/local/libexec/pacman-report-services'], timeout=60
-            )
-            run.assert_called_once_with(
-                ['sudo', '--', 'systemctl', 'try-restart', '--', 'two.service']
-            )
-
-    def test_service_failures_are_reported_and_other_selected_units_still_run(self):
-        with (
-            patch.object(maintenance.Path, 'is_dir', return_value=True),
-            patch.object(
-                maintenance,
-                'query',
-                return_value="'one.service'\n'one.service'\n'other.service'\n",
-            ),
-            patch('builtins.input', return_value='0'),
-            patch.object(maintenance, 'run', side_effect=[1, 0]) as run,
-        ):
-            self.assertEqual(maintenance.review_services(), 1)
-            self.assertEqual(run.call_count, 2)
-            self.assertIn('Could not restart one.service', self.output.getvalue())
-
-    def test_main_reviews_configs_before_services_and_keeps_failure_status(self):
+    def test_config_review_runs_after_orphan_failure_and_keeps_failure_status(self):
         order = []
         with (
             patch.object(maintenance.os, 'geteuid', return_value=1000),
@@ -343,32 +255,24 @@ systemctl restart 'not-a-candidate.service'
             patch.object(
                 maintenance, 'run', side_effect=lambda argv: order.append(argv[0]) or 0
             ),
-            patch.object(
-                maintenance,
-                'review_services',
-                side_effect=lambda: order.append('services') or 0,
-            ),
         ):
             self.assertEqual(maintenance.main(), 1)
-            self.assertEqual(order, ['orphans', 'pacnew-review', 'services'])
+            self.assertEqual(order, ['orphans', 'pacnew-review'])
 
-    def test_config_failure_prevents_service_restart_review(self):
+    def test_config_failure_returns_failure(self):
         with (
             patch.object(maintenance.os, 'geteuid', return_value=1000),
             patch.object(maintenance.sys.stdin, 'isatty', return_value=True),
             patch.object(maintenance, 'review_orphans', return_value=0),
             patch.object(maintenance, 'run', return_value=1),
-            patch.object(maintenance, 'review_services') as services,
         ):
             self.assertEqual(maintenance.main(), 1)
-            services.assert_not_called()
 
     def test_unattended_runs_report_without_sudo_or_mutations(self):
         with (
             patch.object(maintenance.os, 'geteuid', return_value=1000),
             patch.object(maintenance.sys.stdin, 'isatty', return_value=False),
             patch.object(maintenance, 'run', return_value=0) as run,
-            patch.object(maintenance, 'review_services') as services,
             patch.object(maintenance, 'review_orphans') as orphans,
         ):
             self.assertEqual(maintenance.main(), 0)
@@ -376,7 +280,6 @@ systemctl restart 'not-a-candidate.service'
                 [entry.args[0] for entry in run.call_args_list],
                 [['/usr/local/libexec/pacman-report-orphans'], ['pacnew-review']],
             )
-            services.assert_not_called()
             orphans.assert_not_called()
 
 

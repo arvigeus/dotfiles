@@ -5,9 +5,11 @@ provider playback, local files, subtitles and qBittorrent search/import.
 My Library filters use saved title metadata.
 Movie details show expected upcoming release dates when known.
 
-Configure `~/.config/quickshell/desktop/spaces/movies/providers.json` (mode 0600)
+Configure `~/.config/quickshell/desktop/spaces/video/providers.json` (mode 0600)
 for TMDB discovery, optional OMDb search, playback and subtitles.
-Movies and Series can reference the same [credentials](../../integrations/ARCHITECTURE.md#space-providers).
+Movies and Series share this file. Give a playback provider `movie_url`,
+`series_url` or both. See [provider configuration](../movies/ARCHITECTURE.md#private-configuration-and-provisioning)
+for Space-specific entries.
 Keep region and player preferences in [media.json](media.example.json).
 Player/browser windows run independently.
 In the poster rail or grid, **Enter / controller A** starts the selected movie

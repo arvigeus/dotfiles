@@ -1745,18 +1745,8 @@
                 "mode": "0644"
             },
             {
-                "source": "modules/system/package/pacman/files/etc/pacman.d/hooks/99-report-stale-services.hook",
-                "target": "/etc/pacman.d/hooks/99-report-stale-services.hook",
-                "mode": "0644"
-            },
-            {
                 "source": "modules/system/package/pacman/files/usr/local/libexec/pacman-report-orphans",
                 "target": "/usr/local/libexec/pacman-report-orphans",
-                "mode": "0755"
-            },
-            {
-                "source": "modules/system/package/pacman/files/usr/local/libexec/pacman-report-services",
-                "target": "/usr/local/libexec/pacman-report-services",
                 "mode": "0755"
             },
             {
@@ -4404,7 +4394,7 @@
         "flatpak",
         "pyalpm",
         "pacman-contrib",
-        "archlinux-contrib",
+        "chaotic-aur/needrestart",
         "arch-wiki-lite",
         "chaotic-keyring",
         "chaotic-mirrorlist",

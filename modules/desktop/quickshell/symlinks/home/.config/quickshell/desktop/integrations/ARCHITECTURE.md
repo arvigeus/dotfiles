@@ -13,7 +13,9 @@ Do not put real credentials in public module assets.
 
 ## Space providers
 
-Each Space reads `desktop/spaces/<space>/providers.json`. An absent file enables
+Most Spaces read `desktop/spaces/<space>/providers.json`. Movies and Series
+share [`desktop/spaces/video/providers.json`](../spaces/movies/ARCHITECTURE.md#private-configuration-and-provisioning).
+An absent file enables
 the Space's built-ins. A broken registry link is a configuration error. Duplicate
 JSON fields are rejected in registries, manifests and shared credentials.
 An explicit list replaces the defaults, including when empty. Order is preference order. The space decides when to combine results,

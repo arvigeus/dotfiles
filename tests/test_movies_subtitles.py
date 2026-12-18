@@ -72,7 +72,7 @@ class SubtitleTests(unittest.TestCase):
         self.library = LocalLibrary(self.data)
         self.client = FakeOpenSubtitles()
         self.backend = SubtitleBackend(
-            self.root / 'config/media.json', self.data, self.client
+            self.root / 'movies/media.json', self.data, self.client
         )
         self.title = {
             'kind': 'movie',

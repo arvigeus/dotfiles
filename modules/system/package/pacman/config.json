@@ -2,7 +2,7 @@
     "packages": [
         "pyalpm",
         "pacman-contrib",
-        "archlinux-contrib",
+        "chaotic-aur/needrestart",
         "arch-wiki-lite"
     ],
     "extra": {

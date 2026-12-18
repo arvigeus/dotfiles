@@ -43,7 +43,7 @@ from spaces.movies.records import (
     tmdb_trailers,
 )
 
-from spaces.movies.paths import DATA, ROOT, ConfigError, media_config
+from spaces.movies.paths import DATA, ROOT, ConfigError, media_config, video_registry
 from integrations.command import CommandRunner
 
 TMDB = 'https://api.themoviedb.org/3'
@@ -56,7 +56,7 @@ MAL_FIELDS = (
     'num_scoring_users,nsfw,media_type,status,genres,num_episodes,average_episode_duration,studios'
 )
 MAL_DETAIL_FIELDS = MAL_FIELDS + ',start_season,source,rating,background'
-ANILIST_FIELDS = """idMal title { romaji english native } synonyms format status
+ANILIST_FIELDS = """id idMal title { romaji english native } synonyms format status
     description(asHtml:false) startDate { year } coverImage { extraLarge large }
     bannerImage genres episodes duration nextAiringEpisode { episode }
     studios(isMain:true) { nodes { name } } trailer { id site }"""
@@ -91,11 +91,11 @@ ANILIST_DETAILS = (
 ANILIST_COLLECTIONS = """query ($malId:Int!) {
     Media(idMal:$malId, type:ANIME) {
       relations { edges { relationType node {
-        idMal format title { english romaji native } coverImage { large } startDate { year }
+        id idMal format title { english romaji native } coverImage { large } startDate { year }
       } } }
       recommendations(sort:RATING_DESC, perPage:10) { nodes {
         mediaRecommendation {
-          idMal format title { english romaji native } coverImage { large } startDate { year }
+          id idMal format title { english romaji native } coverImage { large } startDate { year }
         }
       } }
     }
@@ -235,6 +235,7 @@ def template_url(template, title, season=None, episode=None):
     for key, value in dict(
         imdbId=title.get('imdbId'),
         tmdbId=title.get('tmdbId'),
+        anilistId=title.get('anilistId'),
         season=season,
         episode=episode,
     ).items():
@@ -817,6 +818,7 @@ class Backend:
                 result.update(enriched)
             else:
                 for field in (
+                    'anilistId',
                     'backdrop',
                     'trailers',
                     'episodesCount',
@@ -1657,6 +1659,19 @@ class Backend:
             )
         return p
 
+    def anilist_id(self, mal_id):
+        key = f'anilist-id:{mal_id}'
+        cached = self.get(key, 86400)
+        if cached:
+            return cached
+        media = anilist(
+            'query ($malId:Int!) { Media(idMal:$malId, type:ANIME) { id } }',
+            {'malId': mal_id},
+        ).get('Media')
+        if media and media.get('id'):
+            return self.put(key, media['id'])
+        return None
+
     def play(self, r):
         t = r['title']
         if str(t['id']).startswith('mal:'):
@@ -1665,6 +1680,19 @@ class Backend:
             if not isinstance(index, int) or index < 0 or index >= len(sources):
                 raise MediaError('Choose an available anime source in providers.json.')
             source = sources[index]
+            uses_command = 'command' in source
+            needs_id = uses_command or any(
+                '{anilistId}' in value
+                for key, value in source.items()
+                if (key == 'url' or key.endswith('_url')) and isinstance(value, str)
+            )
+            if needs_id and not t.get('anilistId') and str(t.get('malId')).isdigit():
+                try:
+                    t = t | {'anilistId': self.anilist_id(int(t['malId']))}
+                except MediaError:
+                    # Commands can still resolve a title by MAL ID alone.
+                    if not uses_command:
+                        raise
             web = source['strategy'] == 'web'
             player = None if web else self.player(mpv=True)
             try:
@@ -1674,7 +1702,7 @@ class Backend:
                     r.get('episode') or 1,
                     source.get('audio_mode', 'sub'),
                     runner=self.anime_commands,
-                    config_path=self.config_path.with_name('providers.json'),
+                    config_path=video_registry(self.config_path),
                 )
             except anime_sources.SourceError as error:
                 raise MediaError(str(error)) from None
