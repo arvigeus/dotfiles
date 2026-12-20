@@ -55,3 +55,6 @@ Music never evicts cached songs or propagates filesystem deletions. Server error
 keep local edits; overwritten server versions are retained in `Music-history`.
 Playback and transfers continue while hidden; closing the Space stops owned work.
 See [ARCHITECTURE.md](ARCHITECTURE.md) for configuration and implementation details.
+
+Paste a YouTube Music album or playlist link into Browse search and press Enter.
+Open a playlist and choose **Use as homepage** to replace New releases.

@@ -23,3 +23,5 @@ See [architecture](ARCHITECTURE.md) for providers, matching and storage.
 
 Use **Public scans** to find readable Archive copies. **Search web** sends the
 typed query to a chosen link. **Web links** on a work can use its ISBN instead.
+Search also accepts Open Library work and edition links, Goodreads books and
+WorldCat records. Matching depends on Open Library's identifiers.

@@ -42,3 +42,15 @@ class RetroTests(unittest.TestCase):
             with patch.object(db, '_spawn_detached') as launch:
                 db.handle(dict(op='retro_play', gameId=gid))
                 self.assertIn(launch.call_args.args[0][-1], files)
+
+    def test_web_bookmark_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = GamesBackend(Path(tmp) / 'games.json', Path(tmp) / 'data')
+            row = db.handle(
+                dict(op='web_save', title='Web', url='https://example.org/game')
+            )
+            self.assertEqual(
+                db.handle(dict(op='web_games', query='we'))['items'][0]['id'], row['id']
+            )
+            db.handle(dict(op='web_remove', gameId=row['id']))
+            self.assertFalse(db.handle(dict(op='web_games'))['items'])

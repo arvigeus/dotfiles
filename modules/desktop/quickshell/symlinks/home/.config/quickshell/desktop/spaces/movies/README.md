@@ -40,3 +40,7 @@ See [architecture](ARCHITECTURE.md) for configuration and storage details.
 
 Anime cast and crew open in Spaces. Select a credit to follow it across Movies
 and Series, or use **AniList** to open the source profile.
+
+Paste IMDb, TMDB, TVmaze or MyAnimeList title links in Movies or Series
+search. Cinemeta and TVmaze provide basic discovery without keys. TMDB links
+require a TMDB key.

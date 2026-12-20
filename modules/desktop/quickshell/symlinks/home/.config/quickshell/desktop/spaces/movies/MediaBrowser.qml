@@ -558,6 +558,13 @@ FocusScope {
                 error = failure;
                 return;
             }
+            if (result.linked) {
+                const t = result.linked;
+                if (t.kind === kind) openTitle(t);
+                else if (active && !host?.openModule(t.kind === "movie" ? "movies" : "series",{title:t}))
+                    error = "The matching Space is unavailable.";
+                return;
+            }
             updateCatalogue(result.items, append);
             nextPage = result.next && result.next !== requestedPage ? result.next : "";
             pagination.restart();

@@ -18,7 +18,7 @@ Item {
     readonly property int toolbarHeight: 46
     readonly property var initialFocus: searchOpen ? search : gridMode ? grid : rail
     readonly property Item catalogueFocus: gridMode ? grid : rail
-    readonly property list<Item> navigationTabs: [libraryTab, browseTab, retroTab, favoritesTab]
+    readonly property list<Item> navigationTabs: [libraryTab, browseTab, retroTab, webTab, favoritesTab]
     property var titles: []
     property var allTitles: []
     property bool hideNsfw: true
@@ -49,6 +49,7 @@ Item {
     property string region: ""
     property string language: ""
     property bool installedOnly: false
+    readonly property bool webGame: selected.catalogProvider === "web"
     readonly property bool retroGame: selected.catalogProvider === "retro"
     property string libraryFilter: "all"
     property bool gridMode: false
@@ -56,7 +57,7 @@ Item {
     property bool filtersOpen: false
     property string tab: "overview"
     readonly property bool libraryGame: !!selected.libraryEntry || (selected.ownedBy || []).length > 0 || (selected.installedBy || []).length > 0
-    readonly property bool canFind: !retroGame && mode !== "library" && !libraryGame
+    readonly property bool canFind: !webGame && !retroGame && mode !== "library" && !libraryGame
     property string preferredStore: ""
     property var settingsState: ({
             defaults: {
@@ -402,7 +403,7 @@ Item {
     }
     function showMode(value) {
         mode = value;
-        filtersOpen = mode === "retro";
+        filtersOpen = mode === "retro" || mode === "web";
         tab = "overview";
         browse(false);
     }
@@ -417,7 +418,7 @@ Item {
             nextOffset = 0;
             contentQueue = [];
         }
-        service.request(mode === "retro" ? "retro" : mode === "library" ? "library_games" : "browse", {
+        service.request(mode === "web" ? "web_games" : mode === "retro" ? "retro" : mode === "library" ? "library_games" : "browse", {
             system: systemId, region: region, language: language, installed: installedOnly,
             query: search.text,
             offset: offset,
@@ -543,6 +544,10 @@ Item {
     function hydrateSelection(refresh) {
         if (!active || !selected.id)
             return;
+        if (webGame) {
+            detailLoading = false;
+            return;
+        }
         if (retroGame) {
             const request = ++hydrationGeneration;
             service.request("retro_details",{gameId:selected.id}, (result,failure) => {
@@ -650,7 +655,16 @@ Item {
                 browse(false);
         });
     }
+    function bookmark(remove) {
+        service.request(remove ? "web_remove" : "web_save", {title:webTitle.text,url:webUrl.text.trim(),gameId:selected.id}, (result,failure) => {
+            if (failure) { error = failure; return; }
+            webTitle.clear();
+            webUrl.clear();
+            browse(false);
+        });
+    }
     function playRetro() {
+        if (webGame) { openUrl(selected.webUrl); return; }
         if (!retroGame || actionBusy) return;
         if (!retroInfo.installed) {
             if (retroInfo.links?.length) openUrl(retroInfo.links[0].url);
@@ -664,7 +678,7 @@ Item {
         });
     }
     function refreshLibraries() {
-        if (mode === "retro") {
+        if (mode === "retro" || mode === "web") {
             if (!loading) browse(false,true);
             return;
         }
@@ -1062,6 +1076,13 @@ Item {
             onClicked: root.showMode("retro")
         }
         MovieTab {
+            id: webTab
+            text: "Web"
+            iconName: "globe"
+            highlighted: root.mode === "web"
+            onClicked: root.showMode("web")
+        }
+        MovieTab {
             id: favoritesTab
             objectName: "favoritesTab"
             text: "Favorites"
@@ -1096,6 +1117,13 @@ Item {
             Row {
                 id: filterFields
                 spacing: 8
+                Row {
+                    visible: root.mode === "web"
+                    spacing: 6
+                    MovieInput { id: webTitle; width: 144; placeholderText: "Game name" }
+                    MovieInput { id: webUrl; width: 220; placeholderText: "https://…"; onAccepted: root.bookmark(false) }
+                    MovieButton { text: "Save"; onClicked: root.bookmark(false) }
+                }
                 Row {
                     visible: root.mode === "retro"
                     spacing: 6
@@ -1140,7 +1168,7 @@ Item {
                 }
                 MovieButton {
                     id: nsfwFilter
-                    visible: root.mode !== "retro"
+                    visible: root.mode !== "retro" && root.mode !== "web"
                     objectName: "gameContentFilter"
                     text: "NSFW"
                     iconName: root.hideNsfw ? "eye-off" : "eye"
@@ -1351,7 +1379,7 @@ Item {
             spacing: 30
             GridView {
                 id: grid
-                Keys.onReturnPressed: event => { event.accepted = root.retroGame; if (event.accepted) root.playRetro(); }
+                Keys.onReturnPressed: event => { event.accepted = root.retroGame || root.webGame; if (event.accepted) root.playRetro(); }
                 objectName: "gamesGrid"
                 visible: root.gridMode && root.titles.length > 0
                 Layout.fillWidth: true
@@ -1528,10 +1556,15 @@ Item {
                     Layout.fillWidth: true
                     spacing: 8
                     MovieButton {
-                        visible: root.retroGame && !!root.retroInfo.installed
+                        visible: root.webGame || root.retroGame && !!root.retroInfo.installed
                         text: "Play"
                         enabled: !root.actionBusy
                         onClicked: root.playRetro()
+                    }
+                    MovieButton {
+                        visible: root.webGame && root.mode === "web"
+                        text: "Remove bookmark"
+                        onClicked: root.bookmark(true)
                     }
                     SplitButton {
                         visible: root.retroGame && (root.retroInfo.links || []).length > 0
@@ -1884,7 +1917,7 @@ Item {
         }
         ListView {
             id: rail
-            Keys.onReturnPressed: event => { event.accepted = root.retroGame; if (event.accepted) root.playRetro(); }
+            Keys.onReturnPressed: event => { event.accepted = root.retroGame || root.webGame; if (event.accepted) root.playRetro(); }
             objectName: "gamesRail"
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(300, root.height * 0.34)

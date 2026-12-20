@@ -46,6 +46,120 @@ from spaces.movies.records import (
 from spaces.movies.paths import DATA, ROOT, ConfigError, media_config, video_registry
 from integrations.command import CommandRunner
 
+CINEMETA = 'https://v3-cinemeta.strem.io'
+TVMAZE = 'https://api.tvmaze.com'
+
+
+def public_title(d, maze=False, kind='movie'):
+    imdb = (
+        (d.get('externals') or {}).get('imdb')
+        if maze
+        else d.get('imdb_id') or d.get('id')
+    )
+    if not re.fullmatch(r'tt[0-9]+', str(imdb)):
+        imdb = ''
+    if not imdb and not maze:
+        raise MediaError('Missing IMDb identifier.')
+    date = d.get('premiered') if maze else d.get('releaseInfo')
+    rating = (d.get('rating') or {}).get('average') if maze else d.get('imdbRating')
+    return dict(
+        id=imdb or f'tvmaze:{d["id"]}',
+        imdbId=imdb,
+        mazeId=d.get('id') if maze else None,
+        kind='tv' if maze else kind,
+        title=d.get('name') or '',
+        year=str(date or '')[:4] if str(date or '')[:4].isdigit() else '',
+        poster=(d.get('image') or {}).get('medium') if maze else d.get('poster'),
+        backdrop=d.get('background') or '',
+        genres=d.get('genres') or [],
+        plot=html.unescape(
+            re.sub('<[^>]*>', '', d.get('summary') or d.get('description') or '')
+        ),
+        rating=float(rating)
+        if re.fullmatch(r'[0-9]+(?:[.][0-9]+)?', str(rating))
+        else None,
+    )
+
+
+def browse_public(kind, q, f, token, cache=None):
+    page = int(token.split(':')[1]) if token else 0
+    if kind == 'movie':
+        params = (
+            {'search': q}
+            if q
+            else {
+                k: v for k, v in [('genre', f.get('genre')), ('skip', 50 * page)] if v
+            }
+        )
+        extra = (
+            '/' + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+            if params
+            else ''
+        )
+        data = (
+            http(CINEMETA + '/catalog/movie/top' + extra + '.json').get('metas') or []
+        )
+        rows = [
+            public_title(d)
+            for d in data
+            if re.fullmatch(r'tt[0-9]+', str(d.get('imdb_id') or d.get('id')))
+        ]
+    else:
+        if q:
+            data = [d['show'] for d in http(TVMAZE + '/search/shows', dict(q=q))]
+        else:
+            batch, offset = divmod(page, 10)
+            key = f'tvmaze:index:{batch}'
+            shows = cache.get(key, 900) if cache else None
+            if shows is None:
+                shows = http(TVMAZE + '/shows', dict(page=batch))
+                if cache:
+                    cache.put(key, shows)
+            data = shows[offset * 25 : (offset + 1) * 25]
+            following = page + 1 if len(shows) > (offset + 1) * 25 else (batch + 1) * 10
+            return [
+                public_title(d, True) for d in data
+            ], f'public:{following}' if data else ''
+        rows = [public_title(d, True) for d in data]
+    return rows, f'public:{page + 1}' if data and not q else ''
+
+
+def public_episodes(t, season):
+    if t.get('mazeId'):
+        data = http(f'{TVMAZE}/shows/{int(t["mazeId"])}/episodes')
+    elif re.fullmatch(r'tt[0-9]+', t.get('imdbId') or ''):
+        data = (
+            http(f'{CINEMETA}/meta/series/{t["imdbId"]}.json').get('meta') or {}
+        ).get('videos') or []
+    else:
+        raise MediaError('No public episode identifier.')
+    if season is None:
+        return dict(
+            seasons=[
+                str(n)
+                for n in sorted(
+                    {e['season'] for e in data if isinstance(e.get('season'), int)}
+                )
+            ]
+        )
+    return dict(
+        items=[
+            dict(
+                season=str(season),
+                number=e.get('number') or e.get('episode'),
+                title=e.get('name') or e.get('title') or '',
+                plot=re.sub('<[^>]*>', '', e.get('summary') or e.get('overview') or ''),
+                date=(e.get('airdate') or e.get('released') or '')[:10],
+                image=(e.get('image') or {}).get('medium') or e.get('thumbnail') or '',
+            )
+            for e in data
+            if str(e.get('season')) == str(season)
+            and (e.get('number') or e.get('episode'))
+        ],
+        next='',
+    )
+
+
 TMDB = 'https://api.themoviedb.org/3'
 OMDB = 'https://www.omdbapi.com/'
 MAL = 'https://api.myanimelist.net/v2'
@@ -577,6 +691,8 @@ class Backend:
     def identity(self, t):
         if t.get('tmdbId'):
             return t
+        if not t.get('imdbId'):
+            raise MediaError('Missing IMDb identifier.')
         data = self.tmdb('find/' + t['imdbId'], external_source='imdb_id')
         rows = data.get('tv_results' if t['kind'] == 'tv' else 'movie_results', [])
         if not rows:
@@ -592,12 +708,63 @@ class Backend:
             )
         return 'browse:' + json.dumps(fields, sort_keys=True)
 
+    def pasted_title(self, q, kind):
+        address = urllib.parse.urlsplit(q)
+        host = (address.hostname or '').removeprefix('www.')
+        parts = address.path.strip('/').split('/')
+        if len(parts) < 2:
+            return None
+        section, value = parts[:2]
+        if (
+            host == 'imdb.com'
+            and section == 'title'
+            and re.fullmatch(r'tt[0-9]+', value)
+        ):
+            if self.config().get('tmdb_key'):
+                try:
+                    found = self.tmdb('find/' + value, external_source='imdb_id')
+                    for k in ('movie', 'tv'):
+                        if found.get(k + '_results'):
+                            return tmdb_title(found[k + '_results'][0], k) | dict(
+                                id=value, imdbId=value
+                            )
+                except MediaError:
+                    pass
+            for k in (kind, 'tv' if kind == 'movie' else 'movie'):
+                try:
+                    media = 'movie' if k == 'movie' else 'series'
+                    meta = http(f'{CINEMETA}/meta/{media}/{value}.json').get('meta')
+                    if meta:
+                        return public_title(meta, kind=k)
+                except MediaError:
+                    pass
+            raise MediaError('IMDb title unavailable.')
+        value = value.split('-')[0]
+        if not re.fullmatch('[0-9]+', value):
+            return None
+        if host == 'themoviedb.org' and section in ('movie', 'tv'):
+            return tmdb_title(self.tmdb(section + '/' + value), section)
+        if host == 'myanimelist.net' and section == 'anime':
+            return self.anime_entry(dict(malId=value))
+        if host == 'tvmaze.com' and section == 'shows':
+            return public_title(http(TVMAZE + '/shows/' + value), True)
+        return None
+
     def browse(self, r):
         kind = r.get('kind', 'movie')
         q = r.get('query', '').strip()
         f = r.get('filters', {})
         token = r.get('page', '')
         anime = f.get('genre') == 'Anime'
+        if (
+            q.startswith(('https://', 'http://'))
+            and not token
+            and not r.get('favorites')
+        ):
+            linked = self.pasted_title(q, kind)
+            if not linked:
+                raise MediaError('Unsupported catalogue address.')
+            return dict(linked=self.save_title(linked), items=[], next='')
         if r.get('favorites'):
             with self.db() as db:
                 rows = db.execute('SELECT id,value FROM personal').fetchall()
@@ -631,9 +798,15 @@ class Backend:
             candidates.insert(0, ('malapi', self.browse_anime_official))
         if q and not anime:
             candidates.append(('omdb', self.browse_omdb))
+        if not anime:
+            candidates.append(
+                ('public', lambda *args: browse_public(*args, cache=self))
+            )
         current = (
             str(token).split(':')[0]
-            if str(token).startswith(('tmdb:', 'omdb:', 'anilist:', 'malapi:'))
+            if str(token).startswith(
+                ('tmdb:', 'omdb:', 'anilist:', 'malapi:', 'public:')
+            )
             else ''
         )
         if current:
@@ -641,7 +814,7 @@ class Backend:
                 candidate for candidate in candidates if candidate[0] == current
             ]
         for name, provider in candidates:
-            if name not in ('anilist', 'malapi') and not self.config().get(
+            if name not in ('anilist', 'malapi', 'public') and not self.config().get(
                 name + '_key'
             ):
                 continue
@@ -664,7 +837,7 @@ class Backend:
                 and not self.config().get('tmdb_key')
             ):
                 raise MediaError(
-                    'OMDb supports title search, but discovery requires a TMDB key. Search for a title or configure tmdb in providers.json.'
+                    'Public discovery is unavailable. Search with OMDb or configure TMDB.'
                 )
             raise MediaError('No catalogue provider is available. ' + ' '.join(errors))
         items = [t for t in items if t['kind'] == kind]
@@ -684,7 +857,7 @@ class Backend:
                     for c in t.get('countries', [])
                 ]
             ]
-        if q and not anime:
+        if (q or name == 'public') and not anime:
             items = [
                 t
                 for t in items
@@ -1237,6 +1410,13 @@ class Backend:
                         result['releaseDates'] = {}
             except MediaError as error:
                 errors.append(str(error))
+        if result is None and t.get('mazeId'):
+            result = t
+        if result is None and re.fullmatch('tt[0-9]+', t.get('imdbId') or ''):
+            media = 'movie' if t['kind'] == 'movie' else 'series'
+            meta = http(f'{CINEMETA}/meta/{media}/{t["imdbId"]}.json').get('meta')
+            if meta:
+                result = public_title(meta, kind=t['kind'])
         if result is None:
             raise MediaError(
                 'No title details found in configured providers. ' + ' '.join(errors)
@@ -1415,7 +1595,7 @@ class Backend:
             )
         except MediaError:
             if not self.config().get('omdb_key') or not t.get('imdbId'):
-                raise
+                return self.put(key, public_episodes(t, season))
             d = self.omdb(
                 i=t['imdbId'], **({'Season': season} if season is not None else {})
             )

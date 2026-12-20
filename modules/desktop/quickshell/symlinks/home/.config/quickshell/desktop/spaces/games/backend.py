@@ -3125,6 +3125,42 @@ class GamesBackend:
 
     def handle(self, request):
         op = request.get('op')
+        if op in ('web_games', 'web_save', 'web_remove'):
+            from integrations.command import safe_url
+
+            if op == 'web_save':
+                url = safe_url(request.get('url'))
+                title = str(request.get('title') or '').strip()
+                if not url.startswith('https://') or not title or len(title) > 180:
+                    raise GamesError('Enter a game name and an HTTPS address.')
+                return self._save_game(
+                    url,
+                    dict(
+                        catalogProvider='web',
+                        catalogProviderId=hashlib.sha256(url.encode()).hexdigest(),
+                        title=title,
+                        webUrl=url,
+                        summary=urllib.parse.urlsplit(url).hostname,
+                    ),
+                    merge=False,
+                )
+            with self._db() as db:
+                if op == 'web_remove':
+                    gid = request.get('gameId')
+                    stored = self._game_by_id(gid, db)
+                    if not stored or stored[1].get('catalogProvider') != 'web':
+                        raise GamesError('Select a saved web game.')
+                    db.execute('DELETE FROM favorites WHERE game_id=?', (gid,))
+                    db.execute('DELETE FROM games WHERE id=?', (gid,))
+                    return {}
+                items = []
+                for payload, favorite in db.execute(
+                    """SELECT payload, favorites.game_id FROM games LEFT JOIN favorites ON games.id=favorites.game_id WHERE json_extract(payload,'$.catalogProvider')='web' ORDER BY updated DESC"""
+                ):
+                    game = json.loads(payload)
+                    if request.get('query', '').casefold() in game['title'].casefold():
+                        items.append(game | dict(favorite=bool(favorite)))
+                return dict(items=items)
         if op in ('retro', 'retro_details', 'retro_play'):
             from spaces.games import retro
 

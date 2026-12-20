@@ -645,7 +645,29 @@ class BooksBackend:
         clauses = []
         if filters.get('scans'):
             clauses.append('ebook_access:public')
-        if query:
+        if query.startswith(('http://', 'https://')):
+            url = urllib.parse.urlsplit(query)
+            host = (url.hostname or '').removeprefix('www.')
+            path = url.path
+            if host == 'openlibrary.org' and (
+                m := re.match(r'/works/(OL[0-9]+W)\b', path)
+            ):
+                clauses.append('key:/works/' + m[1])
+            elif host == 'openlibrary.org' and (
+                m := re.match(r'/books/(OL[0-9]+M)\b', path)
+            ):
+                clauses.append('edition_key:' + m[1])
+            elif host == 'goodreads.com' and (
+                m := re.match(r'/book/show/([0-9]+)', path)
+            ):
+                clauses.append('id_goodreads:' + m[1])
+            elif host in ('worldcat.org', 'search.worldcat.org') and (
+                m := re.search(r'/([0-9]+)/?$', path)
+            ):
+                clauses.append('oclc:' + m[1])
+            else:
+                raise BooksError('Unsupported book address.')
+        elif query:
             clauses.append(f'({escape_search_term(query)})')
         else:
             clauses.append('*:*')
@@ -752,7 +774,17 @@ class BooksBackend:
     def details(self, request):
         selected = request.get('book') or {}
         identifier = selected_work_id(request)
-        key = 'work:' + identifier
+        # Edition choices belong to the current language-filtered selection.
+        key = (
+            'work:'
+            + identifier
+            + ':'
+            + str(selected.get('linkIsbn') or '')
+            + ':'
+            + str(selected.get('scanId') or '')
+            if selected.get('linkIsbn') or selected.get('scanId')
+            else 'work:' + identifier
+        )
         cached = self.get_cache(key, DETAIL_TTL)
         if cached and not request.get('refresh'):
             return merge_book(normalize_work(selected) or {}, cached)

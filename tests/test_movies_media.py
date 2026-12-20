@@ -1773,7 +1773,7 @@ class MediaTests(unittest.TestCase):
     def test_omdb_discovery_explains_search_instead_of_fake_results(self):
         self.configure({'omdb_key': 'test'})
         with patch.object(m, 'http', side_effect=m.MediaError('offline')):
-            with self.assertRaisesRegex(m.MediaError, 'discovery requires a TMDB key'):
+            with self.assertRaisesRegex(m.MediaError, 'Public discovery is unavailable'):
                 self.backend.browse({'kind': 'movie'})
 
     def test_omdb_rejections_do_not_echo_upstream_secrets(self):
@@ -2097,3 +2097,17 @@ class StaffTests(unittest.TestCase):
         self.assertEqual(profile['nextPage'], 2)
         self.assertEqual(profile['credits'][0]['characters'], ['Hero'])
         self.assertEqual(profile['credits'][0]['roles'], ['Voice', 'Director'])
+
+    def test_public_catalogues(self):
+        with patch.object(
+            m, 'http', return_value=dict(metas=[dict(id='tt123', name='Title')])
+        ):
+            rows, token = m.browse_public('movie', '', {}, '')
+            self.assertEqual(rows[0]['imdbId'], 'tt123')
+            self.assertEqual(token, 'public:1')
+        with patch.object(
+            m, 'http', return_value=[dict(season=2, number=4, name='Episode')]
+        ):
+            self.assertEqual(
+                m.public_episodes(dict(mazeId=10), '2')['items'][0]['number'], 4
+            )

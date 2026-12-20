@@ -80,3 +80,6 @@ copy or opens the first compatible web link. Supply your own games and firmware.
 
 Override the folder with `rom_root` in `games.json`. See
 [retro settings](ARCHITECTURE.md#retro) for emulator overrides.
+
+**Web** saves HTTPS bookmarks. Give the game a name and address in Filters.
+Saved games can also appear in Favorites.

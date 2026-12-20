@@ -1,4 +1,5 @@
 import QtQuick
+import QtCore
 import Quickshell
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -35,6 +36,20 @@ Item {
     property int radioRequest: 0
     property bool startingRadio: false
     property bool catalogueQueryPending: false
+    Settings {
+        id: discovery
+        location: "file://" + (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/quickshell/desktop/spaces/music/music-ui.ini"
+        property string playlistId: ""
+        property string playlistTitle: ""
+    }
+    function setHomepage(item) {
+        discovery.playlistId = item?.id || "";
+        discovery.playlistTitle = item?.title || "";
+        releaseRows = [];
+        releasesUpdated = 0;
+        if (catalogueRoot) browse(false,true);
+        else history = history.map(view => view.entity ? view : Object.assign({},view,{needsBrowse:true,query:""}));
+    }
     property string catalogueFilter: ""
     readonly property string catalogueName: selectedCatalogue?.name || "YouTube Music"
     readonly property var catalogueFilters: selectedCatalogue?.filters || []
@@ -532,13 +547,23 @@ Item {
             // onTextChanged can run before the newReleases binding updates.
             const query = search.text.trim();
             catalogueQueryPending = false;
+            if (catalogueId === "youtube" && query.startsWith("https://")) {
+                const match = query.match(/^https:\/\/(?:music\.|www\.)?youtube\.com\/(?:browse\/([A-Za-z0-9_-]+)|(?:playlist|watch)\?(?:[^#]*&)?list=([A-Za-z0-9_-]+))(?:[/?&#]|$)/);
+                if (!match) { error = "Paste a YouTube Music album or playlist link."; return; }
+                const type = match[2] ? "playlist" : match[1].startsWith("UC") ? "artist" : "album";
+                const id = match[2] || match[1];
+                select({source:"catalogue:youtube", kind:type, id:type+":"+id, title:id, name:id});
+                return;
+            }
+            const homepage = catalogueId === "youtube" && !query && discovery.playlistId;
             if (!query && releaseRows.length) {
                 updateRows(releaseRows, false);
                 if (!refresh && Date.now() - releasesUpdated < 15 * 60 * 1000)
                     return;
             }
             loading = true;
-            service.request(query ? "catalogue-search" : "catalogue-releases", {
+            service.request(homepage ? "catalogue-entity" : query ? "catalogue-search" : "catalogue-releases", {
+                itemId: homepage || "",
                 providerId: catalogueId,
                 filter: catalogueFilter,
                 query: query,
@@ -551,9 +576,10 @@ Item {
                     error = catalogueName + ": " + failure;
                     return;
                 }
+                if (homepage) result = {items: result.songs || [],cursor:"",hasMore:false};
                 if (!query) {
                     if (!result.items.length) {
-                        error = "No new releases available. Try again later.";
+                        error = homepage ? "This playlist is empty." : "No new releases available. Try again later.";
                         return;
                     }
                     releaseRows = result.items;
@@ -1430,7 +1456,7 @@ Item {
                 active: root.active
                 spinnerName: "musicLoadingIndicator"
                 jobs: service.jobs.concat(cacheService.jobs)
-                tasks: [task(root.loadingFormats, "formats", "Loading audio formats…"), task(root.startingRadio, "radio", "Starting radio…"), task(root.loading, "browse", root.newReleases ? "Loading new releases…" : root.catalogueRoot ? "Searching " + root.catalogueName + "…" : "Loading music…"), task(root.section === "library" && !!root.libraryIndexMessage, "index", root.libraryIndexMessage), task(root.genresLoading, "genres", "Loading genres…"), task(service.startingJobs + cacheService.startingJobs > 0, "queue", "Queuing operation…"), task(info.lookingUp, "lyrics", "Finding lyrics…"), task(info.reading, "song", "Loading song details…"), task(playback.preparing, "player", playback.playMessage || "Opening player…")]
+                tasks: [task(root.loadingFormats, "formats", "Loading audio formats…"), task(root.startingRadio, "radio", "Starting radio…"), task(root.loading, "browse", root.newReleases ? "Loading music…" : root.catalogueRoot ? "Searching " + root.catalogueName + "…" : "Loading music…"), task(root.section === "library" && !!root.libraryIndexMessage, "index", root.libraryIndexMessage), task(root.genresLoading, "genres", "Loading genres…"), task(service.startingJobs + cacheService.startingJobs > 0, "queue", "Queuing operation…"), task(info.lookingUp, "lyrics", "Finding lyrics…"), task(info.reading, "song", "Loading song details…"), task(playback.preparing, "player", playback.playMessage || "Opening player…")]
             }
         }
         MovieIconButton {
@@ -1526,9 +1552,14 @@ Item {
         MovieText {
             objectName: "musicNewReleases"
             visible: root.newReleases && !!root.catalogueId
-            text: "New releases"
+            text: root.catalogueId === "youtube" && discovery.playlistId ? discovery.playlistTitle : "New releases"
             font.bold: true
             font.pixelSize: MovieStyle.fontSize * 1.4
+        }
+        MovieButton {
+            visible: root.newReleases && root.catalogueId === "youtube" && !!discovery.playlistId
+            text: "Restore new releases"
+            onClicked: root.setHomepage(null)
         }
         RowLayout {
             visible: !!root.entity
@@ -1548,6 +1579,12 @@ Item {
                 font.bold: true
                 font.pixelSize: MovieStyle.fontSize * 1.4
                 elide: Text.ElideRight
+            }
+            MovieButton {
+                visible: root.entity?.kind === "playlist" && root.entity?.source === "catalogue:youtube"
+                enabled: root.entityReady
+                text: discovery.playlistId === root.entity?.id ? "Restore new releases" : "Use as homepage"
+                onClicked: root.setHomepage(discovery.playlistId === root.entity.id ? null : root.entity)
             }
             MovieTab {
                 objectName: "musicArtistSongs"
