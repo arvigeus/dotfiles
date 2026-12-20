@@ -1,0 +1,15 @@
+{
+    "packages": [
+        "retroarch",
+        "retroarch-assets-ozone",
+        "libretro-core-info",
+        "libretro-gambatte",
+        "libretro-mgba",
+        "libretro-nestopia",
+        "libretro-snes9x",
+        "libretro-genesis-plus-gx",
+        "libretro-mupen64plus-next",
+        "libretro-melonds",
+        "libretro-beetle-psx"
+    ]
+}

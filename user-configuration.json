@@ -3204,6 +3204,10 @@
                 "target": "home/.config/quickshell/desktop/spaces/games/qmldir"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/games/retro.py",
+                "target": "home/.config/quickshell/desktop/spaces/games/retro.py"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/games/store_metadata.py",
                 "target": "home/.config/quickshell/desktop/spaces/games/store_metadata.py"
             },
@@ -4283,6 +4287,17 @@
         "lib32-mangohud",
         "noto-fonts",
         "ttf-dejavu",
+        "retroarch",
+        "retroarch-assets-ozone",
+        "libretro-core-info",
+        "libretro-gambatte",
+        "libretro-mgba",
+        "libretro-nestopia",
+        "libretro-snes9x",
+        "libretro-genesis-plus-gx",
+        "libretro-mupen64plus-next",
+        "libretro-melonds",
+        "libretro-beetle-psx",
         "steam",
         "steam-devices",
         "rtkit",

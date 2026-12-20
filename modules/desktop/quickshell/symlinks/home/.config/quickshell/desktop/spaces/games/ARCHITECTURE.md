@@ -413,3 +413,16 @@ Steam installs, account credentials, local custom art and Legendary authenticati
 stay owned by their launchers. Fresh installs must sign in again and reinstall or
 remount games. `proton_path` is machine-specific and must point to an installed
 Proton if supplied.
+
+## Retro
+
+`retro.py` maps nes, snes, gb, gbc, gba, n64, nds, md, gg, sms and psx to
+RetroArch cores. Set `emulators` in owner-only games.json to a map such as
+`{"psx":"/usr/bin/duckstation-qt"}` for a standalone executable taking one
+file argument. `bios_dir` overrides the PlayStation firmware check only.
+Scans cache size and nanosecond mtime per path. Identity uses system and
+SHA-1, excluding iNES headers. ZIP and disc images use whole-file hashes, so
+catalogue matches can be absent. Unmatched files remain launchable. No ROM or
+hash is uploaded. Libretro artwork requests use release names.
+The provider adapter `link` accepts HTTPS settings.url and optional platforms
+matching the names in SYSTEMS. Slugs omit dump tags and normalize articles.

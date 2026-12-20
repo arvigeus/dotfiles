@@ -804,11 +804,11 @@ class GamesBackend:
                         raise ValueError('configuration root must be an object')
                     if (
                         opened is not None
-                        and loaded.get('proton_path')
+                        and (loaded.get('proton_path') or loaded.get('emulators'))
                         and not private.owner_only(opened)
                     ):
                         raise ValueError(
-                            'games.json holds a Proton path: '
+                            'games.json holds a launch path: '
                             'it must be owned by you with mode 0600.'
                         )
                     previous = self._providers
@@ -3125,6 +3125,14 @@ class GamesBackend:
 
     def handle(self, request):
         op = request.get('op')
+        if op in ('retro', 'retro_details', 'retro_play'):
+            from spaces.games import retro
+
+            return (
+                retro.listing(self, request)
+                if op == 'retro'
+                else retro.selection(self, request)
+            )
         if op == 'settings':
             return self.settings(request)
         if op == 'game_settings':
@@ -3218,7 +3226,13 @@ def main():
     serve(
         backend.handle,
         errors=(GamesError, ValueError, OSError),
-        background=('refresh_libraries', 'library_games', 'availability', 'protondb'),
+        background=(
+            'retro',
+            'refresh_libraries',
+            'library_games',
+            'availability',
+            'protondb',
+        ),
         enrichment=('content_rating',),
         latest=(
             'browse',

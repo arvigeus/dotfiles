@@ -68,3 +68,15 @@ the file manager; they are never automatically executed.
 Game files, Wine prefixes,
 saves, Heroic settings and custom Steam artwork need their own backup. See
 [architecture](ARCHITECTURE.md) for storage, provider and lifecycle details.
+
+### Retro
+
+Put ROMs in `~/Games/ROMs`, select a system under **Retro → Filters** and
+refresh. Refresh scans local files and downloads the selected system's No-Intro
+catalogue when available. Use a system subfolder such as `md/` or `psx/` for
+ambiguous ZIP, BIN and ISO files. Prefer cue sheets for multi-track games.
+**Setup** shows the emulator and missing dependencies. Enter launches a local
+copy or opens the first compatible web link. Supply your own games and firmware.
+
+Override the folder with `rom_root` in `games.json`. See
+[retro settings](ARCHITECTURE.md#retro) for emulator overrides.

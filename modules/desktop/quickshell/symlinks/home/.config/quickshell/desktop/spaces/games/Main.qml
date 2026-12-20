@@ -18,7 +18,7 @@ Item {
     readonly property int toolbarHeight: 46
     readonly property var initialFocus: searchOpen ? search : gridMode ? grid : rail
     readonly property Item catalogueFocus: gridMode ? grid : rail
-    readonly property list<Item> navigationTabs: [libraryTab, browseTab, favoritesTab]
+    readonly property list<Item> navigationTabs: [libraryTab, browseTab, retroTab, favoritesTab]
     property var titles: []
     property var allTitles: []
     property bool hideNsfw: true
@@ -41,13 +41,22 @@ Item {
             configured: false
         })
     property string mode: "library"
+    property var retroInfo: ({})
+    property var retroSystems: []
+    property var regions: []
+    property var languages: []
+    property string systemId: "nes"
+    property string region: ""
+    property string language: ""
+    property bool installedOnly: false
+    readonly property bool retroGame: selected.catalogProvider === "retro"
     property string libraryFilter: "all"
     property bool gridMode: false
     property bool searchOpen: false
     property bool filtersOpen: false
     property string tab: "overview"
     readonly property bool libraryGame: !!selected.libraryEntry || (selected.ownedBy || []).length > 0 || (selected.installedBy || []).length > 0
-    readonly property bool canFind: mode !== "library" && !libraryGame
+    readonly property bool canFind: !retroGame && mode !== "library" && !libraryGame
     property string preferredStore: ""
     property var settingsState: ({
             defaults: {
@@ -393,7 +402,7 @@ Item {
     }
     function showMode(value) {
         mode = value;
-        filtersOpen = false;
+        filtersOpen = mode === "retro";
         tab = "overview";
         browse(false);
     }
@@ -408,7 +417,8 @@ Item {
             nextOffset = 0;
             contentQueue = [];
         }
-        service.request(mode === "library" ? "library_games" : "browse", {
+        service.request(mode === "retro" ? "retro" : mode === "library" ? "library_games" : "browse", {
+            system: systemId, region: region, language: language, installed: installedOnly,
             query: search.text,
             offset: offset,
             favorites: mode === "favorites",
@@ -422,6 +432,11 @@ Item {
             if (failure) {
                 error = failure;
                 return;
+            }
+            if (result.systems) {
+                retroSystems = result.systems;
+                regions = result.regions;
+                languages = result.languages;
             }
             setupRequired = !!result.setupRequired;
             if (result.catalog)
@@ -440,6 +455,7 @@ Item {
                 const position = titles.findIndex(item => item.id === selected.id);
                 if (position >= 0) {
                     selected = Object.assign({}, selected, titles[position]);
+                    if (retroGame && refresh) hydrateSelection(false);
                     rail.positionViewAtIndex(position, ListView.Contain);
                     grid.positionViewAtIndex(position, GridView.Contain);
                 } else {
@@ -461,6 +477,7 @@ Item {
         ++selectionGeneration;
         ++beatGeneration;
         detailDelay.stop();
+        retroInfo = ({});
         selected = ({});
         artwork = ({});
         beatTimes = ({});
@@ -526,6 +543,16 @@ Item {
     function hydrateSelection(refresh) {
         if (!active || !selected.id)
             return;
+        if (retroGame) {
+            const request = ++hydrationGeneration;
+            service.request("retro_details",{gameId:selected.id}, (result,failure) => {
+                if (request !== hydrationGeneration || !retroGame || result && result.gameId !== selected.id) return;
+                detailLoading = false;
+                detailError = failure || "";
+                retroInfo = result || {};
+            });
+            return;
+        }
         loadLocalFiles();
         // Refresh, install completion and match edits can re-hydrate the same
         // game; only the newest hydration may apply its responses.
@@ -623,7 +650,24 @@ Item {
                 browse(false);
         });
     }
+    function playRetro() {
+        if (!retroGame || actionBusy) return;
+        if (!retroInfo.installed) {
+            if (retroInfo.links?.length) openUrl(retroInfo.links[0].url);
+            else tab = "setup";
+            return;
+        }
+        actionBusy = true;
+        service.request("retro_play", {gameId:selected.id}, (result,failure) => {
+            actionBusy = false;
+            detailError = failure || "";
+        });
+    }
     function refreshLibraries() {
+        if (mode === "retro") {
+            if (!loading) browse(false,true);
+            return;
+        }
         if (actionBusy)
             return;
         actionBusy = true;
@@ -1010,6 +1054,14 @@ Item {
             onClicked: root.showMode("discover")
         }
         MovieTab {
+            id: retroTab
+            objectName: "retroTab"
+            text: "Retro"
+            iconName: "gamepad-2"
+            highlighted: root.mode === "retro"
+            onClicked: root.showMode("retro")
+        }
+        MovieTab {
             id: favoritesTab
             objectName: "favoritesTab"
             text: "Favorites"
@@ -1044,6 +1096,38 @@ Item {
             Row {
                 id: filterFields
                 spacing: 8
+                Row {
+                    visible: root.mode === "retro"
+                    spacing: 6
+                    MovieChoice {
+                        width: 200
+                        model: root.retroSystems.map(s => s.name)
+                        currentIndex: root.retroSystems.findIndex(s => s.id === root.systemId)
+                        onActivated: {
+                            root.systemId = root.retroSystems[currentIndex].id;
+                            root.region = "";
+                            root.language = "";
+                            root.browse(false);
+                        }
+                    }
+                    MovieButton {
+                        text: "Installed"
+                        highlighted: root.installedOnly
+                        onClicked: { root.installedOnly = !root.installedOnly; root.browse(false); }
+                    }
+                    MovieChoice {
+                        width: 130
+                        model: ["All regions"].concat(root.regions)
+                        currentIndex: root.regions.indexOf(root.region)+1
+                        onActivated: { root.region = root.regions[currentIndex-1] || ""; root.browse(false); }
+                    }
+                    MovieChoice {
+                        width: 144
+                        model: ["All languages"].concat(root.languages)
+                        currentIndex: root.languages.indexOf(root.language)+1
+                        onActivated: { root.language = root.languages[currentIndex-1] || ""; root.browse(false); }
+                    }
+                }
                 MovieChoice {
                     id: libraryChoice
                     visible: root.mode === "library"
@@ -1056,6 +1140,7 @@ Item {
                 }
                 MovieButton {
                     id: nsfwFilter
+                    visible: root.mode !== "retro"
                     objectName: "gameContentFilter"
                     text: "NSFW"
                     iconName: root.hideNsfw ? "eye-off" : "eye"
@@ -1266,6 +1351,7 @@ Item {
             spacing: 30
             GridView {
                 id: grid
+                Keys.onReturnPressed: event => { event.accepted = root.retroGame; if (event.accepted) root.playRetro(); }
                 objectName: "gamesGrid"
                 visible: root.gridMode && root.titles.length > 0
                 Layout.fillWidth: true
@@ -1441,6 +1527,18 @@ Item {
                     objectName: "gameStoreButtons"
                     Layout.fillWidth: true
                     spacing: 8
+                    MovieButton {
+                        visible: root.retroGame && !!root.retroInfo.installed
+                        text: "Play"
+                        enabled: !root.actionBusy
+                        onClicked: root.playRetro()
+                    }
+                    SplitButton {
+                        visible: root.retroGame && (root.retroInfo.links || []).length > 0
+                        text: "Web links"
+                        options: (root.retroInfo.links || []).map(p => p.name)
+                        onTriggered: index => root.openUrl(root.retroInfo.links[index].url)
+                    }
                     Repeater {
                         id: storeButtons
                         model: root.availability.stores || []
@@ -1509,9 +1607,15 @@ Item {
                         onClicked: root.tab = "torrent"
                     }
                     MovieTab {
+                        visible: root.retroGame
+                        text: "Setup"
+                        highlighted: root.tab === "setup"
+                        onClicked: root.tab = "setup"
+                    }
+                    MovieTab {
                         objectName: "gameSettingsTab"
                         text: "Settings"
-                        visible: root.libraryGame
+                        visible: root.libraryGame && !root.retroGame
                         highlighted: root.tab === "settings"
                         onClicked: root.tab = "settings"
                     }
@@ -1527,6 +1631,13 @@ Item {
                     wrapMode: Text.Wrap
                     maximumLineCount: 2
                     elide: Text.ElideRight
+                }
+                MovieText {
+                    visible: root.tab === "setup"
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    wrapMode: Text.Wrap
+                    text: root.retroInfo.setup || ""
                 }
                 ScrollArea {
                     id: details
@@ -1758,7 +1869,7 @@ Item {
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
                     color: MovieStyle.muted
-                    text: root.setupRequired ? root.catalogState.configError ? root.catalogState.configError + " My library still works." : "Set IGDB_CLIENT_ID and IGDB_CLIENT_SECRET for igdb in " + (root.catalogState.configPath || "providers.json") + ". My library works without catalogue credentials." : root.hideNsfw && root.allTitles.length ? "Games labelled NSFW, or still being classified, are hidden. Enable NSFW in Filters to show them." : root.mode === "library" ? "Install a game or sign in to a configured store, then refresh your libraries." : root.mode === "favorites" ? "Save games with the Favorite button." : "Try another search or change the filters."
+                    text: root.mode === "retro" ? "Refresh to scan ~/Games/ROMs and fetch the selected system catalogue." : root.setupRequired ? root.catalogState.configError ? root.catalogState.configError + " My library still works." : "Set IGDB_CLIENT_ID and IGDB_CLIENT_SECRET for igdb in " + (root.catalogState.configPath || "providers.json") + ". My library works without catalogue credentials." : root.hideNsfw && root.allTitles.length ? "Games labelled NSFW, or still being classified, are hidden. Enable NSFW in Filters to show them." : root.mode === "library" ? "Install a game or sign in to a configured store, then refresh your libraries." : root.mode === "favorites" ? "Save games with the Favorite button." : "Try another search or change the filters."
                 }
                 MovieButton {
                     Layout.alignment: Qt.AlignHCenter
@@ -1773,6 +1884,7 @@ Item {
         }
         ListView {
             id: rail
+            Keys.onReturnPressed: event => { event.accepted = root.retroGame; if (event.accepted) root.playRetro(); }
             objectName: "gamesRail"
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(300, root.height * 0.34)
