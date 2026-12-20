@@ -37,3 +37,6 @@ Closing Movies leaves accepted qBittorrent downloads running; reopening resumes 
 
 Media files themselves need a separate backup or mount at their original paths.
 See [architecture](ARCHITECTURE.md) for configuration and storage details.
+
+Anime cast and crew open in Spaces. Select a credit to follow it across Movies
+and Series, or use **AniList** to open the source profile.

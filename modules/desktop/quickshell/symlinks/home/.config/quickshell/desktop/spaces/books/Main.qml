@@ -67,6 +67,13 @@ Item {
     property string editionsNext: ""
     property string editionsError: ""
     property bool editionsLoading: false
+    property var links: []
+    function openLink(index, book) {
+        service.request("link", {id: links[index].id, title: book.title, isbn: book.linkIsbn || ""}, (result, failure) => {
+            if (failure) root.error = failure;
+            else Browser.open(result.url, "books", "", root.host);
+        });
+    }
     property var providerNames: []
     property bool canDownloadOffers: false
     property var onlineOffers: []
@@ -810,6 +817,7 @@ Item {
     function initialize() {
         service.request("init", {}, (result, failure) => {
             setupError = failure || "";
+            links = result?.links || [];
             providerNames = !failure && result && result.providers || [];
             canDownloadOffers = !failure && !!result?.canDownload;
         });
@@ -965,6 +973,7 @@ Item {
                     text: "Apply"
                     onClicked: {
                         root.filters = {
+                            scans: !!root.filters.scans,
                             subject: subjectFilter.text,
                             language: languageFilter.text,
                             sort: ["trending", "relevance", "newest", "oldest"][sortFilter.currentIndex],
@@ -987,6 +996,22 @@ Item {
                     }
                 }
             }
+        }
+        MovieButton {
+            visible: !root.localMode && !root.favorites
+            text: "Public scans"
+            highlighted: !!root.filters.scans
+            onClicked: {
+                root.filters = Object.assign({},root.filters,{scans: !root.filters.scans});
+                root.browse(false,false);
+            }
+        }
+        SplitButton {
+            visible: root.searchOpen && !!search.text.trim() && root.links.length > 0
+            text: "Search web"
+            iconName: "search"
+            options: root.links.map(p => p.name)
+            onTriggered: index => root.openLink(index,{title: search.text.trim()})
         }
         MovieInput {
             id: search
@@ -1238,6 +1263,18 @@ Item {
                                 root.offerIndex = index;
                                 root.readOnline(index);
                             }
+                        }
+                        SplitButton {
+                            visible: root.workSelected && root.links.length > 0
+                            text: "Web links"
+                            iconName: "book-open"
+                            options: root.links.map(p => p.name)
+                            onTriggered: index => root.openLink(index,root.selected)
+                        }
+                        MovieButton {
+                            visible: root.workSelected && !!root.selected.scanId
+                            text: "Read scan"
+                            onClicked: Browser.open("https://archive.org/details/" + encodeURIComponent(root.selected.scanId), "books", "", root.host)
                         }
                         MovieButton {
                             objectName: "openLibraryButton"

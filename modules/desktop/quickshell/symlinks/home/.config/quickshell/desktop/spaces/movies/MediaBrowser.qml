@@ -99,7 +99,7 @@ FocusScope {
     property string personRole: "All"
     property int personGeneration: 0
     readonly property var personCredits: (personDetails.credits || []).filter(t => {
-        return t.kind === kind;
+        return t.malId || t.kind === kind;
     })
     readonly property var personRoles: ["All"].concat(Array.from(new Set(personCredits.reduce((roles, t) => {
         return roles.concat(t.roles || []);
@@ -973,19 +973,19 @@ FocusScope {
         });
     }
 
-    function showPerson(person) {
+    function showPerson(person, page = 1) {
         tab = "person";
         detailError = "";
-        personRole = "All";
+        if (page === 1) personRole = "All";
         const personRequest = ++personGeneration;
         const request = ++extraGeneration;
         extraLoading = true;
-        personDetails = ({
-                "name": person.name
+        if (page === 1) personDetails = ({
+                "name": person.name, url: person.url || ""
             });
         const generation = selectionGeneration;
         service.fetch("person", {
-            "person": person
+            "person": person, page: page
         }, (result, failure) => {
             if (generation !== selectionGeneration || personRequest !== personGeneration || request !== extraGeneration)
                 return;
@@ -993,8 +993,21 @@ FocusScope {
             extraLoading = false;
             if (failure)
                 detailError = failure;
-            else
+            else {
+                if (page > 1) {
+                    const rows = new Map(personDetails.credits.map(t => [t.id,t]));
+                    for (const t of result.credits) {
+                        const old = rows.get(t.id);
+                        if (old) {
+                            t.roles = Array.from(new Set(old.roles.concat(t.roles)));
+                            t.characters = Array.from(new Set(old.characters.concat(t.characters)));
+                        }
+                        rows.set(t.id,t);
+                    }
+                    result.credits = Array.from(rows.values()).sort((a,b) => Number(b.year)-Number(a.year));
+                }
                 personDetails = result;
+            }
         });
     }
 
@@ -1979,7 +1992,7 @@ FocusScope {
                                             MovieButton {
                                                 text: modelData.name
                                                 enabled: !!modelData.id || !!modelData.url
-                                                onClicked: modelData.url ? root.openUrl(modelData.url) : root.showPerson(modelData)
+                                                onClicked: root.showPerson(modelData)
                                             }
                                         }
                                     }
@@ -2094,7 +2107,7 @@ FocusScope {
                         implicitHeight: Math.max(68, castText.implicitHeight + 16)
                         text: modelData.name
                         enabled: !!modelData.id || !!modelData.url
-                        onClicked: modelData.url ? root.openUrl(modelData.url) : root.showPerson(modelData)
+                        onClicked: root.showPerson(modelData)
 
                         contentItem: RowLayout {
                             spacing: 12
@@ -2130,6 +2143,16 @@ FocusScope {
 
                 GridView {
                     id: filmography
+                    function activate(t) {
+                        if (t.malId) root.openRelated(t);
+                        else root.selectTitle(t);
+                    }
+                    footer: MovieButton {
+                        visible: !!root.personDetails.nextPage
+                        text: "More credits"
+                        enabled: !root.extraLoading
+                        onClicked: root.showPerson(root.personDetails,root.personDetails.nextPage)
+                    }
 
                     cacheBuffer: height
                     objectName: "filmography"
@@ -2137,11 +2160,11 @@ FocusScope {
                     keyNavigationEnabled: true
                     Keys.onReturnPressed: {
                         if (currentItem)
-                            root.selectTitle(currentItem.title);
+                            filmography.activate(currentItem.title);
                     }
                     Keys.onEnterPressed: {
                         if (currentItem)
-                            root.selectTitle(currentItem.title);
+                            filmography.activate(currentItem.title);
                     }
                     visible: root.tab === "person"
                     Layout.fillWidth: true
@@ -2163,6 +2186,18 @@ FocusScope {
                     ScrollBar.vertical: MovieScrollBar {}
 
                     header: Column {
+                        CrossfadeImage {
+                            visible: !!source.toString()
+                            source: root.personDetails.image || ""
+                            width: 110
+                            height: 150
+                            imageWidth: 220
+                        }
+                        MovieButton {
+                            visible: !!root.personDetails.url
+                            text: "AniList"
+                            onClicked: root.openUrl(root.personDetails.url)
+                        }
                         width: filmography.width
                         spacing: 12
                         bottomPadding: 16
@@ -2178,6 +2213,7 @@ FocusScope {
 
                         MovieText {
                             width: parent.width
+                            textFormat: Text.PlainText
                             text: root.personDetails.biography || ""
                             wrapMode: Text.Wrap
                         }
@@ -2209,7 +2245,8 @@ FocusScope {
                         width: filmography.cellWidth - 8
                         height: filmography.cellHeight - 8
                         title: modelData
-                        onClicked: root.selectTitle(modelData)
+                        subtitle: (modelData.characters || []).join(", ")
+                        onClicked: filmography.activate(modelData)
                     }
                 }
 

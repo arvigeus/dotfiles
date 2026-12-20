@@ -564,3 +564,17 @@ class BooksLocalIntegrationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BookLinkTests(unittest.TestCase):
+    def test_ordered_fallback(self):
+        template = 'https://example.org/{isbn|title}'
+        self.assertEqual(
+            books.external_link(template, isbn='', title='A/B'),
+            'https://example.org/A%2FB',
+        )
+        self.assertEqual(
+            books.external_link(template, isbn='123', title='A/B'),
+            'https://example.org/123',
+        )
+        self.assertFalse(books.external_link(template, title='A'))

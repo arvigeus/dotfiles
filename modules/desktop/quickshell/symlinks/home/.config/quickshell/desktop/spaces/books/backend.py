@@ -33,7 +33,7 @@ from spaces.movies.local import (
     destination,
 )
 from spaces.books.jobs import Jobs, check_cancelled, progress
-from integrations.providers import ProviderError, native, registry
+from integrations.providers import ProviderError, native, registry, external_link
 from spaces.movies.worker import serve
 
 ROOT = (
@@ -78,6 +78,8 @@ FIELDS = ','.join(
         'language',
         'ebook_access',
         'has_fulltext',
+        'ia',
+        'isbn',
     )
 )
 WORK_ID = re.compile(r'^(?:/works/)?(OL\d+W)$')
@@ -285,6 +287,8 @@ def normalize_work(doc):
         'ratingAverage': average,
         'ratingCount': count,
         'ebookAccess': _text(doc.get('ebook_access') or doc.get('ebookAccess')),
+        'scanId': _text(doc.get('scanId')),
+        'linkIsbn': _text(doc.get('linkIsbn')),
         'hasFulltext': bool(doc.get('has_fulltext', doc.get('hasFulltext', False))),
         'description': _text(doc.get('description')),
         'openLibraryUrl': f'https://openlibrary.org/works/{match.group(1)}',
@@ -420,6 +424,7 @@ class BooksBackend:
                 self.config_path.parent,
                 {'open-library': native('Open Library', 'catalogue')},
                 packages=('offers', 'download'),
+                adapters={'link': ('link',)},
             )
         except ProviderError as error:
             raise BooksError(str(error)) from None
@@ -638,6 +643,8 @@ class BooksBackend:
 
     def _fetch_browse(self, query, filters, offset):
         clauses = []
+        if filters.get('scans'):
+            clauses.append('ebook_access:public')
         if query:
             clauses.append(f'({escape_search_term(query)})')
         else:
@@ -673,7 +680,12 @@ class BooksBackend:
             sort, sort_value = 'trending', 'trending'
         params = {
             'q': ' AND '.join(clauses),
-            'fields': FIELDS,
+            'fields': FIELDS
+            + (
+                ',editions,editions.language,editions.isbn,editions.ia,editions.ebook_access'
+                if language
+                else ''
+            ),
             'limit': PAGE_SIZE,
             'offset': offset,
         }
@@ -685,6 +697,33 @@ class BooksBackend:
         for doc in docs if isinstance(docs, list) else []:
             book = normalize_work(doc)
             if book:
+                editions = (doc.get('editions') or {}).get('docs') or []
+                matches = [
+                    e
+                    for e in editions
+                    if not language or language in (e.get('language') or [])
+                ]
+                if not language:
+                    matches.append(doc)
+                book['linkIsbn'] = next(
+                    (
+                        i
+                        for e in matches
+                        for i in e.get('isbn') or []
+                        if isinstance(i, str) and re.fullmatch(r'[0-9Xx-]{10,17}', i)
+                    ),
+                    '',
+                )
+                book['scanId'] = next(
+                    (
+                        i
+                        for e in matches
+                        if e.get('ebook_access') == 'public'
+                        for i in e.get('ia') or []
+                        if isinstance(i, str) and re.fullmatch(r'[a-zA-Z0-9_.-]+', i)
+                    ),
+                    '',
+                )
                 items.append(book)
         try:
             total = int(payload.get('num_found', payload.get('numFound', 0)))
@@ -1172,11 +1211,27 @@ class BooksBackend:
             return self._mark_favorites(self.local.list('book'))
         if op == 'local_files':
             return self.local.files(request['title'])
+        if op == 'link':
+            source = self.provider_for(request['id'], 'link')
+            url = external_link(
+                source['settings'].get('url'),
+                title=request.get('title'),
+                isbn=request.get('isbn'),
+            )
+            if not url:
+                raise BooksError('This link is unavailable for the selection.')
+            return dict(url=url)
         if op == 'init':
             contact = self.contact()
             sources = self.registry().values()
             return {
                 'pageSize': PAGE_SIZE,
+                'links': [
+                    dict(id=p['id'], name=p['name'])
+                    for p in sources
+                    if 'link' in p['capabilities']
+                    and external_link(p['settings'].get('url'), title='search', isbn='')
+                ],
                 'contactConfigured': bool(contact),
                 'providers': [
                     row['name'] for row in sources if 'offers' in row['capabilities']

@@ -219,6 +219,73 @@ def anilist(query, variables=None):
     return result['data']
 
 
+STAFF_QUERY = """query($id:Int!, $page:Int!) {
+ Staff(id:$id) {
+  name { full native alternative } image { large } description(asHtml:false)
+  homeTown age primaryOccupations yearsActive dateOfBirth { year month day }
+  characterMedia(page:$page,perPage:25,sort:[START_DATE_DESC]) {
+   pageInfo { hasNextPage } edges { characters { name { full } } node { ...Work } }
+  }
+  staffMedia(type:ANIME,page:$page,perPage:25,sort:[START_DATE_DESC]) {
+   pageInfo { hasNextPage } edges { staffRole node { ...Work } }
+  }
+ }
+}
+fragment Work on Media { id idMal isAdult type title { english romaji native }
+ format startDate { year } coverImage { large } }"""
+
+
+def staff_profile(staff_id, page):
+    data = anilist(STAFF_QUERY, dict(id=staff_id, page=page)).get('Staff')
+    if not data:
+        raise MediaError('AniList profile unavailable.')
+    name = data.get('name') or {}
+    birth = data.get('dateOfBirth') or {}
+    facts = [
+        name.get('native'),
+        ', '.join(name.get('alternative') or []),
+        ', '.join(data.get('primaryOccupations') or []),
+        data.get('homeTown'),
+        '-'.join(str(birth[k]) for k in ('year', 'month', 'day') if birth.get(k)),
+        f'Age {data["age"]}' if data.get('age') else '',
+        ' – '.join(map(str, data.get('yearsActive') or [])),
+    ]
+    credits = {}
+    more = False
+    for key in ('characterMedia', 'staffMedia'):
+        section = data.get(key) or {}
+        more |= bool((section.get('pageInfo') or {}).get('hasNextPage'))
+        for edge in section.get('edges') or []:
+            node = edge.get('node') or {}
+            if (
+                node.get('type') != 'ANIME'
+                or node.get('isAdult')
+                or not node.get('idMal')
+            ):
+                continue
+            row = credits.setdefault(
+                node['idMal'],
+                anilist_title(node, anime_kind(node.get('format')))
+                | dict(roles=[], characters=[]),
+            )
+            row['roles'].append(edge.get('staffRole') or 'Voice')
+            row['characters'].extend(
+                c['name']['full']
+                for c in edge.get('characters') or []
+                if (c.get('name') or {}).get('full')
+            )
+    return dict(
+        name=name.get('full'),
+        image=(data.get('image') or {}).get('large'),
+        biography=' · '.join(filter(None, facts))
+        + '\n\n'
+        + (data.get('description') or ''),
+        url=f'https://anilist.co/staff/{staff_id}',
+        credits=list(credits.values()),
+        nextPage=page + 1 if more else 0,
+    )
+
+
 def template_url(template, title, season=None, episode=None):
     if not template.strip():
         raise MediaError(
@@ -1521,11 +1588,15 @@ class Backend:
     def person(self, r):
         person = r['person']
         id = person.get('id', '')
-        key = 'person:v3:' + id
+        staff = re.fullmatch(
+            r'https://anilist.co/staff/([0-9]+)', person.get('url') or ''
+        )
+        page = max(1, int(r.get('page', 1)))
+        key = f'staff:{staff[1]}:{page}' if staff else 'person:v3:' + id
         cached = self.get(key, 86400)
         if cached:
             return cached
-        result = None
+        result = staff_profile(int(staff[1]), page) if staff else None
         if id.startswith('nm'):
             found = self.tmdb('find/' + id, external_source='imdb_id').get(
                 'person_results', []

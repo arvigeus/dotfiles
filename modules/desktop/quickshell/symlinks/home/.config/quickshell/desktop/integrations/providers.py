@@ -239,3 +239,25 @@ def require(entries, capability):
             f'Enable exactly one {capability} provider in providers.json.'
         )
     return matches[0]['implementation']
+
+
+def external_link(template, **values):
+    """Resolve ordered alternatives, rejecting missing or unknown fields."""
+    from urllib.parse import quote, urlsplit
+    from integrations.command import safe_url
+
+    def replace(match):
+        keys = match[1].split('|')
+        if not all(key in values for key in keys):
+            raise ValueError
+        return quote(str(next(values[k] for k in keys if values[k])), safe='')
+
+    try:
+        if not isinstance(template, str) or '{' in urlsplit(template).netloc:
+            return ''
+        url = re.sub(r'\{([^{}]+)\}', replace, template)
+        if url.startswith('https://') and not re.search('[{}]', url):
+            return safe_url(url)
+    except (ValueError, StopIteration):
+        pass
+    return ''

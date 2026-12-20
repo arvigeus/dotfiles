@@ -2078,3 +2078,22 @@ class MediaTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class StaffTests(unittest.TestCase):
+    def test_voice_and_production(self):
+        work = dict(idMal=12, type='ANIME', format='MOVIE')
+        staff = dict(
+            characterMedia=dict(
+                edges=[dict(node=work, characters=[dict(name=dict(full='Hero'))])]
+            ),
+            staffMedia=dict(
+                edges=[dict(node=work, staffRole='Director')],
+                pageInfo=dict(hasNextPage=True),
+            ),
+        )
+        with patch.object(m, 'anilist', return_value=dict(Staff=staff)):
+            profile = m.staff_profile(7, 1)
+        self.assertEqual(profile['nextPage'], 2)
+        self.assertEqual(profile['credits'][0]['characters'], ['Hero'])
+        self.assertEqual(profile['credits'][0]['roles'], ['Voice', 'Director'])

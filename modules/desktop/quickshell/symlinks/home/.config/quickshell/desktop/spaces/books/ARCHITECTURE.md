@@ -132,3 +132,8 @@ directories; `providers.json` must be 0600. Response/artwork
 caches live under `$XDG_CACHE_HOME/quickshell/desktop/spaces/books/` and are
 regenerable. Ebook payloads and browser sessions need independent storage and
 account sign-in.
+
+The optional `link` adapter takes a name and an HTTPS `settings.url` template.
+Use `{title}` or `{isbn|title}`. Alternatives resolve left to right. The worker
+encodes substitutions and only returns the URL on activation. Language-filtered
+lookups use matching editions for ISBN and public scan identifiers.

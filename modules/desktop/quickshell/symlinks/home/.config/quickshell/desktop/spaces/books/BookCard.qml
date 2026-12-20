@@ -8,7 +8,7 @@ ArtworkCard {
     imageSource: book.coverSmall || ""
     fallbackIcon: "book-open"
     imageFillMode: Image.PreserveAspectFit
-    subtitle: (book.authors || []).map(author => {
+    subtitle: (book.scanId ? "Public scan · " : "") + (book.authors || []).map(author => {
         return author.name;
     }).filter(Boolean).join(", ")
     favorite: !!book.favorite
