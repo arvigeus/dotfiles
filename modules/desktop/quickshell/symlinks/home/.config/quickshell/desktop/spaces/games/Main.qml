@@ -419,7 +419,10 @@ Item {
             contentQueue = [];
         }
         service.request(mode === "web" ? "web_games" : mode === "retro" ? "retro" : mode === "library" ? "library_games" : "browse", {
-            system: systemId, region: region, language: language, installed: installedOnly,
+            system: systemId,
+            region: region,
+            language: language,
+            installed: installedOnly,
             query: search.text,
             offset: offset,
             favorites: mode === "favorites",
@@ -456,7 +459,8 @@ Item {
                 const position = titles.findIndex(item => item.id === selected.id);
                 if (position >= 0) {
                     selected = Object.assign({}, selected, titles[position]);
-                    if (retroGame && refresh) hydrateSelection(false);
+                    if (retroGame && refresh)
+                        hydrateSelection(false);
                     rail.positionViewAtIndex(position, ListView.Contain);
                     grid.positionViewAtIndex(position, GridView.Contain);
                 } else {
@@ -469,7 +473,7 @@ Item {
                 }
             }
             pagination.restart();
-        });
+        }, mode === "retro" && refresh ? 0 : undefined);
     }
     function clearSelection() {
         closeStoreMenus();
@@ -550,11 +554,16 @@ Item {
         }
         if (retroGame) {
             const request = ++hydrationGeneration;
-            service.request("retro_details",{gameId:selected.id}, (result,failure) => {
-                if (request !== hydrationGeneration || !retroGame || result && result.gameId !== selected.id) return;
+            service.request("retro_details", {
+                gameId: selected.id
+            }, (result, failure) => {
+                if (request !== hydrationGeneration || !retroGame || result && result.gameId !== selected.id)
+                    return;
                 detailLoading = false;
                 detailError = failure || "";
                 retroInfo = result || {};
+                if (result?.metadata)
+                    selected = Object.assign({}, selected, result.metadata);
             });
             return;
         }
@@ -655,31 +664,67 @@ Item {
                 browse(false);
         });
     }
+    function retroLookup(operation) {
+        const gameId = selected.id;
+        detailLoading = true;
+        service.request(operation, {
+            gameId: gameId
+        }, (result, failure) => {
+            if (selected.id !== gameId)
+                return;
+            detailLoading = false;
+            detailError = failure || "";
+            if (failure)
+                return;
+            if (operation === "romm")
+                openUrl(result.url);
+            else {
+                retroInfo = result;
+                selected = Object.assign({}, selected, result.metadata);
+            }
+        });
+    }
     function bookmark(remove) {
-        service.request(remove ? "web_remove" : "web_save", {title:webTitle.text,url:webUrl.text.trim(),gameId:selected.id}, (result,failure) => {
-            if (failure) { error = failure; return; }
+        service.request(remove ? "web_remove" : "web_save", {
+            title: webTitle.text,
+            url: webUrl.text.trim(),
+            gameId: selected.id
+        }, (result, failure) => {
+            if (failure) {
+                error = failure;
+                return;
+            }
             webTitle.clear();
             webUrl.clear();
             browse(false);
         });
     }
     function playRetro() {
-        if (webGame) { openUrl(selected.webUrl); return; }
-        if (!retroGame || actionBusy) return;
+        if (webGame) {
+            openUrl(selected.webUrl);
+            return;
+        }
+        if (!retroGame || actionBusy)
+            return;
         if (!retroInfo.installed) {
-            if (retroInfo.links?.length) openUrl(retroInfo.links[0].url);
-            else tab = "setup";
+            if (retroInfo.links?.length)
+                openUrl(retroInfo.links[0].url);
+            else
+                tab = "setup";
             return;
         }
         actionBusy = true;
-        service.request("retro_play", {gameId:selected.id}, (result,failure) => {
+        service.request("retro_play", {
+            gameId: selected.id
+        }, (result, failure) => {
             actionBusy = false;
             detailError = failure || "";
         });
     }
     function refreshLibraries() {
         if (mode === "retro" || mode === "web") {
-            if (!loading) browse(false,true);
+            if (!loading)
+                browse(false, true);
             return;
         }
         if (actionBusy)
@@ -1120,9 +1165,21 @@ Item {
                 Row {
                     visible: root.mode === "web"
                     spacing: 6
-                    MovieInput { id: webTitle; width: 144; placeholderText: "Game name" }
-                    MovieInput { id: webUrl; width: 220; placeholderText: "https://…"; onAccepted: root.bookmark(false) }
-                    MovieButton { text: "Save"; onClicked: root.bookmark(false) }
+                    MovieInput {
+                        id: webTitle
+                        width: 144
+                        placeholderText: "Game name"
+                    }
+                    MovieInput {
+                        id: webUrl
+                        width: 220
+                        placeholderText: "https://…"
+                        onAccepted: root.bookmark(false)
+                    }
+                    MovieButton {
+                        text: "Save"
+                        onClicked: root.bookmark(false)
+                    }
                 }
                 Row {
                     visible: root.mode === "retro"
@@ -1141,19 +1198,28 @@ Item {
                     MovieButton {
                         text: "Installed"
                         highlighted: root.installedOnly
-                        onClicked: { root.installedOnly = !root.installedOnly; root.browse(false); }
+                        onClicked: {
+                            root.installedOnly = !root.installedOnly;
+                            root.browse(false);
+                        }
                     }
                     MovieChoice {
                         width: 130
                         model: ["All regions"].concat(root.regions)
-                        currentIndex: root.regions.indexOf(root.region)+1
-                        onActivated: { root.region = root.regions[currentIndex-1] || ""; root.browse(false); }
+                        currentIndex: root.regions.indexOf(root.region) + 1
+                        onActivated: {
+                            root.region = root.regions[currentIndex - 1] || "";
+                            root.browse(false);
+                        }
                     }
                     MovieChoice {
                         width: 144
                         model: ["All languages"].concat(root.languages)
-                        currentIndex: root.languages.indexOf(root.language)+1
-                        onActivated: { root.language = root.languages[currentIndex-1] || ""; root.browse(false); }
+                        currentIndex: root.languages.indexOf(root.language) + 1
+                        onActivated: {
+                            root.language = root.languages[currentIndex - 1] || "";
+                            root.browse(false);
+                        }
                     }
                 }
                 MovieChoice {
@@ -1379,7 +1445,11 @@ Item {
             spacing: 30
             GridView {
                 id: grid
-                Keys.onReturnPressed: event => { event.accepted = root.retroGame || root.webGame; if (event.accepted) root.playRetro(); }
+                Keys.onReturnPressed: event => {
+                    event.accepted = root.retroGame || root.webGame;
+                    if (event.accepted)
+                        root.playRetro();
+                }
                 objectName: "gamesGrid"
                 visible: root.gridMode && root.titles.length > 0
                 Layout.fillWidth: true
@@ -1565,6 +1635,18 @@ Item {
                         visible: root.webGame && root.mode === "web"
                         text: "Remove bookmark"
                         onClicked: root.bookmark(true)
+                    }
+                    MovieButton {
+                        visible: root.retroGame && !!root.retroInfo.romm
+                        enabled: !root.detailLoading
+                        text: "RomM"
+                        onClicked: root.retroLookup("romm")
+                    }
+                    MovieButton {
+                        visible: root.retroGame
+                        enabled: !root.detailLoading
+                        text: "Look up on Hasheous"
+                        onClicked: root.retroLookup("retro_metadata")
                     }
                     SplitButton {
                         visible: root.retroGame && (root.retroInfo.links || []).length > 0
@@ -1917,7 +1999,11 @@ Item {
         }
         ListView {
             id: rail
-            Keys.onReturnPressed: event => { event.accepted = root.retroGame || root.webGame; if (event.accepted) root.playRetro(); }
+            Keys.onReturnPressed: event => {
+                event.accepted = root.retroGame || root.webGame;
+                if (event.accepted)
+                    root.playRetro();
+            }
             objectName: "gamesRail"
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(300, root.height * 0.34)

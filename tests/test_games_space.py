@@ -269,6 +269,44 @@ def setup_uninstall(root):
 class GamesSpaceTests(unittest.TestCase):
     run_qml = support.run_qml
 
+    def test_retro_and_web_selection(self):
+        def fixture(root):
+            setup(root)
+            db = GamesBackend(
+                root / 'config/quickshell/desktop/spaces/games/games.json',
+                root / 'data/quickshell/desktop/spaces/games',
+            )
+            rom = root / 'Demo.nes'
+            rom.write_bytes(b'fixture')
+            db._cache_put('retro:files', {str(rom): dict(system='nes', sha='a' * 40)})
+            db.handle(dict(op='web_save', title='Bookmark', url='https://example.org'))
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ id:root
+ InteractionState {id:interactions}
+ SpaceHost {id:host;interactionState:interactions}
+ property int step:0
+ Timer {interval:60;running:true;repeat:true;onTriggered:{try{
+  if(!root.step){SpaceState.open("games",Quickshell.screens[0]);root.step++;return;}
+  const page=host.currentPage;if(!page||page.busy)return;
+  if(root.step===1){page.showMode("retro");root.step++;return;}
+  if(root.step===2){
+   if(page.detailLoading)return;
+   if(!page.retroInfo.installed||page.selected.title!=="Demo")throw new Error("retro selection "+page.error+page.detailError);
+   page.showMode("web");root.step++;return;
+  }
+  if(!page.webGame||page.selected.title!=="Bookmark")throw new Error("web selection "+page.error);
+  SpaceState.close("games");console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",error);Qt.quit();}}}
+ Timer {interval:12000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",root.step);Qt.quit();}}
+}""",
+            setup=fixture,
+        )
+
     def test_header_and_library_settings_save_restore_and_dismiss_in_order(self):
         self.run_qml(
             """import QtQuick

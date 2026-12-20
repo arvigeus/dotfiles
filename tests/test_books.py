@@ -578,3 +578,33 @@ class BookLinkTests(unittest.TestCase):
             'https://example.org/123',
         )
         self.assertFalse(books.external_link(template, title='A'))
+
+    def test_link_provider_does_not_use_worker_serial(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = root / 'providers.json'
+            registry.write_text(
+                json.dumps(
+                    dict(
+                        providers=[
+                            dict(
+                                id='web',
+                                adapter='link',
+                                name='Example',
+                                settings=dict(url='https://example.org/{isbn|title}'),
+                            )
+                        ]
+                    )
+                )
+            )
+            registry.chmod(0o600)
+            backend = books.BooksBackend(
+                root / 'books.json', root / 'data', root / 'cache'
+            )
+            link = backend.handle(dict(op='init'))['links'][0]
+            self.assertEqual(
+                backend.handle(
+                    dict(id=7, op='link', providerId=link['id'], title='A B')
+                )['url'],
+                'https://example.org/A%20B',
+            )

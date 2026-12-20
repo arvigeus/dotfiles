@@ -83,3 +83,11 @@ Override the folder with `rom_root` in `games.json`. See
 
 **Web** saves HTTPS bookmarks. Give the game a name and address in Filters.
 Saved games can also appear in Favorites.
+
+**Look up on Hasheous** sends the selected release's SHA-1 to Hasheous.
+A mapped game can use your existing IGDB credentials. **RomM** opens your
+server's player when configured. See [retro settings](ARCHITECTURE.md#retro).
+
+PlayStation, DOS and arcade systems use local files only for discovery.
+Keep arcade ZIPs intact under `mame/` or `fbneo/`. Amiga, Atari, ColecoVision,
+C64, DOS and FinalBurn Neo need additional cores or standalone emulators.

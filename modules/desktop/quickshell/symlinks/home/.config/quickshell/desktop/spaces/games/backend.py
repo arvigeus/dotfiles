@@ -3161,7 +3161,7 @@ class GamesBackend:
                     if request.get('query', '').casefold() in game['title'].casefold():
                         items.append(game | dict(favorite=bool(favorite)))
                 return dict(items=items)
-        if op in ('retro', 'retro_details', 'retro_play'):
+        if op in ('retro', 'retro_details', 'retro_play', 'retro_metadata', 'romm'):
             from spaces.games import retro
 
             return (
@@ -3264,6 +3264,8 @@ def main():
         errors=(GamesError, ValueError, OSError),
         background=(
             'retro',
+            'retro_metadata',
+            'romm',
             'refresh_libraries',
             'library_games',
             'availability',

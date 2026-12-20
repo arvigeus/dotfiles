@@ -396,7 +396,9 @@ MANIFESTS['igdb'] = native('IGDB', 'catalogue')
 
 
 def configured(directory):
-    entries = registry(directory, MANIFESTS, adapters={'link': ('link',)})
+    entries = registry(
+        directory, MANIFESTS, adapters={'link': ('link',), 'romm': ('romm',)}
+    )
     for key in entries.keys() & STORES.keys():
         if 'library' not in entries[key]['capabilities']:
             raise ProviderError('Store actions require library access.')

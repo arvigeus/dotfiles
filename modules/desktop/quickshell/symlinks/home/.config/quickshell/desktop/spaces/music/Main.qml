@@ -47,8 +47,13 @@ Item {
         discovery.playlistTitle = item?.title || "";
         releaseRows = [];
         releasesUpdated = 0;
-        if (catalogueRoot) browse(false,true);
-        else history = history.map(view => view.entity ? view : Object.assign({},view,{needsBrowse:true,query:""}));
+        if (catalogueRoot)
+            browse(false, true);
+        else
+            history = history.map(view => view.entity ? view : Object.assign({}, view, {
+                    needsBrowse: true,
+                    query: ""
+                }));
     }
     property string catalogueFilter: ""
     readonly property string catalogueName: selectedCatalogue?.name || "YouTube Music"
@@ -549,10 +554,19 @@ Item {
             catalogueQueryPending = false;
             if (catalogueId === "youtube" && query.startsWith("https://")) {
                 const match = query.match(/^https:\/\/(?:music\.|www\.)?youtube\.com\/(?:browse\/([A-Za-z0-9_-]+)|(?:playlist|watch)\?(?:[^#]*&)?list=([A-Za-z0-9_-]+))(?:[/?&#]|$)/);
-                if (!match) { error = "Paste a YouTube Music album or playlist link."; return; }
+                if (!match) {
+                    error = "Paste a YouTube Music album or playlist link.";
+                    return;
+                }
                 const type = match[2] ? "playlist" : match[1].startsWith("UC") ? "artist" : "album";
                 const id = match[2] || match[1];
-                select({source:"catalogue:youtube", kind:type, id:type+":"+id, title:id, name:id});
+                select({
+                    source: "catalogue:youtube",
+                    kind: type,
+                    id: type + ":" + id,
+                    title: id,
+                    name: id
+                });
                 return;
             }
             const homepage = catalogueId === "youtube" && !query && discovery.playlistId;
@@ -576,7 +590,12 @@ Item {
                     error = catalogueName + ": " + failure;
                     return;
                 }
-                if (homepage) result = {items: result.songs || [],cursor:"",hasMore:false};
+                if (homepage)
+                    result = {
+                        items: result.songs || [],
+                        cursor: "",
+                        hasMore: false
+                    };
                 if (!query) {
                     if (!result.items.length) {
                         error = homepage ? "This playlist is empty." : "No new releases available. Try again later.";

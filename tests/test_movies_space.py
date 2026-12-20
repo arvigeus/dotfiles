@@ -41,6 +41,57 @@ def setup(root):
 class MoviesSpaceTests(unittest.TestCase):
     run_qml = support.run_qml
 
+    def test_staff_profile_pagination_across_formats(self):
+        def seeded(root):
+            setup(root)
+            from spaces.movies.backend import Backend
+
+            db = Backend(
+                root / 'config/quickshell/desktop/spaces/movies/media.json',
+                root / 'data/quickshell/desktop/spaces/movies',
+                root / 'cache',
+            )
+            for page, kind in enumerate(('movie', 'tv'), 1):
+                credit = dict(
+                    id=f'mal:{page}',
+                    malId=page,
+                    kind=kind,
+                    title=kind,
+                    roles=['Voice'],
+                    characters=['Hero'],
+                )
+                db.put(
+                    f'staff:42:{page}',
+                    dict(
+                        name='Fixture',
+                        url='https://anilist.co/staff/42',
+                        credits=[credit],
+                        nextPage=2 if page == 1 else 0,
+                    ),
+                )
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ id:root
+ InteractionState {id:interactions}
+ SpaceHost {id:host;interactionState:interactions}
+ property int step:0
+ Timer {interval:60;running:true;repeat:true;onTriggered:{try{
+  if(!root.step){SpaceState.open("movies",Quickshell.screens[0]);root.step++;return;}
+  const page=host.currentPage;if(!page||page.loading||page.titleLoading||page.extraLoading)return;
+  if(root.step===1){page.showPerson({name:"Fixture",url:"https://anilist.co/staff/42"});root.step++;return;}
+  if(page.tab!=="person"||page.personCredits.length!==root.step-1)throw new Error("profile "+page.detailError);
+  if(root.step===2){page.showPerson(page.personDetails,page.personDetails.nextPage);root.step++;return;}
+  SpaceState.close("movies");console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",error);Qt.quit();}}}
+ Timer {interval:12000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",root.step);Qt.quit();}}
+}""",
+            setup=seeded,
+        )
+
     def test_local_posters_follow_visible_rail_and_grid_without_rescanning(self):
         def local_setup(root):
             setup(root)

@@ -10,6 +10,9 @@
         "libretro-genesis-plus-gx",
         "libretro-mupen64plus-next",
         "libretro-melonds",
+        "libretro-beetle-pce-fast",
+        "libretro-picodrive",
+        "libretro-mame",
         "libretro-beetle-psx"
     ]
 }

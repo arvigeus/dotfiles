@@ -68,10 +68,18 @@ Item {
     property string editionsError: ""
     property bool editionsLoading: false
     property var links: []
-    function openLink(index, book) {
-        service.request("link", {id: links[index].id, title: book.title, isbn: book.linkIsbn || ""}, (result, failure) => {
-            if (failure) root.error = failure;
-            else Browser.open(result.url, "books", "", root.host);
+    readonly property var searchLinks: links.filter(p => !p.needsIsbn)
+    readonly property var bookLinks: selected.linkIsbn ? links : searchLinks
+    function openLink(provider, book) {
+        service.request("link", {
+            providerId: provider.id,
+            title: book.title,
+            isbn: book.linkIsbn || ""
+        }, (result, failure) => {
+            if (failure)
+                root.error = failure;
+            else
+                Browser.open(result.url, "books", "", root.host);
         });
     }
     property var providerNames: []
@@ -1002,16 +1010,20 @@ Item {
             text: "Public scans"
             highlighted: !!root.filters.scans
             onClicked: {
-                root.filters = Object.assign({},root.filters,{scans: !root.filters.scans});
-                root.browse(false,false);
+                root.filters = Object.assign({}, root.filters, {
+                    scans: !root.filters.scans
+                });
+                root.browse(false, false);
             }
         }
         SplitButton {
-            visible: root.searchOpen && !!search.text.trim() && root.links.length > 0
+            visible: root.searchOpen && !!search.text.trim() && root.searchLinks.length > 0
             text: "Search web"
             iconName: "search"
-            options: root.links.map(p => p.name)
-            onTriggered: index => root.openLink(index,{title: search.text.trim()})
+            options: root.searchLinks.map(p => p.name)
+            onTriggered: index => root.openLink(root.searchLinks[index], {
+                    title: search.text.trim()
+                })
         }
         MovieInput {
             id: search
@@ -1265,11 +1277,11 @@ Item {
                             }
                         }
                         SplitButton {
-                            visible: root.workSelected && root.links.length > 0
+                            visible: root.workSelected && root.bookLinks.length > 0
                             text: "Web links"
                             iconName: "book-open"
-                            options: root.links.map(p => p.name)
-                            onTriggered: index => root.openLink(index,root.selected)
+                            options: root.bookLinks.map(p => p.name)
+                            onTriggered: index => root.openLink(root.bookLinks[index], root.selected)
                         }
                         MovieButton {
                             visible: root.workSelected && !!root.selected.scanId

@@ -560,8 +560,11 @@ FocusScope {
             }
             if (result.linked) {
                 const t = result.linked;
-                if (t.kind === kind) openTitle(t);
-                else if (active && !host?.openModule(t.kind === "movie" ? "movies" : "series",{title:t}))
+                if (t.kind === kind)
+                    openTitle(t);
+                else if (active && !host?.openModule(t.kind === "movie" ? "movies" : "series", {
+                    title: t
+                }))
                     error = "The matching Space is unavailable.";
                 return;
             }
@@ -983,16 +986,24 @@ FocusScope {
     function showPerson(person, page = 1) {
         tab = "person";
         detailError = "";
-        if (page === 1) personRole = "All";
+        if (page === 1)
+            personRole = "All";
         const personRequest = ++personGeneration;
         const request = ++extraGeneration;
         extraLoading = true;
-        if (page === 1) personDetails = ({
-                "name": person.name, url: person.url || ""
-            });
+        if (page === 1)
+            personDetails = ({
+                    "name": person.name,
+                    url: person.url || ""
+                });
         const generation = selectionGeneration;
         service.fetch("person", {
-            "person": person, page: page
+            "person": {
+                id: person.id || "",
+                name: person.name,
+                url: person.url || ""
+            },
+            page: page
         }, (result, failure) => {
             if (generation !== selectionGeneration || personRequest !== personGeneration || request !== extraGeneration)
                 return;
@@ -1002,16 +1013,16 @@ FocusScope {
                 detailError = failure;
             else {
                 if (page > 1) {
-                    const rows = new Map(personDetails.credits.map(t => [t.id,t]));
+                    const rows = new Map(personDetails.credits.map(t => [t.id, t]));
                     for (const t of result.credits) {
                         const old = rows.get(t.id);
                         if (old) {
                             t.roles = Array.from(new Set(old.roles.concat(t.roles)));
                             t.characters = Array.from(new Set(old.characters.concat(t.characters)));
                         }
-                        rows.set(t.id,t);
+                        rows.set(t.id, t);
                     }
-                    result.credits = Array.from(rows.values()).sort((a,b) => Number(b.year)-Number(a.year));
+                    result.credits = Array.from(rows.values()).sort((a, b) => Number(b.year) - Number(a.year));
                 }
                 personDetails = result;
             }
@@ -2151,14 +2162,16 @@ FocusScope {
                 GridView {
                     id: filmography
                     function activate(t) {
-                        if (t.malId) root.openRelated(t);
-                        else root.selectTitle(t);
+                        if (t.malId)
+                            root.openRelated(t);
+                        else
+                            root.selectTitle(t);
                     }
                     footer: MovieButton {
                         visible: !!root.personDetails.nextPage
                         text: "More credits"
                         enabled: !root.extraLoading
-                        onClicked: root.showPerson(root.personDetails,root.personDetails.nextPage)
+                        onClicked: root.showPerson(root.personDetails, root.personDetails.nextPage)
                     }
 
                     cacheBuffer: height

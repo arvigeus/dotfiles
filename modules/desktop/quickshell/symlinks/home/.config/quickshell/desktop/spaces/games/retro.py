@@ -42,7 +42,29 @@ SYSTEMS = {
         'sms',
         'Sega - Master System - Mark III',
     ),
-    'psx': ('PlayStation', 'mednafen_psx', 'cue chd pbp m3u', 'Sony - PlayStation'),
+    'psx': ('PlayStation', 'mednafen_psx', 'cue chd pbp m3u', ''),
+    'amiga': ('Amiga', 'puae', 'adf adz dms hdf lha ipf', 'Commodore - Amiga'),
+    'a2600': ('Atari 2600', 'stella', 'a26', 'Atari - 2600'),
+    'a5200': ('Atari 5200', 'a5200', 'a52', 'Atari - 5200'),
+    'a7800': ('Atari 7800', 'prosystem', 'a78', 'Atari - 7800'),
+    'jaguar': ('Atari Jaguar', 'virtualjaguar', 'j64 jag abs', 'Atari - Jaguar'),
+    'coleco': ('ColecoVision', 'bluemsx', 'col', 'Coleco - ColecoVision'),
+    'c64': (
+        'Commodore 64',
+        'vice_x64',
+        'd64 d81 t64 tap prg crt g64',
+        'Commodore - 64',
+    ),
+    'pce': (
+        'PC Engine / TurboGrafx-16',
+        'mednafen_pce_fast',
+        'pce',
+        'NEC - PC Engine - TurboGrafx 16',
+    ),
+    'dos': ('DOS', 'dosbox_pure', 'dosz', ''),
+    'mame': ('Arcade (MAME)', 'mame', '', ''),
+    'fbneo': ('Arcade (FinalBurn Neo)', 'fbneo', '', ''),
+    '32x': ('Sega 32X', 'picodrive', '32x', 'Sega - 32X'),
 }
 BASE = 'https://raw.githubusercontent.com/'
 LIBRARY = 'retro:files'
@@ -95,7 +117,9 @@ def scan(root, previous):
             ),
             None,
         )
-        if not system and ext in ('zip', 'bin', 'iso'):
+        if folder == 'pce' and ext == 'chd':
+            system = folder
+        if not system and ext in ('zip', 'bin', 'iso', 'rom'):
             if folder not in SYSTEMS:
                 skipped += 1
                 continue
@@ -116,6 +140,8 @@ def scan(root, previous):
 
 
 def catalog(db, system, refresh):
+    if not SYSTEMS[system][3]:
+        return {}, ''
     key = 'retro:dat:' + system
     rows = db._cache_get(key)[0] or {}
     if refresh:
@@ -259,6 +285,22 @@ def selection(db, r):
         raise ValueError('Select a retro game.')
     row = found[1]
     system = row['system']
+    sha = row['catalogProviderId'].split(':')[-1]
+    if not re.fullmatch('[0-9a-f]{40}', sha):
+        raise ValueError('Invalid retro identity.')
+    server = next(
+        (p for p in db._providers.values() if p.get('adapter') == 'romm'), None
+    )
+    if r['op'] == 'romm':
+        if not server:
+            raise ValueError('Enable a RomM provider.')
+        return romm(server, sha)
+    extra = (
+        enrich(db, row)
+        if r['op'] == 'retro_metadata'
+        else db._cache_get('retro:metadata:' + sha, 7 * 86400)[0] or {}
+    )
+    row = row | extra
     platform, core, extensions, _ = SYSTEMS[system]
     files = db._cache_get(LIBRARY)[0] or {}
     path = next(
@@ -293,13 +335,103 @@ def selection(db, r):
     return dict(
         gameId=row['id'],
         links=links(db, row),
+        metadata=extra,
+        romm=bool(server),
         installed=bool(path),
         setup='\n'.join(
             [
-                platform + ' · ' + extensions,
+                platform + ' · ' + (extensions or 'zip') + ' · ' + system + '/',
                 override or str(library),
                 str(path or 'No local copy'),
                 *problems,
             ]
         ),
     )
+
+
+def enrich(db, row):
+    """Only an explicit lookup shares a hash with Hasheous."""
+    from spaces.games import igdb
+
+    sha = row['catalogProviderId'].split(':')[-1]
+    key = 'retro:metadata:' + sha
+    cached = db._cache_get(key, 7 * 86400)[0]
+    if cached:
+        return cached
+    match = db._request('https://hasheous.org/api/v1/Lookup/ByHash/sha1/' + sha)
+    if not isinstance(match, dict) or not match:
+        raise ValueError('No matching Hasheous release.')
+    mapping = next(
+        (
+            m
+            for m in match.get('metadata') or []
+            if m.get('source') == 'IGDB'
+            and m.get('objectType') == 'Game'
+            and m.get('status') == 'Mapped'
+        ),
+        {},
+    )
+    extra = {}
+    link = re.fullmatch(
+        r'https://www[.]igdb[.]com/games/([a-z0-9_-]+)', mapping.get('link') or ''
+    )
+    if link:
+        extra['igdbSlug'] = link[1]
+    year = str(((match.get('signature') or {}).get('game') or {}).get('year') or '')
+    if re.fullmatch('[0-9]{4}', year):
+        extra['releaseDate'] = year
+    publisher = (match.get('publisher') or {}).get('name')
+    if publisher:
+        extra['summary'] = row['summary'] + ' · ' + str(publisher)
+    identifier = str(mapping.get('immutableId') or '')
+    if identifier.isdigit() and db.config_state()['configured']:
+        try:
+            game = igdb.normalize(db.catalogue.details(int(identifier)) or {})
+            for field in (
+                'summary',
+                'genres',
+                'rating',
+                'ratingCount',
+                'releaseDate',
+                'developers',
+                'cover',
+                'screenshots',
+                'artwork',
+            ):
+                if game.get(field):
+                    extra[field] = game[field]
+        except (ValueError, KeyError, RuntimeError):
+            if not extra:
+                raise ValueError('IGDB details unavailable.') from None
+    if not extra:
+        raise ValueError('No metadata for this release.')
+    db._cache_put(key, extra)
+    return extra
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def romm(provider, sha):
+    import json
+
+    base = provider['settings'].get('url', '').rstrip('/')
+    parsed = urllib.parse.urlsplit(base)
+    if not external_link(base) or parsed.query or parsed.fragment:
+        raise ValueError('Configure an HTTPS RomM base URL.')
+    request = urllib.request.Request(base + '/api/roms/by-hash?sha1_hash=' + sha)
+    token = provider.get('env', {}).get('TOKEN')
+    if token:
+        request.add_header('Authorization', 'Bearer ' + token)
+    try:
+        with urllib.request.build_opener(NoRedirect).open(
+            request, timeout=12
+        ) as response:
+            identifier = json.loads(response.read(1024 * 1024)).get('id')
+    except (OSError, ValueError, AttributeError):
+        raise ValueError('RomM lookup failed. Check the library and token.') from None
+    if type(identifier) is not int or identifier <= 0:
+        raise ValueError('No RomM match.')
+    return dict(url=f'{base}/rom/{identifier}/ejs')

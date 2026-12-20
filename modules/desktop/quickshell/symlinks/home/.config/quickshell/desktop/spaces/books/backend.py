@@ -1244,7 +1244,7 @@ class BooksBackend:
         if op == 'local_files':
             return self.local.files(request['title'])
         if op == 'link':
-            source = self.provider_for(request['id'], 'link')
+            source = self.provider_for(request['providerId'], 'link')
             url = external_link(
                 source['settings'].get('url'),
                 title=request.get('title'),
@@ -1259,10 +1259,20 @@ class BooksBackend:
             return {
                 'pageSize': PAGE_SIZE,
                 'links': [
-                    dict(id=p['id'], name=p['name'])
+                    dict(
+                        id=p['id'],
+                        name=p['name'],
+                        needsIsbn=not bool(
+                            external_link(
+                                p['settings'].get('url'), title='search', isbn=''
+                            )
+                        ),
+                    )
                     for p in sources
                     if 'link' in p['capabilities']
-                    and external_link(p['settings'].get('url'), title='search', isbn='')
+                    and external_link(
+                        p['settings'].get('url'), title='search', isbn='123'
+                    )
                 ],
                 'contactConfigured': bool(contact),
                 'providers': [

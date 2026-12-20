@@ -44,6 +44,14 @@ Item {
     property string genreError: ""
     property string error: ""
     property string saveError: ""
+    property string exportPath: ""
+    onExportPathChanged: if (exportPath)
+        exportTimer.restart()
+    Timer {
+        id: exportTimer
+        interval: 4500
+        onTriggered: root.exportPath = ""
+    }
     property string playbackError: ""
     property string notice: ""
     property int nextOffset: -1
@@ -707,11 +715,11 @@ Item {
         }
         RowLayout {
             Layout.fillWidth: true
-            visible: !!root.error || !!root.saveError || !!root.syncError || !!root.playbackError
+            visible: !!root.exportPath || !!root.error || !!root.saveError || !!root.syncError || !!root.playbackError
             MovieText {
                 Layout.fillWidth: true
-                text: [root.error, root.saveError, root.syncError, root.playbackError].filter(Boolean).join("\n")
-                color: MovieStyle.danger
+                text: [root.error, root.saveError, root.exportPath, root.syncError, root.playbackError].filter(Boolean).join("\n")
+                color: root.exportPath ? MovieStyle.muted : MovieStyle.danger
                 wrapMode: Text.Wrap
             }
             MovieButton {
@@ -896,6 +904,22 @@ Item {
                                 iconName: "globe"
                                 text: "Station website"
                                 onClicked: Browser.open(row.station.homepage, "radio", "", root.host)
+                            }
+                        }
+                        MovieIconButton {
+                            text: "Export selected stream to Downloads (M3U)"
+                            iconName: "download"
+                            onClicked: {
+                                const station = row.station;
+                                const variant = (station.variants || []).find(item => item.stationuuid === station.qualityOptions[root.qualityIndex(station)]?.stationuuid) || station;
+                                const args = {
+                                    station: variant
+                                };
+                                service.request("export", args, (result, failure) => {
+                                    root.saveError = failure || "";
+                                    if (!failure)
+                                        root.exportPath = result.path;
+                                });
                             }
                         }
                         MovieIconButton {

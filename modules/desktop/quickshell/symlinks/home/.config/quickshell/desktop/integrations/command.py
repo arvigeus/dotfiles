@@ -168,3 +168,38 @@ class CommandRunner:
                     process.communicate()
                 with self._lock:
                     self._processes.discard(process)
+
+
+def export_stream(name, url, user_agent='', referrer=''):
+    """Write a private, unique single-stream playlist in the user's Downloads."""
+    import tempfile
+    from pathlib import Path
+
+    if not safe_url(url):
+        raise ProviderError('No valid stream URL is available.')
+    folder = Path.home() / 'Downloads'
+    try:
+        result = subprocess.run(
+            ['xdg-user-dir', 'DOWNLOAD'], capture_output=True, text=True, timeout=2
+        )
+        if result.returncode == 0 and os.path.isabs(result.stdout.strip()):
+            folder = Path(result.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    label = ' '.join(str(name).split())[:100]
+    prefix = re.sub(r'[^\w -]', '_', label)[:40] or 'stream'
+    lines = ['#EXTM3U', '#EXTINF:-1,' + label]
+    for option, value in [('http-user-agent', user_agent), ('http-referrer', referrer)]:
+        if value:
+            lines.append('#EXTVLCOPT:' + option + '=' + ' '.join(value.split()))
+    with tempfile.NamedTemporaryFile(
+        dir=folder,
+        prefix=prefix + '-',
+        suffix='.m3u8',
+        mode='w',
+        encoding='utf-8',
+        delete=False,
+    ) as output:
+        output.write('\n'.join([*lines, url, '']))
+        return dict(path=output.name)

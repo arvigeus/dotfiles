@@ -167,3 +167,13 @@ valid for that server and matching local download mounts.
 
 `gemini-api-key` belongs to [Streaming](../spaces/streaming/ARCHITECTURE.md). It
 uses the same reader, may be a symlink, and must hold one owner-only line.
+
+### External link transfer
+
+From the repository root, run `python scripts/space-links.py import video FILE`
+or `python scripts/space-links.py export games FILE`. Categories are `video`,
+`books` and `games`. Import reads Lurkle providers v1 or backups v2 into an
+existing owner-only registry, appending missing external links by Space and URL.
+Export creates a new private file. Keep it outside public repositories because
+URLs may contain private parameters. Commands and environment bindings are
+excluded. Close and reopen affected Spaces after import.

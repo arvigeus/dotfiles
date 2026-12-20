@@ -12,3 +12,6 @@ connection. Refresh updates the directory. No account or Nextcloud setup is need
 
 Channel data comes from [IPTV-org](https://github.com/iptv-org/iptv). See
 [architecture](ARCHITECTURE.md) for playback, storage and validation details.
+
+The download icon exports the selected stream quality to a private M3U8 file
+in Downloads. The playlist contains the stream URL, which may expire.

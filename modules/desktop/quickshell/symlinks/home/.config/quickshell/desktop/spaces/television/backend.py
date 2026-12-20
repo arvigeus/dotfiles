@@ -168,7 +168,7 @@ class TelevisionBackend:
                 favorites.insert(0, channel)
             atomic_json(self.data / 'favorites.json', favorites)
             return favorites
-        if op == 'play':
+        if op in ('play', 'export'):
             identity = request.get('channelId')
             channel = (
                 clean_channel(request['channel']) if 'channel' in request else None
@@ -206,6 +206,18 @@ class TelevisionBackend:
                 raise TelevisionError(
                     'The selected stream changed. Select it again before playing.'
                 )
+            if op == 'export':
+                from integrations.command import export_stream
+
+                try:
+                    return export_stream(
+                        channel['name'],
+                        stream['url'],
+                        stream['user_agent'],
+                        stream['referrer'],
+                    )
+                except ProviderError as error:
+                    raise TelevisionError(str(error)) from None
             return self.player.start(channel, stream)
         if op == 'status':
             return self.player.status()

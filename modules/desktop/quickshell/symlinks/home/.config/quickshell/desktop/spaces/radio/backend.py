@@ -358,6 +358,14 @@ class RadioBackend:
                 key: value for key, value in request.items() if key not in ('id', 'op')
             }
             return self.cached(op, args)
+        if op == 'export':
+            from integrations.command import export_stream
+
+            resolved = self.resolve(request)
+            try:
+                return export_stream(resolved['station']['name'], resolved['url'])
+            except ProviderError as error:
+                raise api.RadioError(str(error)) from None
         if op == 'resolve':
             return self.resolve(request)
         if op == 'start':

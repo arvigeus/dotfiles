@@ -50,6 +50,14 @@ Item {
     property int visit: 0
     property string error: ""
     property string saveError: ""
+    property string exportPath: ""
+    onExportPathChanged: if (exportPath)
+        exportTimer.restart()
+    Timer {
+        id: exportTimer
+        interval: 4500
+        onTriggered: root.exportPath = ""
+    }
     property string playbackError: ""
     property string notice: ""
     readonly property bool busy: loading || refreshing || saving || commandPending
@@ -622,13 +630,13 @@ Item {
         anchors.fill: parent
         spacing: 12
         RowLayout {
-            visible: !!root.error || !!root.saveError || !!root.playbackError
+            visible: !!root.exportPath || !!root.error || !!root.saveError || !!root.playbackError
             Layout.fillWidth: true
             MovieText {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: [root.error, root.saveError, root.playbackError].filter(Boolean).join("\n")
-                color: MovieStyle.danger
+                text: [root.error, root.saveError, root.exportPath, root.playbackError].filter(Boolean).join("\n")
+                color: root.exportPath ? MovieStyle.muted : MovieStyle.danger
             }
             MovieButton {
                 text: "Retry"
@@ -781,6 +789,23 @@ Item {
                                 iconName: "globe"
                                 text: "Channel website"
                                 onClicked: Browser.open(row.channel.website, "television", "", root.host)
+                            }
+                        }
+                        MovieIconButton {
+                            text: "Export selected stream to Downloads (M3U)"
+                            iconName: "download"
+                            onClicked: {
+                                const channel = row.channel;
+                                const args = {
+                                    channel: channel,
+                                    channelId: channel.id,
+                                    streamId: channel.streams[root.streamIndex(channel)].id
+                                };
+                                service.request("export", args, (result, failure) => {
+                                    root.saveError = failure || "";
+                                    if (!failure)
+                                        root.exportPath = result.path;
+                                });
                             }
                         }
                         MovieIconButton {

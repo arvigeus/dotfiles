@@ -16,3 +16,6 @@ favorite changes, and every minute while visible. Refresh also syncs favorites;
 offline changes retry when you return.
 
 See [architecture](ARCHITECTURE.md) for storage, restore and validation details.
+
+The download icon exports the selected stream quality to a private M3U8 file
+in Downloads. The playlist contains the stream URL, which may expire.

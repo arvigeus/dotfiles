@@ -54,3 +54,45 @@ class RetroTests(unittest.TestCase):
             )
             db.handle(dict(op='web_remove', gameId=row['id']))
             self.assertFalse(db.handle(dict(op='web_games'))['items'])
+
+    def test_hash_enrichment_and_romm(self):
+        import io
+        from unittest.mock import Mock
+
+        sha = 'a' * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            request = Mock(
+                return_value=dict(
+                    metadata=[
+                        dict(
+                            source='IGDB',
+                            objectType='Game',
+                            status='Mapped',
+                            link='https://www.igdb.com/games/example',
+                        )
+                    ]
+                )
+            )
+            db = GamesBackend(
+                Path(tmp) / 'games.json', Path(tmp) / 'data', request=request
+            )
+            row = retro.game('nes', sha, dict(name='Fixture (USA)'), '')
+            db._save_game(sha, row)
+            db.handle(dict(op='retro_details', gameId=row['id']))
+            request.assert_not_called()
+            for _ in range(2):
+                result = db.handle(dict(op='retro_metadata', gameId=row['id']))
+                self.assertEqual(result['metadata']['igdbSlug'], 'example')
+            request.assert_called_once_with(
+                'https://hasheous.org/api/v1/Lookup/ByHash/sha1/' + sha
+            )
+            with patch.object(retro.urllib.request, 'build_opener') as opener:
+                opener.return_value.open.return_value = io.BytesIO(b'{"id":123}')
+                result = retro.romm(
+                    dict(
+                        settings=dict(url='https://example.org'),
+                        env=dict(TOKEN='fixture'),
+                    ),
+                    sha,
+                )
+                self.assertEqual(result['url'], 'https://example.org/rom/123/ejs')

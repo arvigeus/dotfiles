@@ -1773,7 +1773,9 @@ class MediaTests(unittest.TestCase):
     def test_omdb_discovery_explains_search_instead_of_fake_results(self):
         self.configure({'omdb_key': 'test'})
         with patch.object(m, 'http', side_effect=m.MediaError('offline')):
-            with self.assertRaisesRegex(m.MediaError, 'Public discovery is unavailable'):
+            with self.assertRaisesRegex(
+                m.MediaError, 'Public discovery is unavailable'
+            ):
                 self.backend.browse({'kind': 'movie'})
 
     def test_omdb_rejections_do_not_echo_upstream_secrets(self):
