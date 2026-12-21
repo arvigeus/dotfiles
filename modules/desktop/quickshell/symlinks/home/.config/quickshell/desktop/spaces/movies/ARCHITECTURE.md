@@ -306,3 +306,11 @@ the selected inventory, and reopening a title reads any completed sidecar.
 The same panel serves Movies and TV Series; episode filenames determine their
 own output names. See the shell's [speech architecture](../../../../../../../ARCHITECTURE.md)
 for file limits, frozen options, publication and cancellation guarantees.
+
+## Profile searches
+
+The catalogue caches search modes separately. Profile cards have their own
+identity namespace and open the filmography pane without title hydration or
+playback. TMDB supplies people when configured. TVmaze supplies series people
+and regular cast and crew credits otherwise. AniList searches all characters
+or staff by name. The profile scopes appearances to anime.

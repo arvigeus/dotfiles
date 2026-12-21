@@ -43,6 +43,10 @@ Item {
     property bool localMode: false
     property var localFiles: []
     property bool searchOpen: false
+    readonly property string searchBy: searchOpen && !localMode && !favorites ? (["", "title", "author", "subject", "isbn", "manga", "characters", "staff"][searchMode.currentIndex] || "") : ""
+    readonly property bool mangaSearch: ["manga", "characters", "staff"].includes(searchBy)
+    onSearchOpenChanged: if (!searchOpen)
+        searchMode.currentIndex = 0
     property bool filtersOpen: false
     readonly property bool scanOpen: scanDialog.opened
     property alias localScan: scanPanel
@@ -60,6 +64,7 @@ Item {
     property var author: ({})
     property var authorDetails: ({})
     property var authorWorks: []
+    property var authorFilters: ({})
     property string authorNext: ""
     property string authorError: ""
     property bool authorLoading: false
@@ -285,6 +290,9 @@ Item {
             selected = book;
     }
     function clearSelection() {
+        ++authorGeneration;
+        authorLoading = false;
+        tab = "overview";
         ++selectionGeneration;
         ++detailGeneration;
         resetOffers();
@@ -303,6 +311,8 @@ Item {
             selectBook(books[0]);
         else if (!books.length)
             clearSelection();
+        else if (selected.profile && (tab !== "author" || (selected.profile.source !== "anilist" && authorFilters !== filters)))
+            showAuthor(selected.profile);
     }
     function browse(append, force) {
         if (!active) {
@@ -337,7 +347,9 @@ Item {
         const generation = ++browseGeneration;
         const args = {
             query: search.text,
-            filters: filters,
+            filters: searchBy && search.text.trim() ? Object.assign({}, mangaSearch || searchBy === "author" ? {} : filters, {
+                searchBy: searchBy
+            }) : filters,
             favorites: favorites,
             offset: offset,
             refresh: !!force
@@ -379,6 +391,14 @@ Item {
     function selectBook(book) {
         if (!book || !book.id)
             return;
+        if (book.profile) {
+            if (!sameBook(book, selected) || tab !== "author") {
+                clearSelection();
+                selected = book;
+                showAuthor(book.profile);
+            }
+            return;
+        }
         if (sameBook(book, selected)) {
             if (tab === "author")
                 tab = "overview";
@@ -511,6 +531,7 @@ Item {
             return;
         const generation = ++authorGeneration;
         author = Object.assign({}, person);
+        authorFilters = selected.profile && person.source !== "anilist" ? filters : ({});
         authorDetails = ({
                 name: person.name || "Unknown author"
             });
@@ -520,6 +541,10 @@ Item {
         authorError = "";
         authorLoading = true;
         tab = "author";
+        if (author.source === "anilist") {
+            loadAuthorWorks(false, generation);
+            return;
+        }
         service.request("authorDetails", {
             author: author
         }, (result, failure) => {
@@ -544,6 +569,7 @@ Item {
         authorLoading = true;
         service.request("authorWorks", {
             author: author,
+            filters: authorFilters,
             offset: offset
         }, (result, failure) => {
             if (generation !== authorGeneration)
@@ -553,6 +579,8 @@ Item {
                 authorError = failure;
                 return;
             }
+            if (result.profile)
+                authorDetails = result.profile;
             updateAuthorWorks(result.items || [], append);
             authorNext = result.next || "";
             if (result.warning)
@@ -587,7 +615,7 @@ Item {
         });
     }
     function maybeLoadMore() {
-        if (!active || loading || error || !nextPage || favorites || tab === "author")
+        if (!active || searchDelay.running || loading || error || !nextPage || favorites || (tab === "author" && !selected.profile))
             return;
         const nearEnd = gridMode ? grid.contentY + grid.height >= grid.contentHeight - grid.cellHeight * 2 : (rail.contentX > rail.originX || rail.currentIndex >= books.length - 5) && rail.contentX + rail.width >= rail.contentWidth - rail.width * 0.5;
         if (nearEnd)
@@ -788,7 +816,7 @@ Item {
             activate();
             return true;
         }
-        if (tab !== "overview") {
+        if (tab !== "overview" && !selected.profile) {
             tab = "overview";
             return true;
         }
@@ -1006,7 +1034,7 @@ Item {
             }
         }
         MovieButton {
-            visible: !root.localMode && !root.favorites
+            visible: !root.mangaSearch && !root.localMode && !root.favorites
             text: "Public scans"
             highlighted: !!root.filters.scans
             onClicked: {
@@ -1025,14 +1053,29 @@ Item {
                     title: search.text.trim()
                 })
         }
+        MovieChoice {
+            id: searchMode
+            objectName: "bookSearchBy"
+            Accessible.name: "Search by"
+            visible: root.searchOpen && !root.localMode && !root.favorites
+            Layout.preferredWidth: 185
+            model: ["All", "Title", "Author", "Subject", "ISBN", "Manga", "Manga characters", "Manga staff"]
+            onActivated: {
+                searchDelay.stop();
+                if (root.mangaSearch)
+                    root.filtersOpen = false;
+                root.browse(false, false);
+                search.forceActiveFocus();
+            }
+        }
         MovieInput {
             id: search
             clearable: true
             objectName: "bookSearch"
             visible: root.searchOpen
             Layout.preferredWidth: Math.min(320, root.width * 0.30)
-            placeholderText: "Search books, authors, ISBNs…"
-            Accessible.name: "Search books, authors, and ISBNs"
+            placeholderText: root.searchBy ? "Search " + searchMode.currentText.toLowerCase() + "…" : "Search books, authors, ISBNs…"
+            Accessible.name: placeholderText
             onTextChanged: searchDelay.restart()
             onAccepted: {
                 searchDelay.stop();
@@ -1074,7 +1117,7 @@ Item {
             Layout.maximumWidth: 42
             iconName: "sliders-horizontal"
             text: "Book filters"
-            enabled: !root.favorites && !root.localMode
+            enabled: !root.mangaSearch && !root.favorites && !root.localMode
             highlighted: root.filtersOpen || (!root.favorites && !root.localMode && MovieStyle.filtersActive(root.filters, {
                     sort: search.text.trim() ? "relevance" : "trending"
                 }))
@@ -1202,7 +1245,7 @@ Item {
                 y: 0
                 width: root.gridMode ? parent.width * 0.45 : Math.min(parent.width * 0.7, 1000)
                 height: root.gridMode ? parent.height : parent.height - Math.min(300, parent.height * 0.34) - 16
-                visible: !!root.selected.id && root.tab !== "author"
+                visible: !!root.selected.id && !root.selected.profile && root.tab !== "author"
                 spacing: 8
                 ColumnLayout {
                     id: detailText
@@ -1287,6 +1330,11 @@ Item {
                             visible: root.workSelected && !!root.selected.scanId
                             text: "Read scan"
                             onClicked: Browser.open("https://archive.org/details/" + encodeURIComponent(root.selected.scanId), "books", "", root.host)
+                        }
+                        MovieButton {
+                            visible: root.selected.source === "anilist"
+                            text: "AniList"
+                            onClicked: Browser.open("https://anilist.co/manga/" + root.selected.id.split(":")[1], "books", "", root.host)
                         }
                         MovieButton {
                             objectName: "openLibraryButton"
@@ -1565,6 +1613,7 @@ Item {
                     spacing: 12
                     MovieIconButton {
                         iconName: "chevron-left"
+                        visible: !root.selected.profile
                         text: "Back to book"
                         Accessible.name: "Back to selected book"
                         onClicked: root.tab = "overview"
@@ -1622,8 +1671,14 @@ Item {
                     }
                 }
                 MovieText {
-                    text: "Other works"
+                    text: root.selected.profile ? (root.author.source === "anilist" ? "Manga credits" : "Works") : "Other works"
                     font.bold: true
+                }
+                MovieText {
+                    Layout.fillWidth: true
+                    visible: !root.authorLoading && !root.authorError && !root.authorWorks.length && !root.authorNext
+                    text: root.author.source === "anilist" ? "No manga credits listed." : "No works match this selection."
+                    color: MovieStyle.muted
                 }
                 GridView {
                     id: authorGrid
@@ -1668,7 +1723,7 @@ Item {
             ListView {
                 id: rail
                 objectName: "catalogueRail"
-                visible: !root.gridMode && root.tab !== "author"
+                visible: !root.gridMode && (root.tab !== "author" || !!root.selected.profile)
                 anchors.bottom: parent.bottom
                 width: parent.width
                 height: Math.min(300, parent.height * 0.34)
@@ -1715,7 +1770,7 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
                 visible: !root.books.length
-                text: root.loading || root.error ? "" : root.localMode ? "No local books yet." : root.favorites ? "No saved favorites yet." : "No books match this search."
+                text: root.loading || root.error ? "" : root.localMode ? "No local books yet." : root.favorites ? "No saved favorites yet." : ["characters", "author", "staff"].includes(root.searchBy) ? "No matching profiles." : "No books match this search."
                 color: MovieStyle.muted
             }
         }

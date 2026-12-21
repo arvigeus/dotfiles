@@ -137,3 +137,11 @@ The optional `link` adapter takes a name and an HTTPS `settings.url` template.
 Use `{title}` or `{isbn|title}`. Alternatives resolve left to right. The worker
 encodes substitutions and only returns the URL on activation. Language-filtered
 lookups use matching editions for ISBN and public scan identifiers.
+
+## Search modes
+
+Open Library field searches share catalogue filters. Author search returns
+profiles by author ID. The works pane applies book filters and public scan
+constraints to that ID. Manga searches use AniList title, character and staff
+queries. Names are global to AniList and the profile pane lists manga credits.
+Manga IDs stay separate from Open Library works and their edition actions.

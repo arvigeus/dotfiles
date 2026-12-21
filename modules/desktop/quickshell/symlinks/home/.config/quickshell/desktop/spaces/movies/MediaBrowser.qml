@@ -74,6 +74,10 @@ FocusScope {
     property var torrentEpisode: ({})
     property string subtitlePath: ""
     property bool searchOpen: false
+    property bool hasTmdb: false
+    readonly property string searchBy: searchOpen && !favorites && !localMode && search.text.trim() && searchMode.currentIndex > 0 ? (animeMode ? (searchMode.currentIndex === 1 ? "characters" : "staff") : (kind === "tv" || hasTmdb ? "people" : "")) : ""
+    onSearchOpenChanged: if (!searchOpen)
+        searchMode.currentIndex = 0
     property bool filtersOpen: false
     property int browseGeneration: 0
     property var posterAttempts: new Set()
@@ -379,11 +383,11 @@ FocusScope {
             loadLocalPosters();
             return;
         }
-        if (loading || error || !nextPage || favorites)
+        if (searchDelay.running || loading || error || !nextPage || favorites)
             return;
 
         const nearEnd = gridMode ? grid.contentY + grid.height >= grid.contentHeight - grid.cellHeight * 2 : (rail.contentX > rail.originX || rail.currentIndex >= titles.length - 5) && rail.contentX + rail.width >= rail.contentWidth - rail.width * 0.5;
-        if ((gridMode && titles.length < 60) || nearEnd)
+        if ((gridMode && !searchBy && titles.length < 60) || nearEnd)
             browse(true);
     }
 
@@ -521,6 +525,10 @@ FocusScope {
             return;
 
         const requestedPage = append ? nextPage : "";
+        const browseFilters = searchBy ? {
+            genre: animeMode ? "Anime" : "",
+            searchBy: searchBy
+        } : filters;
         const generation = ++browseGeneration;
         loading = true;
         error = "";
@@ -528,7 +536,7 @@ FocusScope {
             service.fetch("snapshot", {
                 "kind": kind,
                 "query": search.text,
-                "filters": filters,
+                "filters": browseFilters,
                 "favorites": favorites
             }, (result, failure) => {
                 if (generation !== browseGeneration || !loading || failure || !result)
@@ -545,7 +553,7 @@ FocusScope {
         service.fetch("browse", {
             "kind": kind,
             "query": search.text,
-            "filters": filters,
+            "filters": browseFilters,
             "favorites": favorites,
             "page": append ? nextPage : "",
             "refresh": !!refresh
@@ -592,6 +600,16 @@ FocusScope {
             return;
 
         resetSelection(title);
+        if (title.profile) {
+            tab = "person";
+            extraLoading = true;
+            personDetails = ({
+                    name: title.profile.name
+                });
+            if (active)
+                selectionDelay.restart();
+            return;
+        }
         personalLoading = true;
         filesLoading = !animeMode;
         detailLoading = true;
@@ -613,7 +631,7 @@ FocusScope {
         if (!title?.id || autoRepeat)
             return;
         selectTitle(title);
-        if (kind === "movie" && watchButton.enabled)
+        if (!title.profile && kind === "movie" && watchButton.enabled)
             watchButton.triggered(watchButton.currentIndex);
     }
 
@@ -745,6 +763,11 @@ FocusScope {
     function hydrateSelection(refresh) {
         if (!selected.id)
             return;
+        if (selected.profile) {
+            hydratedSelection = selectionGeneration;
+            showPerson(selected.profile);
+            return;
+        }
 
         const title = selected;
         const selection = selectionGeneration;
@@ -1102,6 +1125,7 @@ FocusScope {
         }
     }
     onAnimeModeChanged: {
+        searchMode.currentIndex = 0;
         ++browseGeneration;
         resetSelection({});
         updateCatalogue([], false);
@@ -1127,6 +1151,7 @@ FocusScope {
                 standardProviders = result.providers;
                 standardEpisodeProviders = result.episodeProviders || [];
                 animeProviders = result.animeProviders || [];
+                hasTmdb = !!result.hasTmdb;
                 tmdbGenres = result.genres || [];
                 providers = animeMode ? animeProviders : standardProviders;
                 episodeProviders = animeMode ? animeProviders.map(() => {
@@ -1527,6 +1552,19 @@ FocusScope {
             ScrollBar.horizontal: MovieScrollBar {}
         }
 
+        MovieChoice {
+            id: searchMode
+            objectName: "mediaSearchBy"
+            Accessible.name: "Search by"
+            visible: root.searchOpen && !root.favorites && !root.localMode && (root.animeMode || root.kind === "tv" || root.hasTmdb)
+            Layout.preferredWidth: 145
+            model: root.animeMode ? ["Title", "Characters", "Staff"] : ["Title", "People"]
+            onActivated: {
+                searchDelay.stop();
+                root.browse(false);
+                search.forceActiveFocus();
+            }
+        }
         MovieInput {
             id: search
             clearable: true
@@ -1534,7 +1572,7 @@ FocusScope {
             visible: root.searchOpen
             Layout.preferredWidth: Math.min(320, root.width * 0.3)
             objectName: "mediaSearch"
-            placeholderText: root.animeMode ? "Search anime…" : root.kind === "tv" ? "Search TV series…" : "Search movies…"
+            placeholderText: searchMode.visible && searchMode.currentIndex > 0 ? "Search " + searchMode.currentText.toLowerCase() + "…" : root.animeMode ? "Search anime…" : root.kind === "tv" ? "Search TV series…" : "Search movies…"
             onTextChanged: searchDelay.restart()
             onAccepted: {
                 searchDelay.stop();
@@ -1706,6 +1744,7 @@ FocusScope {
                     width: grid.cellWidth - 8
                     height: grid.cellHeight - 8
                     title: modelData
+                    subtitle: modelData.profile?.role || ""
                     highlighted: root.sameTitle(root.selected, modelData)
                     onClicked: {
                         grid.forceActiveFocus();
@@ -1727,6 +1766,7 @@ FocusScope {
                 spacing: 8
 
                 Item {
+                    visible: !root.selected.profile
                     Layout.fillWidth: true
                     Layout.preferredHeight: Math.max(72, Math.min(145, root.height * 0.17))
 
@@ -1756,6 +1796,7 @@ FocusScope {
                 }
 
                 MovieText {
+                    visible: !root.selected.profile
                     Layout.fillWidth: true
                     text: [root.selected.year, root.animeMode ? root.selected.format : (root.selected.runtime ? root.selected.runtime + " min" : ""), root.animeMode && root.kind === "tv" && root.selected.episodesCount ? root.selected.episodesCount + (root.selected.episodesCount === 1 ? " episode" : " episodes") : "", (root.selected.genres || []).join(" / ")].filter(Boolean).join("   ·   ")
                     color: MovieStyle.muted
@@ -1770,6 +1811,7 @@ FocusScope {
                 }
 
                 Ratings {
+                    visible: !root.selected.profile
                     host: root.host
                     Layout.fillWidth: true
                     Layout.minimumHeight: 28
@@ -1787,6 +1829,7 @@ FocusScope {
                 }
 
                 Flow {
+                    visible: !root.selected.profile
                     Layout.fillWidth: true
                     spacing: 8
 
@@ -1843,6 +1886,7 @@ FocusScope {
                 }
 
                 Flow {
+                    visible: !root.selected.profile
                     Layout.fillWidth: true
                     spacing: 4
 
@@ -2431,6 +2475,7 @@ FocusScope {
                     width: (rail.height - 42) / 1.5
                     height: rail.height
                     title: modelData
+                    subtitle: modelData.profile?.role || ""
                     highlighted: root.sameTitle(root.selected, modelData)
                     onClicked: {
                         rail.forceActiveFocus();
@@ -2446,7 +2491,7 @@ FocusScope {
                 objectName: "mediaEmptyState"
                 anchors.centerIn: parent
                 visible: !root.loading && !root.titles.length
-                text: root.error ? "" : root.localMode ? (search.text.trim() || Object.values(root.filters).some(Boolean) ? "No matching library titles." : "No local titles yet.") : root.favorites ? "No saved favorites yet." : "No matching titles."
+                text: root.error ? "" : root.localMode ? (search.text.trim() || Object.values(root.filters).some(Boolean) ? "No matching library titles." : "No local titles yet.") : root.favorites ? "No saved favorites yet." : root.searchBy ? "No matching profiles." : "No matching titles."
                 color: MovieStyle.muted
             }
         }

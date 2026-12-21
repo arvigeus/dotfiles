@@ -361,6 +361,115 @@ def normalize_author(doc, requested_id):
     }
 
 
+MANGA_FIELDS = """id format isAdult title { english romaji } coverImage { large }
+startDate { year } description(asHtml:false)
+staff(perPage:5,sort:RELEVANCE) { edges { role node { id name { full } } } }"""
+
+
+def manga_book(node):
+    authors = []
+    for edge in node['staff']['edges']:
+        if re.search('story|art|author|illustrat', edge['role'], re.I):
+            person = edge['node']
+            authors.append(
+                dict(
+                    id=f'anilist:staff:{person["id"]}',
+                    name=person['name']['full'],
+                    source='anilist',
+                )
+            )
+    return dict(
+        id=f'manga:{node["id"]}',
+        title=node['title'].get('english') or node['title']['romaji'],
+        source='anilist',
+        authors=authors,
+        coverSmall=(node.get('coverImage') or {}).get('large') or '',
+        description=node.get('description') or '',
+        firstPublishYear=(node.get('startDate') or {}).get('year'),
+    )
+
+
+def profile_card(person):
+    return dict(
+        id='profile:' + person['id'],
+        title=person['name'],
+        coverSmall=person.get('image') or '',
+        profile=person,
+    )
+
+
+def manga_search(mode, query, offset):
+    from spaces.movies.backend import anilist, anilist_people, MediaError
+
+    page = offset // 25 + 1
+    try:
+        if mode == 'manga':
+            data = anilist(
+                """query($q:String!, $page:Int!) {
+              Page(page:$page,perPage:25) {pageInfo {hasNextPage}
+              media(type:MANGA,format:MANGA,isAdult:false,search:$q) {"""
+                + MANGA_FIELDS
+                + """}}}""",
+                dict(q=query, page=page),
+            )['Page']
+            items = [manga_book(node) for node in data['media']]
+            more = data['pageInfo']['hasNextPage']
+        else:
+            people, more = anilist_people(mode, query, page)
+            items = [profile_card(person | dict(source='anilist')) for person in people]
+    except MediaError as exc:
+        raise BooksError(str(exc)) from exc
+    return dict(items=items, next=str(offset + 25) if more else '')
+
+
+def manga_credits(person, offset):
+    from spaces.movies.backend import anilist, MediaError
+
+    match = re.fullmatch(r'anilist:(staff|character):([0-9]+)', person.get('id', ''))
+    if not match:
+        raise BooksError('Invalid AniList profile.')
+    staff = match[1] == 'staff'
+    query = """query($id:Int!, $page:Int!) {
+      person:%s(id:$id){name {full} image {large} description(asHtml:false)
+      works:%s(type:MANGA,page:$page,perPage:25,sort:[START_DATE_DESC]){
+      pageInfo {hasNextPage} edges { %s node {%s} } } }
+    }""" % (
+        'Staff' if staff else 'Character',
+        'staffMedia' if staff else 'media',
+        'staffRole' if staff else 'characterRole',
+        MANGA_FIELDS,
+    )
+    try:
+        profile = anilist(query, dict(id=int(match[2]), page=offset // 25 + 1)).get(
+            'person'
+        )
+    except MediaError as exc:
+        raise BooksError(str(exc)) from exc
+    if not profile:
+        raise BooksError('AniList profile unavailable.')
+    works = profile['works']
+    items = []
+    for edge in works['edges']:
+        node = edge.get('node')
+        if node and not node.get('isAdult') and node.get('format') == 'MANGA':
+            items.append(
+                manga_book(node)
+                | dict(
+                    role=edge.get('staffRole')
+                    or (edge.get('characterRole') or '').title()
+                )
+            )
+    return dict(
+        items=items,
+        next=str(offset + 25) if works['pageInfo']['hasNextPage'] else '',
+        profile=dict(
+            name=profile['name']['full'],
+            image=(profile.get('image') or {}).get('large') or '',
+            biography=profile.get('description') or '',
+        ),
+    )
+
+
 class BooksBackend:
     def __init__(self, config=CONFIG, data=DATA, cache=CACHE, request=None):
         self.config_path = Path(config)
@@ -637,15 +746,46 @@ class BooksBackend:
         except BooksError:
             if stale:
                 return self._marked(stale) | {
-                    'warning': 'Open Library is temporarily unavailable. Showing saved results.'
+                    'warning': 'Catalogue unavailable. Showing saved results.'
                 }
             raise
 
-    def _fetch_browse(self, query, filters, offset):
+    def _fetch_browse(self, query, filters, offset, *, author_key=None):
+        mode = filters.get('searchBy')
+        if query and mode in ('manga', 'staff', 'characters'):
+            return manga_search(mode, query, offset)
+        if query and mode == 'author':
+            data = self.request(
+                '/search/authors.json', dict(q=query, limit=PAGE_SIZE, offset=offset)
+            )
+            items = []
+            for row in data.get('docs', []):
+                match = AUTHOR_ID.fullmatch(str(row.get('key')))
+                if match and row.get('name'):
+                    identifier = match[1]
+                    items.append(
+                        profile_card(
+                            dict(
+                                id=identifier,
+                                name=row['name'],
+                                role=row.get('top_work') or row.get('birth_date') or '',
+                                image=f'https://covers.openlibrary.org/a/olid/{identifier}-M.jpg?default=false',
+                            )
+                        )
+                    )
+            following = offset + PAGE_SIZE
+            return dict(
+                items=items,
+                next=str(following) if following < data.get('numFound', 0) else '',
+            )
         clauses = []
         if filters.get('scans'):
             clauses.append('ebook_access:public')
-        if query.startswith(('http://', 'https://')):
+        if author_key:
+            clauses.append('author_key:' + author_key)
+        elif query and mode in ('title', 'subject', 'isbn'):
+            clauses.append(f'{mode}:"{escape_search_term(query)}"')
+        elif query.startswith(('http://', 'https://')):
             url = urllib.parse.urlsplit(query)
             host = (url.hostname or '').removeprefix('www.')
             path = url.path
@@ -826,6 +966,10 @@ class BooksBackend:
             raise
 
     def author_works(self, request):
+        if (request.get('author') or {}).get('source') == 'anilist':
+            return manga_credits(
+                request['author'], max(0, int(request.get('offset') or 0))
+            )
         person = request.get('author') or {}
         if not isinstance(person, dict) or person.get('source') == 'provider':
             raise BooksError('Provider offers cannot be used as Open Library authors.')
@@ -845,6 +989,13 @@ class BooksBackend:
                 )
             }
 
+        filters = request.get('filters') or {}
+        if filters:
+            return with_author(
+                self._fetch_browse(
+                    '', {'sort': 'relevance'} | filters, offset, author_key=identifier
+                )
+            )
         key = f'author-works:{identifier}:{offset}'
         cached = self.get_cache(key, SEARCH_TTL)
         if cached and not request.get('refresh'):

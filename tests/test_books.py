@@ -48,6 +48,61 @@ class BooksBackendTests(unittest.TestCase):
             'openLibraryUrl': 'https://openlibrary.org/works/OL100W',
         }
 
+    def test_author_results_keep_distinct_ids_and_filter_their_works(self):
+        docs = [dict(key=k, name='Alex') for k in ('OL1A', 'OL2A', 'OL3W')]
+        with patch.object(
+            self.backend,
+            'request',
+            side_effect=[dict(docs=docs, numFound=3), dict(docs=[])],
+        ) as api:
+            rows = self.backend.browse(
+                dict(query='Alex', filters=dict(searchBy='author'))
+            )['items']
+            self.assertEqual([row['profile']['id'] for row in rows], ['OL1A', 'OL2A'])
+            self.backend.author_works(
+                dict(
+                    author=rows[1]['profile'], filters=dict(scans=True, language='eng')
+                )
+            )
+        self.assertEqual(api.call_args_list[0].args[0], '/search/authors.json')
+        self.assertEqual(
+            api.call_args.args[1]['q'],
+            'ebook_access:public AND author_key:OL2A AND language:eng',
+        )
+
+    def test_scoped_search(self):
+        with patch.object(self.backend, 'request', return_value=dict(docs=[])) as api:
+            for mode in ('isbn', 'title', 'subject'):
+                self.backend.browse(dict(query='Sam', filters=dict(searchBy=mode)))
+                self.assertEqual(api.call_args.args[1]['q'], f'{mode}:"Sam"')
+
+    def test_manga_staff_credits(self):
+        staff = dict(id=3, name=dict(full='Sam'), primaryOccupations=['Writer'])
+        manga = dict(
+            id=5,
+            format='MANGA',
+            title=dict(romaji='Example'),
+            staff=dict(edges=[dict(role='Story', node=staff)]),
+        )
+        works = dict(
+            pageInfo=dict(hasNextPage=False),
+            edges=[dict(node=manga, staffRole='Story')],
+        )
+        with patch(
+            'spaces.movies.backend.anilist',
+            side_effect=[
+                dict(Page=dict(results=[staff], pageInfo=dict(hasNextPage=True))),
+                dict(person=staff | dict(works=works)),
+            ],
+        ):
+            page = self.backend.browse(
+                dict(query='Sam', filters=dict(searchBy='staff'))
+            )
+            self.assertEqual(page['next'], '25')
+            result = self.backend.author_works(dict(author=page['items'][0]['profile']))
+        self.assertEqual(result['items'][0]['id'], 'manga:5')
+        self.assertEqual(result['items'][0]['authors'][0]['id'], 'anilist:staff:3')
+
     def fixture(self, name):
         return json.loads((self.fixtures / name).read_text())
 

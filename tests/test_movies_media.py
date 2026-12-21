@@ -47,6 +47,68 @@ class MediaTests(unittest.TestCase):
         )
         self.movie = dict(id='tt123', imdbId='tt123', kind='movie', title='Movie')
 
+    def test_people_search_separates_profiles_and_titles(self):
+        self.configure(dict(tmdb_key='test'))
+        request = dict(kind='movie', query='Sam', filters=dict(searchBy='people'))
+        with patch.object(
+            self.backend,
+            'tmdb',
+            return_value=dict(results=[dict(id=3, name='Sam')], total_pages=2),
+        ) as api:
+            page = self.backend.browse(request)
+            api.assert_called_once_with(
+                'search/person', query='Sam', page=1, include_adult='false'
+            )
+        self.assertEqual(page['next'], '2')
+        self.assertEqual(page['items'][0]['profile']['id'], 'tmdb:3')
+        self.assertEqual(self.backend.snapshot(request), page)
+        self.assertIsNone(self.backend.snapshot(request | dict(filters={})))
+
+    def test_tvmaze_people_without_keys(self):
+        self.configure({})
+        show = dict(_embedded=dict(show=dict(id=17, name='Example')))
+        with patch.object(
+            m,
+            'http',
+            side_effect=[
+                [dict(person=dict(id=3, name='Sam'))],
+                dict(name='Sam'),
+                [show],
+                [show | dict(type='Director')],
+            ],
+        ):
+            page = self.backend.browse(
+                dict(kind='tv', query='Sam', filters=dict(searchBy='people'))
+            )
+            person = self.backend.person(dict(person=page['items'][0]['profile']))
+        self.assertEqual(person['credits'][0]['roles'], ['Actor', 'Director'])
+
+    def test_character_search_and_credits(self):
+        character = dict(name=dict(full='Sam'), id=1)
+        node = dict(
+            type='ANIME', id=1, idMal=123, title=dict(romaji='Example'), format='MOVIE'
+        )
+        details = character | dict(
+            characterMedia=dict(edges=[dict(node=node, characterRole='MAIN')])
+        )
+        with patch.object(
+            m,
+            'anilist',
+            side_effect=[
+                dict(Page=dict(results=[character], pageInfo=dict(hasNextPage=False))),
+                dict(Character=details),
+            ],
+        ):
+            page = self.backend.browse(
+                dict(
+                    kind='movie',
+                    query='Sam',
+                    filters=dict(genre='Anime', searchBy='characters'),
+                )
+            )
+            profile = self.backend.person(dict(person=page['items'][0]['profile']))
+        self.assertEqual(profile['credits'][0]['roles'], ['Main'])
+
     def configure(self, value):
         value = dict(value)
         entries = []

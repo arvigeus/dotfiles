@@ -349,8 +349,78 @@ fragment Work on Media { id idMal isAdult type title { english romaji native }
  format startDate { year } coverImage { large } }"""
 
 
-def staff_profile(staff_id, page):
-    data = anilist(STAFF_QUERY, dict(id=staff_id, page=page)).get('Staff')
+def anilist_people(mode, query, page):
+    field = {'characters': 'characters', 'staff': 'staff'}[mode]
+    occupations = 'primaryOccupations' if mode == 'staff' else ''
+    data = anilist(
+        f"""query($q:String!, $page:Int!) {{
+        Page(page:$page,perPage:25) {{
+          pageInfo {{hasNextPage}}
+          results:{field}(search:$q) {{id name {{full native}} image {{medium}} {occupations}}}
+        }}
+    }}""",
+        dict(q=query, page=page),
+    )['Page']
+    rows = []
+    for person in data['results']:
+        name = person['name']
+        identifier = str(person['id'])
+        category = 'staff' if mode == 'staff' else 'character'
+        rows.append(
+            dict(
+                id=f'anilist:{category}:{identifier}',
+                name=name.get('full') or name.get('native') or 'Unknown',
+                image=(person.get('image') or {}).get('medium') or '',
+                role=', '.join(person.get('primaryOccupations') or [])
+                or name.get('native')
+                or '',
+                url=f'https://anilist.co/{category}/{identifier}',
+            )
+        )
+    return rows, data['pageInfo']['hasNextPage']
+
+
+CHARACTER_QUERY = """query($id:Int!, $page:Int!) {
+ Character(id:$id) {
+  name { full native alternative } image { large } description(asHtml:false)
+  characterMedia:media(type:ANIME,page:$page,perPage:25,sort:[START_DATE_DESC]) {
+   pageInfo { hasNextPage } edges { characterRole node { id idMal isAdult type
+   title { english romaji native } format startDate { year } coverImage { large } } }
+  }
+ }
+}"""
+
+
+def maze_profile(identifier):
+    data = http(f'{TVMAZE}/people/{identifier}')
+    credits = []
+    for section in ('cast', 'crew'):
+        rows = http(
+            f'{TVMAZE}/people/{identifier}/{section}credits', dict(embed='show')
+        )
+        for row in rows:
+            show = (row.get('_embedded') or {}).get('show')
+            if show:
+                credits.append(
+                    public_title(show, True) | dict(roles=[row.get('type') or 'Actor'])
+                )
+    return dict(
+        name=data['name'],
+        image=(data.get('image') or {}).get('medium') or '',
+        biography=' · '.join(
+            filter(
+                None, [data.get('birthday'), (data.get('country') or {}).get('name')]
+            )
+        ),
+        credits=credits,
+    )
+
+
+def staff_profile(staff_id, page, character=False):
+    category = 'character' if character else 'staff'
+    data = anilist(
+        CHARACTER_QUERY if character else STAFF_QUERY, dict(id=staff_id, page=page)
+    ).get(category.title())
     if not data:
         raise MediaError('AniList profile unavailable.')
     name = data.get('name') or {}
@@ -382,7 +452,9 @@ def staff_profile(staff_id, page):
                 anilist_title(node, anime_kind(node.get('format')))
                 | dict(roles=[], characters=[]),
             )
-            row['roles'].append(edge.get('staffRole') or 'Voice')
+            row['roles'].append(
+                edge.get('staffRole') or (edge.get('characterRole') or 'Voice').title()
+            )
             row['characters'].extend(
                 c['name']['full']
                 for c in edge.get('characters') or []
@@ -394,7 +466,7 @@ def staff_profile(staff_id, page):
         biography=' · '.join(filter(None, facts))
         + '\n\n'
         + (data.get('description') or ''),
-        url=f'https://anilist.co/staff/{staff_id}',
+        url=f'https://anilist.co/{category}/{staff_id}',
         credits=list(credits.values()),
         nextPage=page + 1 if more else 0,
     )
@@ -701,7 +773,9 @@ class Backend:
 
     def browse_key(self, kind, query, filters, page):
         fields = [kind, query, filters, page]
-        if filters.get('genre') == 'Anime':
+        if filters.get('searchBy') == 'people':
+            fields.append('tmdb' if self.config().get('tmdb_key') else 'tvmaze')
+        elif filters.get('genre') == 'Anime':
             client_id = self.mal_client_id()
             fields.append(
                 'anime:v2:' + (self.client_tag(client_id) if client_id else 'anilist')
@@ -750,12 +824,66 @@ class Backend:
             return public_title(http(TVMAZE + '/shows/' + value), True)
         return None
 
+    def people_page(self, kind, mode, q, token):
+        page = max(1, int(token or 1))
+        more = False
+        if mode in ('staff', 'characters'):
+            people, more = anilist_people(mode, q, page)
+        elif self.config().get('tmdb_key'):
+            data = self.tmdb('search/person', query=q, page=page, include_adult='false')
+            more = page < min(data.get('total_pages', 1), 500)
+            people = [
+                dict(
+                    id=f'tmdb:{p["id"]}',
+                    name=p['name'],
+                    image=image_url(p.get('profile_path'), 'w185'),
+                    role=p.get('known_for_department', ''),
+                )
+                for p in data['results']
+            ]
+        elif kind == 'tv':
+            rows = http(TVMAZE + '/search/people', dict(q=q))
+            people = [
+                dict(
+                    id=f'maze-person:{p["id"]}',
+                    name=p['name'],
+                    image=(p.get('image') or {}).get('medium') or '',
+                    role=p.get('birthday') or '',
+                )
+                for p in (row['person'] for row in rows)
+            ]
+        else:
+            raise MediaError('Movie people search requires TMDB.')
+        return dict(
+            items=[
+                dict(
+                    id='profile:' + p['id'],
+                    title=p['name'],
+                    poster=p['image'],
+                    profile=p,
+                )
+                for p in people
+            ],
+            next=str(page + 1) if more else '',
+        )
+
     def browse(self, r):
         kind = r.get('kind', 'movie')
         q = r.get('query', '').strip()
         f = r.get('filters', {})
         token = r.get('page', '')
         anime = f.get('genre') == 'Anime'
+        mode = f.get('searchBy')
+        if (
+            q
+            and not r.get('favorites')
+            and mode in (('characters', 'staff') if anime else ('people',))
+        ):
+            key = self.browse_key(kind, q, f, token)
+            cached = self.get(key, 900)
+            if cached and not r.get('refresh'):
+                return cached
+            return self.put(key, self.people_page(kind, mode, q, token))
         if (
             q.startswith(('https://', 'http://'))
             and not token
@@ -1772,11 +1900,24 @@ class Backend:
             r'https://anilist.co/staff/([0-9]+)', person.get('url') or ''
         )
         page = max(1, int(r.get('page', 1)))
-        key = f'staff:{staff[1]}:{page}' if staff else 'person:v3:' + id
+        character = re.fullmatch(
+            r'https://anilist.co/character/([0-9]+)', person.get('url') or ''
+        )
+        key = (
+            f'staff:{staff[1]}:{page}'
+            if staff
+            else f'character:{character[1]}:{page}'
+            if character
+            else 'person:v3:' + id
+        )
         cached = self.get(key, 86400)
         if cached:
             return cached
         result = staff_profile(int(staff[1]), page) if staff else None
+        if character:
+            result = staff_profile(int(character[1]), page, True)
+        if re.fullmatch(r'maze-person:[0-9]+', id):
+            result = maze_profile(int(id.split(':')[1]))
         if id.startswith('nm'):
             found = self.tmdb('find/' + id, external_source='imdb_id').get(
                 'person_results', []
@@ -2024,6 +2165,7 @@ class Backend:
             animeProviders=[
                 source['name'] for source in self.config().get('anime_sources', [])
             ],
+            hasTmdb=bool(self.config().get('tmdb_key')),
             genres=list(TMDB_GENRES[r.get('kind', 'movie')]),
         )
 
