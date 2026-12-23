@@ -24,6 +24,8 @@
         "python",
         "ffmpeg",
         "whisper-cpp",
+        "tesseract",
+        "tesseract-data-eng",
         "mpv",
         "mpv-mpris",
         "python-requests",
@@ -40,6 +42,7 @@
         ],
         "aur_packages": [
             "wallpiper-hyprland",
+            "wlrctl",
             "voxtype-bin"
         ]
     }

@@ -46,6 +46,164 @@ def headers(kind):
     return message
 
 
+class DesktopInputTests(unittest.TestCase):
+    def test_voice_phrase_only_for_explicit_auto_commands(self):
+        for confirmation in (
+            'Confirm blue.',
+            'Yes',
+            'Confirm pink',
+            'do not confirm blue',
+        ):
+            with (
+                mock.patch.object(
+                    helper, 'record', return_value=(Path('voice.wav'), '')
+                ),
+                mock.patch.object(helper, 'connect'),
+                mock.patch.object(
+                    helper, 'transcribe', side_effect=['Press tab.', confirmation]
+                ),
+                mock.patch.object(
+                    helper, 'active_window', return_value=('0x1', 'editor', 'note')
+                ),
+                mock.patch.object(helper, 'ROUTER', replies={}),
+                mock.patch.object(helper, 'emit') as emit,
+                mock.patch.object(
+                    helper.uuid, 'uuid4', return_value=mock.Mock(hex='0abc')
+                ),
+                mock.patch.object(helper, 'run', return_value=(0, b'', b'')) as run,
+            ):
+                helper.turn(dict(listen='auto', behavior='assistant'))
+                card = next(
+                    call.args[0]['activity']
+                    for call in emit.call_args_list
+                    if call.args[0]['type'] == 'tool'
+                )
+                self.assertEqual(card['phrase'], 'confirm blue')
+                if confirmation == 'Confirm blue.':
+                    run.assert_called_once_with(['wtype', '-k', 'Tab'], data=None)
+                else:
+                    run.assert_not_called()
+
+    def test_labels_and_keys(self):
+        self.assertEqual(
+            helper.input_command('Click on Join the conversation.'),
+            dict(action='click', label='Join the conversation'),
+        )
+        self.assertEqual(
+            helper.input_command('Press shift tab.'),
+            dict(action='shortcut', key='press shift tab'),
+        )
+        self.assertIsNone(helper.input_command('press ctrl alt delete'))
+        self.assertIsNone(helper.input_command('click'))
+
+    def test_visible_target(self):
+        t = helper.targeting
+        line = '5\t1\t1\t1\t1\t1\t20\t16\t40\t16\t93\tJoin'
+        self.assertEqual(t.locate(line, 'join'), (40, 24))
+        for invalid in (line + '\n' + line, line.replace('93', '20'), ''):
+            with self.assertRaises(ValueError):
+                t.locate(invalid, 'join')
+        monitor = dict(
+            x=2048, y=-160, width=200, height=200, scale=2, transform=0, name='DP-3'
+        )
+        win = dict(at=[2058, -150], size=[80, 60])
+        image = b'P6\n80 60\n255\n' + bytes(80 * 60 * 3)
+        run = mock.Mock(side_effect=[(0, image, b''), (0, line.encode(), b'')])
+        marker, point = t.find(run, 'join', monitor, win)
+        self.assertEqual(marker, dict(x=500, y=340, output='DP-3'))
+        self.assertEqual(point[:2], (2098, -126))
+        with mock.patch.object(t.shutil, 'which', return_value='wlrctl'):
+            for patch, cursor in (
+                (b'changed', None),
+                (point[2], b'{"x":1,"y":2}'),
+                (point[2], b'{"x":2098,"y":-126}'),
+            ):
+                run = mock.Mock(
+                    side_effect=[
+                        (0, patch, b''),
+                        (0, b'ok', b''),
+                        (0, cursor, b''),
+                        (0, b'', b''),
+                    ]
+                )
+                if cursor == b'{"x":2098,"y":-126}':
+                    t.click(run, point, lambda: True)
+                    run.assert_called_with(['wlrctl', 'pointer', 'click', 'left'])
+                else:
+                    with self.assertRaises(ValueError):
+                        t.click(run, point, lambda: True)
+                    self.assertFalse(
+                        any(call.args[0][0] == 'wlrctl' for call in run.call_args_list)
+                    )
+
+    def test_commands(self):
+        for text in ('Page down', 'Pip, please scroll down.', 'Could you scroll down?'):
+            self.assertEqual(helper.input_command(text), dict(action='page_down'))
+        self.assertEqual(
+            helper.input_command('Type: Hi!'), dict(action='type', text='Hi!')
+        )
+        for text in (
+            'How do I type in a browser?',
+            'type of keyboard',
+            'Type',
+            'Scroll down and click',
+        ):
+            self.assertIsNone(helper.input_command(text))
+
+    @mock.patch.object(helper, 'connect', side_effect=RuntimeError('chat'))
+    @mock.patch.object(helper, 'send_input')
+    def test_direct_input_respects_behavior_and_screen(self, send, connect):
+        for options in (dict(behavior='friend'), dict(behavior='quiet', screen=True)):
+            with (
+                self.assertRaisesRegex(RuntimeError, 'chat'),
+                mock.patch.object(helper, 'emit'),
+            ):
+                helper.turn(dict(text='Type hello', **options))
+        send.assert_not_called()
+
+    @mock.patch.object(helper, 'emit')
+    @mock.patch.object(helper, 'run', return_value=(0, b'', b''))
+    @mock.patch.object(helper, 'active_window')
+    def test_approval_and_focus(self, window, run, emit):
+        target = ('0x1', 'editor', 'note')
+        window.side_effect = [
+            target,
+            target,
+            ('0x2', 'editor', 'note'),
+            target,
+            target,
+            target,
+            target,
+        ]
+        args = dict(action='type', text='-k Return')
+        allow = mock.Mock(return_value=(True, ''))
+        self.assertIn('error', helper.send_input(args, lambda _: (False, 'Denied')))
+        self.assertIn('error', helper.send_input(args, allow))
+        run.assert_not_called()
+        helper.send_input(args, allow)
+        run.assert_called_once_with(['wtype', '-'], data=b'-k Return')
+        helper.send_input(dict(action='page_down'), allow)
+        run.assert_called_with(['wtype', '-k', 'Next'], data=None)
+        for text in ('', 'a\nb', 'x' * 501, 'a\tb'):
+            with self.assertRaises(ValueError):
+                helper.send_input(dict(action='type', text=text), allow)
+
+    @mock.patch.object(helper, 'intent')
+    @mock.patch.object(helper.assistant, 'request')
+    @mock.patch.object(helper.Files, 'message_content')
+    @mock.patch.object(helper, 'screenshot')
+    @mock.patch.object(helper, 'focused_output', return_value='DP-1')
+    def test_point(self, output, screenshot, content, request, intent):
+        response = request.return_value.__enter__.return_value
+        for pos in ({}, {'x': True, 'y': 0}, {'x': 1001, 'y': 1}, {'x': 0, 'y': 500}):
+            response.read.return_value = json.dumps(
+                dict(choices=[dict(message=dict(content=json.dumps(pos)))])
+            )
+            helper.look('', 'model', dict(labels=['vision']), 'search', point=True)
+        screenshot.assert_called_with('DP-1')
+        intent.assert_called_once_with('highlight', dict(output='DP-1', x=0, y=500))
+
+
 class HelperTextTests(unittest.TestCase):
     def test_voice_turn_starts_the_model_server_while_transcribing(self):
         path = Path('question.wav')
@@ -478,6 +636,12 @@ case " $* " in
 esac
 """
 STUBS = {
+    'hyprctl': """#!/bin/sh
+echo '{"address":"0x1","class":"editor","title":"Notes"}'
+""",
+    'wtype': """#!/bin/sh
+cat > "$XDG_RUNTIME_DIR/typed"
+""",
     # The router's user unit is active unless a test says otherwise; starting
     # it is refused, so a test never reaches a real service.
     'systemctl': """#!/bin/sh
@@ -732,6 +896,47 @@ class HelperProcessTests(unittest.TestCase):
                 )
                 self.assertEqual(args[args.index('-l') + 1], 'en')
                 self.assertIn('reply', [event['type'] for event in events])
+
+    def test_literal_input_bypasses_a_refusing_model(self):
+        with fake_router(
+            [text_stream('I cannot interact with applications.')]
+        ) as router:
+            events = self.events(
+                self.start(
+                    dict(
+                        op='turn',
+                        text='Can you type “Good morning”?',
+                        behavior='assistant',
+                    ),
+                    router.port,
+                ),
+                approve=True,
+            )
+        self.assertEqual((self.runtime / 'typed').read_text(), 'Good morning')
+        self.assertEqual(
+            next(e['text'] for e in events if e['type'] == 'reply'), 'Sent.'
+        )
+
+    def test_keyboard_input_waits_for_approval(self):
+        for allowed in (False, True):
+            script = [
+                tool_stream('send_input', dict(action='type', text='A note')),
+                text_stream('Finished.'),
+            ]
+            with fake_router(script) as router:
+                events = self.events(
+                    self.start(
+                        dict(op='turn', text='Enter a note for me', behavior='quiet'),
+                        router.port,
+                    ),
+                    approve=allowed,
+                )
+            states = [e['activity']['state'] for e in events if e['type'] == 'tool']
+            self.assertEqual(
+                states, ['pending_approval', 'completed' if allowed else 'rejected']
+            )
+            self.assertEqual((self.runtime / 'typed').exists(), allowed)
+        self.assertEqual((self.runtime / 'typed').read_text(), 'A note')
 
     def test_assistant_file_changes_wait_for_a_click_and_a_refusal_runs_nothing(self):
         target = self.root / 'note.txt'
@@ -1689,6 +1894,7 @@ class CompanionAppTests(unittest.TestCase):
         )
         (root / 'companion/companion.py').write_text(STUB_HELPER)
         support.floating_window(root / 'companion/CompanionWindow.qml')
+        support.floating_window(root / 'companion/Companion.qml')
         support.floating_window(root / 'companion/Composer.qml', width=640, height=520)
         (root / 'picker-fixture').mkdir()
         (root / 'picker-fixture/notes file.txt').write_text(

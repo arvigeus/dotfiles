@@ -169,9 +169,32 @@ Spaces (or open albums, series and games there), control music, change the
 volume, switch windows, set timers, check the weather, read notifications or look
 at the screen when asked, search the web, and remember things in
 `~/.local/share/companion/memory.md`.
-Assistant and Quiet can also inspect the system and read files; commands and file
-writes run only after you click **Run it** or **Write it** on the exact
-preview. Speech never approves anything.
+Playful, Assistant and Quiet can inspect the system and read files. Commands
+and file writes always require a click on the preview.
+
+**Hands-free control** works in Playful and Assistant. Tap **Win+Space**
+once, then give one command at a time. Check the target and say the exact
+confirmation phrase on Pip’s card. Wait for Pip to listen again. Anyone
+near the microphone can confirm. Tap **Win+Space** again to stop.
+
+- Say “Click Join the conversation” using the visible English label, then
+  “Type good morning” when the field is focused. Everything after “type”
+  is literal, up to 500 characters on one line. “Press Enter” can submit a form.
+- Try “Press Tab”, “Press Shift Tab”, “Press Escape”, “Scroll down” or
+  “Scroll up”. Scrolling sends a page key.
+- In a browser, try “New tab”, “Next tab”, “Previous tab”, “Focus address bar”,
+  “Find on page”, “Go back” or “Go forward”. These send keyboard shortcuts
+  to the focused app.
+- “Highlight Join the conversation” previews a matching label. If several
+  match, use a longer phrase. With a vision model, “Where is the export
+  button?” can also mark an estimate for five seconds.
+
+These controls work in the message box and Quiet too. Typed and held requests
+use click approval. Keep the intended field focused. Pip checks the window
+but cannot tell which field receives keys. Avoid dictating secrets.
+
+These features draw on [OpenSky](https://github.com/saadkamal/opensky)
+([reference commit and integration notes](ARCHITECTURE.md#desktop-guidance-and-input)).
 
 Pip folds its leaves during a focus session and stretches at the break. Its
 playful reactions pause during Do Not Disturb, microphone use by other apps,

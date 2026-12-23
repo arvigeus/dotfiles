@@ -191,6 +191,7 @@
             "pi-coding-agent-bin",
             "arkenfox-user.js",
             "wallpiper-hyprland",
+            "wlrctl",
             "voxtype-bin",
             "itch-setup-bin",
             "legendary",
@@ -1930,6 +1931,10 @@
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/companion/companion.py",
                 "target": "home/.config/quickshell/desktop/companion/companion.py"
+            },
+            {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/companion/targeting.py",
+                "target": "home/.config/quickshell/desktop/companion/targeting.py"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/companion/transcriber.py",
@@ -4229,6 +4234,8 @@
         "python",
         "ffmpeg",
         "whisper-cpp",
+        "tesseract",
+        "tesseract-data-eng",
         "mpv",
         "mpv-mpris",
         "python-requests",
@@ -4376,8 +4383,6 @@
         "perl-image-exiftool",
         "mkvtoolnix-gui",
         "gimagereader-qt",
-        "tesseract",
-        "tesseract-data-eng",
         "tesseract-data-bul",
         "tesseract-data-vie",
         "ghostscript",

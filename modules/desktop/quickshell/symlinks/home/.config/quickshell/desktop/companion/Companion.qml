@@ -526,8 +526,64 @@ Scope {
         }
     }
 
+    property var marker: null
+
+    Timer {
+        id: markerTimeout
+        interval: 5000
+        onTriggered: root.marker = null
+    }
+
+    LazyLoader {
+        active: !!root.marker && root.shown && root.focusedScreen?.name === root.marker?.output
+        PanelWindow {
+            screen: root.focusedScreen
+            color: "transparent"
+            exclusionMode: ExclusionMode.Ignore
+            WlrLayershell.layer: WlrLayer.Overlay
+            WlrLayershell.namespace: "companion-highlight"
+            mask: Region {}
+            anchors.left: true
+            anchors.top: true
+            implicitWidth: 48
+            implicitHeight: 48
+            margins.left: Math.max(0, Math.min(screen.width - width, Math.round(screen.width * (root.marker?.x ?? 0) / 1000 - width / 2)))
+            margins.top: Math.max(0, Math.min(screen.height - height, Math.round(screen.height * (root.marker?.y ?? 0) / 1000 - height / 2)))
+
+            Rectangle {
+                anchors.fill: parent
+                radius: width / 2
+                color: "transparent"
+                border.color: "black"
+                border.width: 5
+
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 1
+                    radius: width / 2
+                    color: "transparent"
+                    border.color: Theme.accent
+                    border.width: 3
+                }
+            }
+        }
+    }
+
     // Desktop actions the helper's tools request; each returns a result object.
     function intent(name: string, args: var): var {
+        if (name === "prepare_target") {
+            marker = null;
+            bubbleQuote = false;
+            show("…", 60);
+            return { ready: shown };
+        }
+        if (name === "highlight") {
+            if (!shown || focusedScreen?.name !== args.output)
+                return { error: "Display unavailable" };
+            marker = args;
+            markerTimeout.restart();
+            return { highlighted: true };
+        }
         if (name === "media_control")
             return media(String(args.action ?? "status"));
         if (name === "set_behavior")
@@ -736,6 +792,8 @@ Scope {
             write_file: qsTr("Writing a file…"),
             play_space_result: qsTr("Starting it…"),
             weather: qsTr("Checking the weather…"),
+            point_at: qsTr("Finding the control…"),
+            send_input: qsTr("Sending input…"),
             look_at_screen: qsTr("Looking at the screen…"),
             recent_notifications: qsTr("Checking notifications…"),
             read_selection: qsTr("Reading…"),
@@ -748,6 +806,7 @@ Scope {
     onComposingChanged: if (!composing)
         composerSelection = ""
     onShownChanged: if (!shown) {
+        marker = null;
         cancel();
         dragging = false;
         dancing = false;

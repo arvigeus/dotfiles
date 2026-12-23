@@ -2,8 +2,8 @@ import QtQuick
 import QtQuick.Layouts
 import "../ui"
 
-// Shows exactly what a command or file change would do. Only a click decides;
-// speech never approves anything.
+// Direct hands-free controls can request a spoken confirmation.
+// Commands and file changes always require a click.
 Item {
     id: root
 
@@ -22,13 +22,14 @@ Item {
         spacing: Theme.spacingMedium
 
         ShellText {
-            text: root.command ? qsTr("Run this command?") : qsTr("Write this file?")
+            text: root.activity?.name === "send_input" ? qsTr("Send input to this app?") : root.command ? qsTr("Run this command?") : qsTr("Write this file?")
             font.bold: true
             Layout.fillWidth: true
         }
         ShellText {
             visible: !root.command
             text: root.details.path ?? ""
+            textFormat: Text.PlainText
             color: Theme.muted
             elide: Text.ElideMiddle
             Layout.fillWidth: true
@@ -56,8 +57,8 @@ Item {
             }
         }
         ShellText {
-            visible: root.command
-            text: qsTr("Runs in %1 for up to %2 seconds.").arg(root.activity?.working_directory ?? "~").arg(root.activity?.timeout_seconds ?? 30)
+            visible: root.command || !!root.activity?.phrase
+            text: root.activity?.phrase ? qsTr("Say “%1” or click below.").arg(root.activity.phrase) : qsTr("Runs in %1 for up to %2 seconds.").arg(root.activity?.working_directory ?? "~").arg(root.activity?.timeout_seconds ?? 30)
             color: Theme.muted
             font.pixelSize: Theme.smallFontSize
             wrapMode: Text.Wrap
@@ -73,7 +74,7 @@ Item {
             }
             ShellButton {
                 objectName: "approvalAllow"
-                text: root.command ? qsTr("Run it") : qsTr("Write it")
+                text: root.activity?.name === "send_input" ? qsTr("Send it") : root.command ? qsTr("Run it") : qsTr("Write it")
                 idleColor: Theme.accentSurface
                 onClicked: root.decided(true)
             }

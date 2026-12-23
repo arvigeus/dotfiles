@@ -671,7 +671,7 @@ and a `HyprlandFocusGrab`. Clicking elsewhere clears the grab and closes them.
 
 Pending command and file-change approvals expand the speech bubble to show the
 operation preview, command directory and deadline, with explicit deny and
-approve buttons. Only the buttons decide; Pip's speech never approves an action.
+approve buttons. Only the buttons decide command and file-change requests.
 
 Wayland gives clients no pointer position outside their surfaces. While the
 pointer is in use, the companion asks Hyprland's request socket for `j/cursorpos`:
@@ -921,6 +921,47 @@ remain manual: audible playback, microphone capture, global shortcut release
 events, drag and drop onto the layer surface, frame cost on Hyprland, and the
 transcriber units' activation, idle stop and GPU selection after apply
 (`systemctl --user status desktop-transcriber.service`).
+
+### Desktop guidance and input
+
+Design credit goes to Saad Kamal’s [OpenSky at
+`20b21ac1b82d2a05b92a70ff3d1d26b76f81ac3a`](https://github.com/saadkamal/opensky/tree/20b21ac1b82d2a05b92a70ff3d1d26b76f81ac3a).
+For later ports, compare changes in `app/pointing.js`, `app/pointer.js`,
+`app/linux.js` and `test/keyboard-approval.test.js` against that revision.
+Pip implements these ideas independently in Python and QML, so upstream
+commits need manual adaptation.
+
+`point_at` uses the local vision request from `look_at_screen`. The helper
+validates both coordinates on a 0–1000 scale and passes the captured output
+name to the shell. A temporary input-transparent panel maps the point to
+logical screen dimensions. Coordinates never trigger pointer input.
+
+The changes group enables literal English commands in `input_command`
+after transcription or text entry for turns without attachments or screen
+context. They bypass chat generation. The model can request only single-line
+text and page keys through `send_input`. Other keys and clicks require a direct
+command. Keys use fixed `wtype` arguments and text travels over stdin.
+
+Only direct auto-listening requests offer a second recording for the random
+confirmation phrase shown in the card. This checks intent without verifying
+the speaker. A button decision takes precedence. The confirmation transcript
+never becomes another turn. Held, composed and model-initiated requests use
+the existing approval channel. Both paths recheck the Hyprland window address,
+class and title. Focus may still change during delivery.
+
+For direct label requests, `targeting.py` captures the focused window’s visible
+rectangle on the focused output at logical scale with `grim`. English Tesseract
+runs once per request. One matching phrase on a single OCR line with all
+word confidences at least 55 produces a marker. Clicks compare a 24 × 16 pixel
+patch inside the ring after approval, move with `hl.dsp.cursor.move`, check
+cursor position and focus, then run `wlrctl pointer click left`. Popups,
+occlusion and hover effects can change what receives the click. Dispatch
+success does not establish the application outcome.
+
+Run `python3 -B tests/test_companion.py` for mocked controls and the offscreen
+app. For live verification use a disposable Hyprland session with a pointer
+device and two fields. Focus the first, name the second by its placeholder,
+then dictate a line and check the actual contents of both fields.
 
 ## Capture
 
