@@ -10,7 +10,7 @@ sys.path.insert(0, str(support.DESKTOP))
 from spaces.games.backend import GamesBackend
 
 
-def setup(root):
+def setup(root, *, real_library=False):
     movies_setup(root)
     (root / 'spaces/movies/Browser.qml').write_text("""pragma Singleton
 import QtQuick
@@ -60,7 +60,7 @@ QtObject {
             [
                 '    GamesBackend.libraries = lambda self, *args, **kwargs: '
                 + repr(state),
-                '    GamesBackend.library_games = lambda self, request: self._favorite_games("", 0)',
+                '' if real_library else '    GamesBackend.library_games = lambda self, request: self._favorite_games("", 0)',
                 '    GamesBackend.presentation = lambda self, request: {}',
                 '    GamesBackend.protondb = lambda self, request: dict(tier="gold",label="Gold",total=42,url="https://www.protondb.com/app/620")',
                 '    GamesBackend.howlongtobeat = lambda self, request: dict(main=10, extras=15, complete=20, override="", url="https://howlongtobeat.com/game/1")',
@@ -271,7 +271,7 @@ class GamesSpaceTests(unittest.TestCase):
 
     def test_retro_and_web_selection(self):
         def fixture(root):
-            setup(root)
+            setup(root, real_library=True)
             db = GamesBackend(
                 root / 'config/quickshell/desktop/spaces/games/games.json',
                 root / 'data/quickshell/desktop/spaces/games',
@@ -279,7 +279,6 @@ class GamesSpaceTests(unittest.TestCase):
             rom = root / 'Demo.nes'
             rom.write_bytes(b'fixture')
             db._cache_put('retro:files', {str(rom): dict(system='nes', sha='a' * 40)})
-            db.handle(dict(op='web_save', title='Bookmark', url='https://example.org'))
 
         self.run_qml(
             """import QtQuick
@@ -289,17 +288,49 @@ ShellRoot {
  id:root
  InteractionState {id:interactions}
  SpaceHost {id:host;interactionState:interactions}
+ function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
  property int step:0
+ property real genrePosition:0
  Timer {interval:60;running:true;repeat:true;onTriggered:{try{
   if(!root.step){SpaceState.open("games",Quickshell.screens[0]);root.step++;return;}
   const page=host.currentPage;if(!page||page.busy)return;
-  if(root.step===1){page.showMode("retro");root.step++;return;}
+  if(root.step===1){
+   const tabs=page.navigationTabs;
+   if(tabs.length!==3||tabs[2].text!=="Favorites"||tabs[0].text!=="My Games"||tabs[1].text!=="Browse")throw new Error("game tabs");
+   if(!page.retroGame)throw new Error("missing ROM in My Games "+page.error);
+   tabs[2].clicked();
+   if(!tabs[2].highlighted||tabs[0].highlighted)throw new Error("favorites tab");
+   tabs[1].clicked();page.filtersOpen=true;
+   const genre=find(page.toolbarTarget,"genrePicker"),add=find(page.toolbarTarget,"addWebGame");
+   if(!genre.visible||genre.model[1].name!=="Retro"||add.visible)throw new Error("Browse genre or Add game visibility");
+   root.genrePosition=genre.x;
+   genre.currentIndex=1;
+   genre.activated(1);
+   root.step++;return;
+  }
   if(root.step===2){
+   if(Math.abs(find(page.toolbarTarget,"genrePicker").x-root.genrePosition)>1)throw new Error("genre picker moved when entering Retro");
    if(page.detailLoading)return;
    if(!page.retroInfo.installed||page.selected.title!=="Demo")throw new Error("retro selection "+page.error+page.detailError);
-   page.showMode("web");root.step++;return;
+   const add=find(page.toolbarTarget,"addWebGame");
+   if(add.visible)throw new Error("Add game is visible in Browse");
+   page.showMode("library");page.filtersOpen=true;
+
+   if(!add.visible)throw new Error("Add game unavailable under My Games");
+   add.clicked();root.step++;return;
   }
-  if(!page.webGame||page.selected.title!=="Bookmark")throw new Error("web selection "+page.error);
+  if(root.step===3){
+   const popup=Array.from(find(page.toolbarTarget,"addWebGame").data).find(item=>item.objectName==="addWebGamePopup");
+   if(!popup.visible)throw new Error("add popup closed");
+   const url=find(popup.contentItem,"webGameUrl");
+   if(!url.activeFocus)throw new Error("no URL focus");
+   url.text="https://example.org/game";url.accepted();root.step++;return;
+  }
+  if(page.librarySource!=="web")return;
+  if(!page.navigationTabs[0].highlighted||find(page.toolbarTarget,"gameSource").currentText!=="Web"){
+   throw new Error("web source");
+  }
+  if(!page.webGame||page.selected.title!=="example.org")throw new Error("web selection "+page.error);
   SpaceState.close("games");console.log("DISPLAY_PASS");Qt.quit();
  }catch(error){console.error("DISPLAY_FAIL",error);Qt.quit();}}}
  Timer {interval:12000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",root.step);Qt.quit();}}

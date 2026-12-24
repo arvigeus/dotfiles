@@ -4,6 +4,10 @@ Open **Spaces → Games** for Steam/Epic/GOG/itch.io libraries, IGDB discovery, 
 ProtonDB ratings, title artwork, playtime and HowLongToBeat estimates.
 Installed Steam games and public store descriptions work without API keys.
 
+In **My Games**, use **+** to save an HTTPS game URL. The name defaults to the
+hostname. My Games includes saved sites and scanned ROMs alongside store games.
+Use **Filters** to narrow by source or open **Favorites** for starred games.
+
 The header cog opens **Games settings**, with Performance, store connections and
 Tools. Choose an overlay, position, size and frame limit; library games have
 **Settings** for overrides, a preferred store copy, reset and installation
@@ -46,7 +50,7 @@ cached library and does not sign into GOG itself.
 For itch.io, the `gaming/launchers/itch` module supplies the installer for the
 [itch desktop app](https://itch.io/app). Sign in and refresh its library, then
 refresh Games. Cached purchases and bundle games appear alongside installed
-games in My Library. Install opens itch's confirmation; **Manage in itch** handles
+games in My Games. Install opens itch's confirmation; **Manage in itch** handles
 updates and uninstalling. Current itch versions launch installed games directly,
 with performance preferences; older versions use the app's launch confirmation
 and need updating for performance controls. Games uses itch's local cache, so
@@ -71,18 +75,16 @@ saves, Heroic settings and custom Steam artwork need their own backup. See
 
 ### Retro
 
-Put ROMs in `~/Games/ROMs`, select a system under **Retro → Filters** and
-refresh. Refresh scans local files and downloads the selected system's No-Intro
-catalogue when available. Use a system subfolder such as `md/` or `psx/` for
-ambiguous ZIP, BIN and ISO files. Prefer cue sheets for multi-track games.
+Put ROMs in `~/Games/ROMs`, choose **Retro** in Browse's **Genres** selector,
+select a system and refresh. Refresh scans local files and downloads the selected
+system's No-Intro catalogue when available. Use a system subfolder such as `md/`
+or `psx/` for ambiguous ZIP, BIN and ISO files. Prefer cue sheets for multi-track
+games.
 **Setup** shows the emulator and missing dependencies. Enter launches a local
 copy or opens the first compatible web link. Supply your own games and firmware.
 
 Override the folder with `rom_root` in `games.json`. See
 [retro settings](ARCHITECTURE.md#retro) for emulator overrides.
-
-**Web** saves HTTPS bookmarks. Give the game a name and address in Filters.
-Saved games can also appear in Favorites.
 
 **Look up on Hasheous** sends the selected release's SHA-1 to Hasheous.
 A mapped game can use your existing IGDB credentials. **RomM** opens your

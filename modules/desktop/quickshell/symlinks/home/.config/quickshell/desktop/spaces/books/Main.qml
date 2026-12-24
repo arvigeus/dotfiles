@@ -43,11 +43,44 @@ Item {
     property bool localMode: false
     property var localFiles: []
     property bool searchOpen: false
-    readonly property string searchBy: searchOpen && !localMode && !favorites ? (["", "title", "author", "subject", "isbn", "manga", "characters", "staff"][searchMode.currentIndex] || "") : ""
-    readonly property bool mangaSearch: ["manga", "characters", "staff"].includes(searchBy)
-    onSearchOpenChanged: if (!searchOpen)
-        searchMode.currentIndex = 0
+    readonly property bool browsing: !localMode && !favorites
+    readonly property bool manga: sourceChoice.currentIndex === 2
+    readonly property bool archive: sourceChoice.currentIndex === 1
+    readonly property var searchFields: manga ? ["Title", "Characters", "Staff"] : ["All", "Title", "Author", "Subject", "ISBN"]
+    property int fieldIndex: 0
+    readonly property string fieldLabel: searchFields[fieldIndex] || searchFields[0]
+    readonly property string searchBy: browsing && searchOpen && search.text.trim() && fieldIndex ? fieldLabel.toLowerCase() : ""
+    readonly property bool peopleSearch: ["characters", "staff"].includes(searchBy) || (searchBy === "author" && !archive)
+    readonly property var catalogueFilters: archive ? Object.assign({}, filters, {scans: true}) : filters
+    property var savedFilters: ({})
     property bool filtersOpen: false
+    onSearchOpenChanged: if (!searchOpen)
+        fieldIndex = 0
+    function changeSource(index) {
+        sourceChoice.currentIndex = index;
+        fieldIndex = 0;
+        filters = savedFilters[index] || {};
+        syncFilterControls();
+        searchDelay.stop();
+        clearSelection();
+        browse(false, false);
+    }
+    function applyFilters(values) {
+        filters = values;
+        savedFilters[sourceChoice.currentIndex] = values;
+        syncFilterControls();
+        searchDelay.stop();
+        clearSelection();
+        browse(false, false);
+    }
+    function syncFilterControls() {
+        subjectFilter.text = filters.subject || "";
+        languageFilter.text = filters.language || "";
+        minYear.text = filters.minYear || "";
+        maxYear.text = filters.maxYear || "";
+        genreFilter.currentIndex = Math.max(0, genreFilter.model.indexOf(filters.genre));
+        sortFilter.currentIndex = Math.max(0, sortFilter.keys.indexOf(filters.sort));
+    }
     readonly property bool scanOpen: scanDialog.opened
     property alias localScan: scanPanel
     property alias scanPopup: scanDialog
@@ -311,7 +344,7 @@ Item {
             selectBook(books[0]);
         else if (!books.length)
             clearSelection();
-        else if (selected.profile && (tab !== "author" || (selected.profile.source !== "anilist" && authorFilters !== filters)))
+        else if (selected.profile && (tab !== "author" || (selected.profile.source !== "anilist" && authorFilters !== catalogueFilters)))
             showAuthor(selected.profile);
     }
     function browse(append, force) {
@@ -347,9 +380,9 @@ Item {
         const generation = ++browseGeneration;
         const args = {
             query: search.text,
-            filters: searchBy && search.text.trim() ? Object.assign({}, mangaSearch || searchBy === "author" ? {} : filters, {
-                searchBy: searchBy
-            }) : filters,
+            filters: favorites ? {} : Object.assign({}, peopleSearch ? {} : catalogueFilters, searchBy || manga ? {
+                searchBy: searchBy || "manga"
+            } : {}),
             favorites: favorites,
             offset: offset,
             refresh: !!force
@@ -531,7 +564,7 @@ Item {
             return;
         const generation = ++authorGeneration;
         author = Object.assign({}, person);
-        authorFilters = selected.profile && person.source !== "anilist" ? filters : ({});
+        authorFilters = selected.profile && person.source !== "anilist" ? catalogueFilters : ({});
         authorDetails = ({
                 name: person.name || "Unknown author"
             });
@@ -627,11 +660,10 @@ Item {
         favorites = false;
         tab = "overview";
         scanDialog.close();
-        filters = Object.assign({}, filters, {
-            subject: subject
-        });
-        subjectFilter.text = subject;
-        browse(false, false);
+        if (manga)
+            sourceChoice.currentIndex = 0;
+        fieldIndex = 0;
+        applyFilters(Object.assign({}, savedFilters[sourceChoice.currentIndex] || {}, {subject: subject}));
     }
     function languageLabel(code) {
         const known = {
@@ -668,12 +700,6 @@ Item {
         };
         return known[code] || String(code).toUpperCase();
     }
-    function effectiveSortIndex() {
-        const sorts = ["trending", "relevance", "newest", "oldest"];
-        const saved = sorts.indexOf(root.filters.sort || "");
-        return saved >= 0 ? saved : (search.text.trim().length ? 1 : 0);
-    }
-
     function resetOffers() {
         ++offersGeneration;
         onlineOffers = [];
@@ -793,9 +819,11 @@ Item {
             onlineButton.popup.close();
             return true;
         }
-        if (sortFilter.popup.visible) {
-            sortFilter.popup.close();
-            return true;
+        for (const popup of [searchMenu, sourceChoice.popup, sortFilter.popup, genreFilter.popup]) {
+            if (popup.visible) {
+                popup.close();
+                return true;
+            }
         }
         if (scanOpen) {
             scanDialog.close();
@@ -833,6 +861,10 @@ Item {
             detailDelay.stop();
             activity.close();
             onlineButton.popup.close();
+            filtersOpen = false;
+            searchMenu.close();
+            sourceChoice.popup.close();
+            genreFilter.popup.close();
             sortFilter.popup.close();
             scanDialog.close();
         } else if (initialized) {
@@ -902,6 +934,7 @@ Item {
             onClicked: {
                 root.localMode = true;
                 root.favorites = false;
+                root.filtersOpen = false;
                 root.tab = "overview";
                 scanDialog.close();
                 root.browse(false, false);
@@ -920,6 +953,7 @@ Item {
             onClicked: {
                 root.localMode = false;
                 root.favorites = false;
+                root.filtersOpen = false;
                 root.tab = "overview";
                 scanDialog.close();
                 root.browse(false, false);
@@ -934,6 +968,7 @@ Item {
             onClicked: {
                 root.localMode = false;
                 root.favorites = true;
+                root.filtersOpen = false;
                 root.tab = "overview";
                 scanDialog.close();
                 root.browse(false, false);
@@ -947,7 +982,7 @@ Item {
         Flickable {
             id: inlineFilters
             objectName: "inlineFilters"
-            visible: root.filtersOpen && !root.favorites && !root.localMode
+            visible: root.filtersOpen && root.browsing && !(root.manga && root.peopleSearch)
             Layout.fillWidth: true
             Layout.preferredWidth: filterFields.implicitWidth
             Layout.minimumWidth: 110
@@ -966,106 +1001,78 @@ Item {
             Row {
                 id: filterFields
                 spacing: 8
+                MovieChoice {
+                    id: sourceChoice
+                    objectName: "bookSource"
+                    width: 184
+                    model: ["Books", "Internet Archive", "Manga"]
+                    Accessible.name: "Catalogue"
+                    onActivated: index => root.changeSource(index)
+                }
+                MovieChoice {
+                    id: sortFilter
+                    width: 138
+                    readonly property var keys: root.manga ? ["", "popular", "rating", "newest", "oldest"] : ["", "trending", "newest", "oldest"]
+                    model: root.manga ? ["Automatic", "Popularity", "Highest rated", "Newest first", "Oldest first"] : ["Automatic", "Trending", "Newest first", "Oldest first"]
+                    Accessible.name: "Sort by"
+                }
+                MovieChoice {
+                    id: genreFilter
+                    objectName: "bookGenre"
+                    visible: root.manga
+                    width: 170
+                    model: ["Any genre", "Action", "Adventure", "Comedy", "Drama", "Ecchi", "Fantasy", "Horror", "Mahou Shoujo", "Mecha", "Music", "Mystery", "Psychological", "Romance", "Sci-Fi", "Slice of Life", "Sports", "Supernatural", "Thriller"]
+                    Accessible.name: "Genre"
+                }
                 MovieInput {
                     id: subjectFilter
+                    objectName: "bookSubjectFilter"
+                    visible: !root.manga
                     width: 170
                     placeholderText: "Subject"
                     Accessible.name: "Filter by subject"
                 }
                 MovieInput {
                     id: languageFilter
+                    objectName: "bookLanguage"
+                    visible: !root.manga
                     width: 105
                     placeholderText: "Language · eng"
                     maximumLength: 3
                     Accessible.name: "Filter by language code"
                 }
-                MovieChoice {
-                    id: sortFilter
-                    width: 138
-                    model: ["Trending", "Relevance", "Newest first", "Oldest first"]
-                    Accessible.name: "Sort books"
-                }
                 MovieInput {
                     id: minYear
                     width: 84
                     placeholderText: "From year"
-                    validator: IntValidator {
-                        bottom: 1000
-                        top: 2200
-                    }
+                    validator: IntValidator { bottom: 1000; top: 2200 }
                     Accessible.name: "First published from year"
                 }
                 MovieInput {
                     id: maxYear
                     width: 84
                     placeholderText: "To year"
-                    validator: IntValidator {
-                        bottom: 1000
-                        top: 2200
-                    }
+                    validator: IntValidator { bottom: 1000; top: 2200 }
                     Accessible.name: "First published through year"
                 }
                 MovieButton {
-                    text: "Apply"
-                    onClicked: {
-                        root.filters = {
-                            scans: !!root.filters.scans,
-                            subject: subjectFilter.text,
-                            language: languageFilter.text,
-                            sort: ["trending", "relevance", "newest", "oldest"][sortFilter.currentIndex],
-                            minYear: minYear.text,
-                            maxYear: maxYear.text
-                        };
-                        root.browse(false, false);
-                    }
+                    objectName: "resetBookFilters"
+                    text: "Reset"
+                    onClicked: root.applyFilters({})
                 }
                 MovieButton {
-                    text: "Reset"
-                    onClicked: {
-                        subjectFilter.clear();
-                        languageFilter.clear();
-                        root.filters = ({});
-                        sortFilter.currentIndex = root.effectiveSortIndex();
-                        minYear.clear();
-                        maxYear.clear();
-                        root.browse(false, false);
-                    }
+                    objectName: "applyBookFilters"
+                    text: "Apply"
+                    primary: true
+                    onClicked: root.applyFilters({
+                        sort: sortFilter.keys[sortFilter.currentIndex],
+                        genre: root.manga && genreFilter.currentIndex ? genreFilter.currentText : "",
+                        subject: root.manga ? "" : subjectFilter.text.trim(),
+                        language: root.manga ? "" : languageFilter.text.trim(),
+                        minYear: minYear.text,
+                        maxYear: maxYear.text
+                    })
                 }
-            }
-        }
-        MovieButton {
-            visible: !root.mangaSearch && !root.localMode && !root.favorites
-            text: "Public scans"
-            highlighted: !!root.filters.scans
-            onClicked: {
-                root.filters = Object.assign({}, root.filters, {
-                    scans: !root.filters.scans
-                });
-                root.browse(false, false);
-            }
-        }
-        SplitButton {
-            visible: root.searchOpen && !!search.text.trim() && root.searchLinks.length > 0
-            text: "Search web"
-            iconName: "search"
-            options: root.searchLinks.map(p => p.name)
-            onTriggered: index => root.openLink(root.searchLinks[index], {
-                    title: search.text.trim()
-                })
-        }
-        MovieChoice {
-            id: searchMode
-            objectName: "bookSearchBy"
-            Accessible.name: "Search by"
-            visible: root.searchOpen && !root.localMode && !root.favorites
-            Layout.preferredWidth: 185
-            model: ["All", "Title", "Author", "Subject", "ISBN", "Manga", "Manga characters", "Manga staff"]
-            onActivated: {
-                searchDelay.stop();
-                if (root.mangaSearch)
-                    root.filtersOpen = false;
-                root.browse(false, false);
-                search.forceActiveFocus();
             }
         }
         MovieInput {
@@ -1074,12 +1081,101 @@ Item {
             objectName: "bookSearch"
             visible: root.searchOpen
             Layout.preferredWidth: Math.min(320, root.width * 0.30)
-            placeholderText: root.searchBy ? "Search " + searchMode.currentText.toLowerCase() + "…" : "Search books, authors, ISBNs…"
+            placeholderText: !root.browsing ? "Search titles and authors…" : root.fieldIndex ? "Search by " + root.fieldLabel.toLowerCase() + "…" : root.manga ? "Search manga…" : root.archive ? "Search Internet Archive…" : "Search books, authors, ISBNs…"
             Accessible.name: placeholderText
             onTextChanged: searchDelay.restart()
             onAccepted: {
                 searchDelay.stop();
                 root.browse(false, false);
+            }
+        }
+        MovieButton {
+            id: searchMode
+            property alias popup: searchMenu
+            objectName: "bookSearchBy"
+            visible: root.searchOpen && (root.browsing || root.searchLinks.length > 0)
+            text: root.browsing ? root.fieldLabel : "Web"
+            iconName: "chevron-down"
+            highlighted: searchMenu.visible
+            onClicked: searchMenu.visible ? searchMenu.close() : searchMenu.open()
+            Menu {
+                id: searchMenu
+                popupType: Popup.Item
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                width: 260
+                x: searchMode.width - width
+                y: searchMode.height + 6
+                padding: 6
+                Repeater {
+                    model: {
+                        const rows = [];
+                        if (root.browsing) {
+                            rows.push({label: "Search by"});
+                            root.searchFields.forEach((label, field) => rows.push({label, field}));
+                        }
+                        if (root.searchLinks.length) {
+                            rows.push({label: "Search on another site", divider: root.browsing});
+                            root.searchLinks.forEach(link => rows.push({label: link.name, link}));
+                        }
+                        return rows;
+                    }
+                    MenuItem {
+                        required property var modelData
+                        readonly property bool field: modelData.field !== undefined
+                        readonly property bool heading: !field && !modelData.link
+                        implicitHeight: modelData.divider ? 46 : 36
+                        topPadding: modelData.divider ? 14 : 4
+                        hoverEnabled: true
+                        enabled: field || (!heading && !!search.text.trim())
+                        checked: field && modelData.field === root.fieldIndex
+                        text: modelData.label
+                        indicator: MovieIcon {
+                            name: "check"
+                            visible: parent.checked
+                            color: MovieStyle.accent
+                            x: parent.width - width - 12
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        contentItem: MovieText {
+                            text: parent.text
+                            color: !parent.enabled ? MovieStyle.muted : parent.highlighted || parent.checked ? MovieStyle.accent : MovieStyle.text
+                            font.pixelSize: MovieStyle.fontSize - (parent.heading ? 2 : 0)
+                            elide: Text.ElideRight
+                            verticalAlignment: Text.AlignVCenter
+                            leftPadding: 8
+                        }
+                        background: Rectangle {
+                            color: parent.highlighted ? MovieStyle.raised : "transparent"
+                            radius: MovieStyle.controlRadius
+                            Rectangle {
+                                visible: !!modelData.divider
+                                y: 5
+                                height: 1
+                                width: parent.width
+                                color: MovieStyle.border
+                            }
+                        }
+                        onTriggered: {
+                            if (modelData.link) {
+                                root.openLink(modelData.link, {title: search.text.trim()});
+                                return;
+                            }
+                            root.fieldIndex = modelData.field;
+                            if (root.manga && modelData.field > 0)
+                                root.filtersOpen = false;
+                            if (search.text.trim()) {
+                                searchDelay.stop();
+                                root.browse(false, false);
+                            }
+                            search.forceActiveFocus();
+                        }
+                    }
+                }
+                background: Rectangle {
+                    color: MovieStyle.surface
+                    border.color: MovieStyle.border
+                    radius: MovieStyle.controlRadius
+                }
             }
         }
         Item {
@@ -1117,15 +1213,10 @@ Item {
             Layout.maximumWidth: 42
             iconName: "sliders-horizontal"
             text: "Book filters"
-            enabled: !root.mangaSearch && !root.favorites && !root.localMode
-            highlighted: root.filtersOpen || (!root.favorites && !root.localMode && MovieStyle.filtersActive(root.filters, {
-                    sort: search.text.trim() ? "relevance" : "trending"
-                }))
-            onClicked: {
-                root.filtersOpen = !root.filtersOpen;
-                if (root.filtersOpen)
-                    sortFilter.currentIndex = root.effectiveSortIndex();
-            }
+            id: filterButton
+            visible: root.browsing && !(root.manga && root.peopleSearch)
+            highlighted: root.filtersOpen || MovieStyle.filtersActive(root.filters, {})
+            onClicked: root.filtersOpen = !root.filtersOpen
         }
         MovieIconButton {
             toolbar: true
@@ -1770,7 +1861,7 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
                 visible: !root.books.length
-                text: root.loading || root.error ? "" : root.localMode ? "No local books yet." : root.favorites ? "No saved favorites yet." : ["characters", "author", "staff"].includes(root.searchBy) ? "No matching profiles." : "No books match this search."
+                text: root.loading || root.error ? "" : root.localMode ? "No local books yet." : root.favorites ? "No saved favorites yet." : root.peopleSearch ? "No matching profiles." : root.archive ? "No public scans match. Try a different search or switch to Books." : root.manga ? "No manga match this search." : "No books match this search."
                 color: MovieStyle.muted
             }
         }

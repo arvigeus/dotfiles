@@ -34,6 +34,12 @@ class RetroTests(unittest.TestCase):
                 'retro:dat:nes',
                 retro.parse_dat(f'game (\n name "Test"\n rom ( sha1 {sha} )\n)'),
             )
+            with patch.object(db, 'libraries', return_value={}):
+                db.handle(dict(op='web_save', title='Web', url='https://example.org/game'))
+                items = db.library_games({})['items']
+                self.assertEqual([g['title'] for g in items], ['Test', 'Web'])
+                self.assertEqual(items[0]['installedBy'], ['retro'])
+                self.assertEqual(db.library_games(dict(source='web'))['items'], items[1:])
             listing = db.handle(dict(op='retro'))
             self.assertEqual([g['title'] for g in listing['items']], ['Test'])
             gid = listing['items'][0]['id']

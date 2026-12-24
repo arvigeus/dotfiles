@@ -398,19 +398,45 @@ def profile_card(person):
     )
 
 
-def manga_search(mode, query, offset):
+def publication_years(filters):
+    low = str(filters.get('minYear') or '').strip()
+    high = str(filters.get('maxYear') or '').strip()
+    if any(value and not re.fullmatch(r'[0-9]{4}', value) for value in (low, high)):
+        raise BooksError('Publication years must be four digits.')
+    if low and high and low > high:
+        raise BooksError('The start year must not exceed the end year.')
+    return low, high
+
+
+def manga_search(mode, query, offset, filters):
     from spaces.movies.backend import anilist, anilist_people, MediaError
 
     page = offset // 25 + 1
     try:
         if mode == 'manga':
+            sort = {
+                'popular': 'POPULARITY_DESC',
+                'rating': 'SCORE_DESC',
+                'newest': 'START_DATE_DESC',
+                'oldest': 'START_DATE',
+            }.get(filters.get('sort'), 'SEARCH_MATCH' if query else 'POPULARITY_DESC')
+            low, high = publication_years(filters)
             data = anilist(
-                """query($q:String!, $page:Int!) {
+                """query($q:String, $page:Int!, $sort:[MediaSort], $genre:String,
+                         $after:FuzzyDateInt, $before:FuzzyDateInt) {
               Page(page:$page,perPage:25) {pageInfo {hasNextPage}
-              media(type:MANGA,format:MANGA,isAdult:false,search:$q) {"""
+              media(type:MANGA,format:MANGA,isAdult:false,search:$q,sort:$sort,
+                    genre:$genre,startDate_greater:$after,startDate_lesser:$before) {"""
                 + MANGA_FIELDS
                 + """}}}""",
-                dict(q=query, page=page),
+                dict(
+                    q=query or None,
+                    page=page,
+                    sort=[sort],
+                    genre=filters.get('genre') or None,
+                    after=(int(low) - 1) * 10000 + 1231 if low else None,
+                    before=(int(high) + 1) * 10000 + 101 if high else None,
+                ),
             )['Page']
             items = [manga_book(node) for node in data['media']]
             more = data['pageInfo']['hasNextPage']
@@ -752,9 +778,9 @@ class BooksBackend:
 
     def _fetch_browse(self, query, filters, offset, *, author_key=None):
         mode = filters.get('searchBy')
-        if query and mode in ('manga', 'staff', 'characters'):
-            return manga_search(mode, query, offset)
-        if query and mode == 'author':
+        if mode == 'manga' or (query and mode in ('staff', 'characters')):
+            return manga_search(mode, query, offset, filters)
+        if query and mode == 'author' and not filters.get('scans'):
             data = self.request(
                 '/search/authors.json', dict(q=query, limit=PAGE_SIZE, offset=offset)
             )
@@ -783,7 +809,7 @@ class BooksBackend:
             clauses.append('ebook_access:public')
         if author_key:
             clauses.append('author_key:' + author_key)
-        elif query and mode in ('title', 'subject', 'isbn'):
+        elif query and mode in ('title', 'author', 'subject', 'isbn'):
             clauses.append(f'{mode}:"{escape_search_term(query)}"')
         elif query.startswith(('http://', 'https://')):
             url = urllib.parse.urlsplit(query)
@@ -809,7 +835,7 @@ class BooksBackend:
                 raise BooksError('Unsupported book address.')
         elif query:
             clauses.append(f'({escape_search_term(query)})')
-        else:
+        elif not clauses:
             clauses.append('*:*')
         subject = str(filters.get('subject') or '').strip()
         if subject:
@@ -822,14 +848,8 @@ class BooksBackend:
                     'Use a three-letter ISO 639-2 code for language, such as eng or spa.'
                 )
             clauses.append(f'language:{language}')
-        low, high = (
-            str(filters.get('minYear') or '').strip(),
-            str(filters.get('maxYear') or '').strip(),
-        )
+        low, high = publication_years(filters)
         if low or high:
-            for value in (low, high):
-                if value and not re.fullmatch(r'\d{4}', value):
-                    raise BooksError('Publication years must be four digits.')
             clauses.append(f'first_publish_year:[{low or "*"} TO {high or "*"}]')
         sort = str(filters.get('sort') or ('relevance' if query else 'trending'))
         sort_value = {
@@ -886,7 +906,8 @@ class BooksBackend:
                     ),
                     '',
                 )
-                items.append(book)
+                if not filters.get('scans') or book['scanId']:
+                    items.append(book)
         try:
             total = int(payload.get('num_found', payload.get('numFound', 0)))
         except (TypeError, ValueError):

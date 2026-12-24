@@ -1090,6 +1090,12 @@ class GamesBackend:
                     ]
             for game in items:
                 displayed = dict(game)
+                if game.get('catalogProvider') in ('web', 'retro'):
+                    displayed['favorite'] = game['id'] in favorite_ids
+                    output.append(displayed)
+                    if labels:
+                        store_rows.append([])
+                    continue
                 rows = self._available_stores(
                     game, state, overrides.get(game.get('id', ''), {}), indexes
                 )
@@ -1431,7 +1437,11 @@ class GamesBackend:
         return items[0] if single else {'items': items}
 
     def library_games(self, request):
-        """List installed/owned store games without requiring the catalogue."""
+        """Combine store libraries, saved sites and the last ROM scan."""
+        from spaces.games import retro
+
+        selected_store = request.get('source', 'all')
+        local = []
         state = self.libraries()
         indexes = _library_indexes(state)
         query = _title_key(_safe_text(request.get('query', ''), 120).strip())
@@ -1453,6 +1463,12 @@ class GamesBackend:
                 game = json.loads(row['payload'])
             except (TypeError, ValueError):
                 continue
+            if (
+                game.get('catalogProvider') == 'web'
+                and selected_store in ('all', 'web')
+                and mode == 'all'
+            ):
+                local.append(game)
             if game.get('catalogProvider') != 'igdb':
                 continue
             for store in STORE_LABELS:
@@ -1546,27 +1562,54 @@ class GamesBackend:
                     )
                     if not query or query in _title_key(game.get('title', '')):
                         records.append(game)
+
         # Store state filters the whole library; content labels are only
         # needed for the returned page.
+        def matches(game):
+            stores = game[
+                {
+                    'all': 'libraryStores',
+                    'installed': 'installedBy',
+                    'owned': 'ownedBy',
+                }[mode]
+            ]
+            if selected_store == 'all':
+                return bool(stores)
+            return selected_store in game['libraryStores'] and selected_store in stores
+
         records = [
             game
             for game in self._with_library_indicators(records, labels=False)
-            if (mode != 'installed' or game['installedBy'])
-            and (mode != 'owned' or game['ownedBy'])
+            if matches(game)
         ]
-        records.sort(key=lambda game: (_title_key(game.get('title', '')), game['id']))
+        if selected_store in ('all', 'retro') and mode != 'owned':
+            local.extend(retro.installed_games(self))
+        records.extend(
+            game for game in local if not query or query in _title_key(game['title'])
+        )
+        records.sort(
+            key=lambda game: (
+                _title_key(game.get('title', '')),
+                game.get('id') or game['catalogProviderId'],
+            )
+        )
         warnings = [
             STORE_LABELS[store] + ': ' + provider['message']
             for store in STORE_LABELS
             if (provider := state.get(store, {})).get('message')
         ]
         with self._db() as db:
-            page = [
-                self._enrich_library_game(
-                    game, fetch=False, indexes=indexes, connection=db
-                )[0]
-                for game in records[offset : offset + PAGE_SIZE]
-            ]
+            page = []
+            for game in records[offset : offset + PAGE_SIZE]:
+                if game['catalogProvider'] == 'retro':
+                    game = self._save_game(
+                        game['catalogProviderId'], game, merge=False, connection=db
+                    )
+                elif game['catalogProvider'] != 'web':
+                    game = self._enrich_library_game(
+                        game, fetch=False, indexes=indexes, connection=db
+                    )[0]
+                page.append(game)
         return {
             'items': self._with_library_indicators(page),
             'next': offset + PAGE_SIZE if len(records) > offset + PAGE_SIZE else None,
@@ -3131,8 +3174,11 @@ class GamesBackend:
             if op == 'web_save':
                 url = safe_url(request.get('url'))
                 title = str(request.get('title') or '').strip()
-                if not url.startswith('https://') or not title or len(title) > 180:
-                    raise GamesError('Enter a game name and an HTTPS address.')
+                if not url.startswith('https://'):
+                    raise GamesError('Enter a valid HTTPS address.')
+                title = title or urllib.parse.urlsplit(url).hostname
+                if len(title) > 180:
+                    raise GamesError('Use a name of at most 180 characters.')
                 return self._save_game(
                     url,
                     dict(

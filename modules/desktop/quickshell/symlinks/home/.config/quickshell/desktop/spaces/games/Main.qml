@@ -18,7 +18,8 @@ Item {
     readonly property int toolbarHeight: 46
     readonly property var initialFocus: searchOpen ? search : gridMode ? grid : rail
     readonly property Item catalogueFocus: gridMode ? grid : rail
-    readonly property list<Item> navigationTabs: [libraryTab, browseTab, retroTab, webTab, favoritesTab]
+    readonly property list<Item> navigationTabs: [libraryTab, browseTab, favoritesTab]
+    readonly property bool browsing: mode === "discover" || mode === "retro"
     property var titles: []
     property var allTitles: []
     property bool hideNsfw: true
@@ -48,7 +49,7 @@ Item {
     property string systemId: "nes"
     property string region: ""
     property string language: ""
-    property bool installedOnly: false
+    property string librarySource: "all"
     readonly property bool webGame: selected.catalogProvider === "web"
     readonly property bool retroGame: selected.catalogProvider === "retro"
     property string libraryFilter: "all"
@@ -178,6 +179,10 @@ Item {
     }
 
     function dismissTransient() {
+        if (addGame.visible) {
+            addGame.close();
+            return true;
+        }
         if (globalSettings.visible) {
             if (!globalSettings.dismissPicker())
                 globalSettings.close();
@@ -214,7 +219,7 @@ Item {
         }
         if (closeStoreMenus())
             return true;
-        for (const picker of [libraryChoice, genre, platform, sort]) {
+        for (const picker of [sourceChoice, systemChoice, regionChoice, languageChoice, libraryChoice, genre, platform, sort]) {
             if (picker.popup.visible) {
                 picker.popup.close();
                 return true;
@@ -236,6 +241,7 @@ Item {
     }
     onActiveChanged: {
         if (!active) {
+            addGame.close();
             downloads.closeJobPanel();
             gallery.close();
             matching.close();
@@ -246,7 +252,7 @@ Item {
             for (let index = 0; index < gameSettingRows.count; ++index)
                 gameSettingRows.itemAt(index)?.closePickers();
             closeStoreMenus();
-            for (const picker of [libraryChoice, genre, platform, sort])
+            for (const picker of [sourceChoice, systemChoice, regionChoice, languageChoice, libraryChoice, genre, platform, sort])
                 picker.popup.close();
             searchDelay.stop();
             detailDelay.stop();
@@ -401,11 +407,19 @@ Item {
             if (positions.has(id))
                 catalogue.setProperty(positions.get(id), "payload", JSON.stringify(game));
     }
-    function showMode(value) {
+    function showMode(value, keepFiltersOpen) {
         mode = value;
-        filtersOpen = mode === "retro" || mode === "web";
+        filtersOpen = keepFiltersOpen === undefined ? mode === "retro" : keepFiltersOpen;
+        if (browsing)
+            addGame.close();
         tab = "overview";
         browse(false);
+    }
+    function genreIndex() {
+        if (mode === "retro")
+            return 1;
+        const selected = genreOptions.findIndex(option => option.id === filters.genre);
+        return selected >= 0 ? selected + 2 : 0;
     }
     function browse(append, refresh) {
         if (append && (loading || !nextOffset))
@@ -418,11 +432,11 @@ Item {
             nextOffset = 0;
             contentQueue = [];
         }
-        service.request(mode === "web" ? "web_games" : mode === "retro" ? "retro" : mode === "library" ? "library_games" : "browse", {
+        service.request(mode === "retro" ? "retro" : mode === "library" ? "library_games" : "browse", {
             system: systemId,
             region: region,
             language: language,
-            installed: installedOnly,
+            source: librarySource,
             query: search.text,
             offset: offset,
             favorites: mode === "favorites",
@@ -691,12 +705,25 @@ Item {
             gameId: selected.id
         }, (result, failure) => {
             if (failure) {
-                error = failure;
+                if (remove)
+                    error = failure;
+                else
+                    addGame.message = failure;
                 return;
             }
+            if (remove) {
+                browse(false);
+                return;
+            }
+            addGame.close();
             webTitle.clear();
             webUrl.clear();
-            browse(false);
+            search.clear();
+            searchDelay.stop();
+            librarySource = "web";
+            libraryFilter = "all";
+            showMode("library");
+            filtersOpen = true;
         });
     }
     function playRetro() {
@@ -722,7 +749,7 @@ Item {
         });
     }
     function refreshLibraries() {
-        if (mode === "retro" || mode === "web") {
+        if (mode === "retro") {
             if (!loading)
                 browse(false, true);
             return;
@@ -1099,7 +1126,7 @@ Item {
         MovieTab {
             id: libraryTab
             objectName: "libraryTab"
-            text: "My Library"
+            text: "My Games"
             iconName: "gamepad-2"
             highlighted: root.mode === "library"
             onClicked: root.showMode("library")
@@ -1109,23 +1136,8 @@ Item {
             objectName: "discoverTab"
             text: "Browse"
             iconName: "globe"
-            highlighted: root.mode === "discover"
+            highlighted: root.browsing
             onClicked: root.showMode("discover")
-        }
-        MovieTab {
-            id: retroTab
-            objectName: "retroTab"
-            text: "Retro"
-            iconName: "gamepad-2"
-            highlighted: root.mode === "retro"
-            onClicked: root.showMode("retro")
-        }
-        MovieTab {
-            id: webTab
-            text: "Web"
-            iconName: "globe"
-            highlighted: root.mode === "web"
-            onClicked: root.showMode("web")
         }
         MovieTab {
             id: favoritesTab
@@ -1162,29 +1174,51 @@ Item {
             Row {
                 id: filterFields
                 spacing: 8
-                Row {
-                    visible: root.mode === "web"
-                    spacing: 6
-                    MovieInput {
-                        id: webTitle
-                        width: 144
-                        placeholderText: "Game name"
+                MovieChoice {
+                    id: sourceChoice
+                    objectName: "gameSource"
+                    width: 154
+                    Accessible.name: "Game source"
+                    visible: root.mode === "library"
+                    model: ["All stores", "Steam", "Epic", "GOG", "itch.io", "Web", "Retro"]
+                    readonly property var sources: ["all", "steam", "epic", "gog", "itch", "web", "retro"]
+                    currentIndex: sources.indexOf(root.librarySource)
+                    onActivated: index => {
+                        root.librarySource = sources[index];
+                        root.libraryFilter = "all";
+                        root.browse(false);
                     }
-                    MovieInput {
-                        id: webUrl
-                        width: 220
-                        placeholderText: "https://…"
-                        onAccepted: root.bookmark(false)
-                    }
-                    MovieButton {
-                        text: "Save"
-                        onClicked: root.bookmark(false)
+                }
+                MovieChoice {
+                    id: genre
+                    objectName: "genrePicker"
+                    visible: root.browsing
+                    width: 180
+                    model: [
+                        {id: "", name: "All genres"},
+                        {id: "__retro__", name: "Retro"}
+                    ].concat(root.genreOptions)
+                    currentIndex: root.genreIndex()
+                    textRole: "name"
+                    Accessible.name: "Genre"
+                    onActivated: {
+                        const choice = model[currentIndex];
+                        if (choice.id === "__retro__") {
+                            root.showMode("retro");
+                            return;
+                        }
+                        root.filters = Object.assign({}, root.filters, {genre: choice.id});
+                        if (root.mode !== "discover")
+                            root.showMode("discover", true);
+                        else
+                            root.browse(false);
                     }
                 }
                 Row {
                     visible: root.mode === "retro"
                     spacing: 6
                     MovieChoice {
+                        id: systemChoice
                         width: 200
                         model: root.retroSystems.map(s => s.name)
                         currentIndex: root.retroSystems.findIndex(s => s.id === root.systemId)
@@ -1195,16 +1229,9 @@ Item {
                             root.browse(false);
                         }
                     }
-                    MovieButton {
-                        text: "Installed"
-                        highlighted: root.installedOnly
-                        onClicked: {
-                            root.installedOnly = !root.installedOnly;
-                            root.browse(false);
-                        }
-                    }
                     MovieChoice {
                         width: 130
+                        id: regionChoice
                         model: ["All regions"].concat(root.regions)
                         currentIndex: root.regions.indexOf(root.region) + 1
                         onActivated: {
@@ -1214,6 +1241,7 @@ Item {
                     }
                     MovieChoice {
                         width: 144
+                        id: languageChoice
                         model: ["All languages"].concat(root.languages)
                         currentIndex: root.languages.indexOf(root.language) + 1
                         onActivated: {
@@ -1224,17 +1252,19 @@ Item {
                 }
                 MovieChoice {
                     id: libraryChoice
-                    visible: root.mode === "library"
+                    visible: root.mode === "library" && !["web", "retro"].includes(root.librarySource)
+                    readonly property var statesList: ["all", "installed", "owned"]
+                    currentIndex: statesList.indexOf(root.libraryFilter)
                     model: ["All games", "Installed", "Owned"]
                     Accessible.name: "Library filter"
-                    onActivated: {
-                        root.libraryFilter = ["all", "installed", "owned"][currentIndex];
+                    onActivated: index => {
+                        root.libraryFilter = statesList[index];
                         root.browse(false);
                     }
                 }
                 MovieButton {
                     id: nsfwFilter
-                    visible: root.mode !== "retro" && root.mode !== "web"
+                    visible: root.mode !== "retro"
                     objectName: "gameContentFilter"
                     text: "NSFW"
                     iconName: root.hideNsfw ? "eye-off" : "eye"
@@ -1254,19 +1284,6 @@ Item {
                 Row {
                     visible: root.mode === "discover" && root.catalogState.configured
                     spacing: 8
-                    MovieChoice {
-                        id: genre
-                        objectName: "genrePicker"
-                        width: 180
-                        model: [
-                            {
-                                id: "",
-                                name: "All genres"
-                            }
-                        ].concat(root.genreOptions)
-                        textRole: "name"
-                        Accessible.name: "Genre"
-                    }
                     MovieChoice {
                         id: platform
                         width: 180
@@ -1341,6 +1358,71 @@ Item {
                 }
             }
         }
+        MovieIconButton {
+            id: addButton
+            objectName: "addWebGame"
+            toolbar: true
+            visible: root.mode === "library"
+            iconName: "plus"
+            text: "Add web game"
+            highlighted: addGame.visible
+            onClicked: addGame.visible ? addGame.close() : addGame.open()
+            Popup {
+                id: addGame
+                objectName: "addWebGamePopup"
+                property string message: ""
+                width: 360
+                x: addButton.width - width
+                y: addButton.height + 6
+                margins: 12
+                padding: 16
+                focus: true
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                onOpened: {
+                    message = "";
+                    webUrl.forceActiveFocus();
+                }
+                background: Rectangle {
+                    color: MovieStyle.surface
+                    radius: MovieStyle.controlRadius
+                    border.color: MovieStyle.border
+                }
+                contentItem: ColumnLayout {
+                    spacing: 10
+                    MovieText {
+                        text: "Add web game"
+                        font.bold: true
+                    }
+                    MovieInput {
+                        id: webUrl
+                        objectName: "webGameUrl"
+                        Layout.fillWidth: true
+                        placeholderText: "https://…"
+                        Accessible.name: "Game URL"
+                        onAccepted: root.bookmark(false)
+                    }
+                    MovieInput {
+                        id: webTitle
+                        Layout.fillWidth: true
+                        placeholderText: "Name (optional)"
+                        onAccepted: root.bookmark(false)
+                    }
+                    MovieText {
+                        Layout.fillWidth: true
+                        visible: !!addGame.message
+                        text: addGame.message
+                        wrapMode: Text.Wrap
+                        color: MovieStyle.danger
+                    }
+                    MovieButton {
+                        Layout.alignment: Qt.AlignRight
+                        text: "Add game"
+                        enabled: !!webUrl.text.trim()
+                        onClicked: root.bookmark(false)
+                    }
+                }
+            }
+        }
         MovieInput {
             id: search
             clearable: true
@@ -1382,7 +1464,7 @@ Item {
             objectName: "gameFiltersButton"
             iconName: "sliders-horizontal"
             text: "Filters"
-            highlighted: root.filtersOpen || !root.hideNsfw || (root.mode === "library" ? root.libraryFilter !== "all" : root.mode === "discover" && MovieStyle.filtersActive(root.filters, {
+            highlighted: root.filtersOpen || root.mode === "retro" || !root.hideNsfw || (root.mode === "library" ? root.libraryFilter !== "all" || root.librarySource !== "all" : root.mode === "discover" && MovieStyle.filtersActive(root.filters, {
                     sort: "-added"
                 }))
             onClicked: {
@@ -1632,7 +1714,7 @@ Item {
                         onClicked: root.playRetro()
                     }
                     MovieButton {
-                        visible: root.webGame && root.mode === "web"
+                        visible: root.webGame
                         text: "Remove bookmark"
                         onClicked: root.bookmark(true)
                     }
@@ -1984,7 +2066,7 @@ Item {
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
                     color: MovieStyle.muted
-                    text: root.mode === "retro" ? "Refresh to scan ~/Games/ROMs and fetch the selected system catalogue." : root.setupRequired ? root.catalogState.configError ? root.catalogState.configError + " My library still works." : "Set IGDB_CLIENT_ID and IGDB_CLIENT_SECRET for igdb in " + (root.catalogState.configPath || "providers.json") + ". My library works without catalogue credentials." : root.hideNsfw && root.allTitles.length ? "Games labelled NSFW, or still being classified, are hidden. Enable NSFW in Filters to show them." : root.mode === "library" ? "Install a game or sign in to a configured store, then refresh your libraries." : root.mode === "favorites" ? "Save games with the Favorite button." : "Try another search or change the filters."
+                    text: root.mode === "library" && root.librarySource === "web" ? "Use + to add a web game by URL." : root.mode === "retro" ? "Refresh to scan ~/Games/ROMs and fetch the selected system catalogue." : root.setupRequired ? root.catalogState.configError ? root.catalogState.configError + " My Games still works." : "Set IGDB_CLIENT_ID and IGDB_CLIENT_SECRET for igdb in " + (root.catalogState.configPath || "providers.json") + ". My Games works without catalogue credentials." : root.hideNsfw && root.allTitles.length ? "Games labelled NSFW, or still being classified, are hidden. Enable NSFW in Filters to show them." : root.mode === "library" ? "Install a game or sign in to a configured store, then refresh your libraries." : root.mode === "favorites" ? "Save games with the Favorite button." : "Try another search or change the filters."
                 }
                 MovieButton {
                     Layout.alignment: Qt.AlignHCenter

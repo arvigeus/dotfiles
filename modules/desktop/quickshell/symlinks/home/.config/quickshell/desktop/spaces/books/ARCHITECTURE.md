@@ -140,8 +140,14 @@ lookups use matching editions for ISBN and public scan identifiers.
 
 ## Search modes
 
-Open Library field searches share catalogue filters. Author search returns
-profiles by author ID. The works pane applies book filters and public scan
-constraints to that ID. Manga searches use AniList title, character and staff
-queries. Names are global to AniList and the profile pane lists manga credits.
+Browse retains filters separately for Books, Internet Archive and Manga.
+The toolbar filter toggle reveals a horizontally scrollable inline row containing
+the catalogue selector and controls for the active catalogue. Changing catalogue
+preserves the query and resets its search field. Books author searches return
+profiles and filter their works by author ID. Internet
+Archive uses Open Library’s public access filter and requires a scan ID.
+Its author field searches works directly to keep that restriction.
+Manga uses AniList popularity for discovery and relevance for title queries.
+Genre, sort and publication years apply to titles only. Character and staff
+searches use AniList profiles. Names are global to AniList and the profile pane lists manga credits.
 Manga IDs stay separate from Open Library works and their edition actions.

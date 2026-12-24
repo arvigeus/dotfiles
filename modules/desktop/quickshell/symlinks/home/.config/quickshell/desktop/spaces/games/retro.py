@@ -198,6 +198,17 @@ def game(system, sha, fields, path):
     return row
 
 
+def installed_games(db):
+    files = db._cache_get(LIBRARY)[0] or {}
+    systems = {}
+    for path, entry in files.items():
+        systems.setdefault(entry['system'], {})[entry['sha']] = path
+    for system, paths in systems.items():
+        records, _ = catalog(db, system, False)
+        for sha, path in paths.items():
+            yield game(system, sha, records.get(sha, {}), path)
+
+
 def listing(db, r):
     config = db.config()
     system = r.get('system', 'nes')
@@ -219,8 +230,6 @@ def listing(db, r):
         fields = records.get(sha, {})
         title = fields.get('name') or Path(paths[sha]).stem
         if query not in title.casefold():
-            continue
-        if r.get('installed') and sha not in paths:
             continue
         if any(r.get(k) and r[k] != fields.get(k) for k in ('region', 'language')):
             continue

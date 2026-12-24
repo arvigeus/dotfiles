@@ -131,6 +131,8 @@ ShellRoot {
    check(synopsis.visible&&synopsis.width>300,"synopsis does not share the detail column");
    const toolbar=find(host.contentItem,"booksToolbar");const hide=find(host.contentItem,"hideSpace");
    check(toolbar.parent===page.toolbarTarget&&toolbar.visible,"toolbar missing from common host");
+   const libraryTab=find(toolbar,"booksLibraryTab"),browseTab=find(toolbar,"booksBrowseTab");
+   check(browseTab.x-libraryTab.x-libraryTab.width<24,"Books tabs spread across the toolbar");
    const bell=find(host.contentItem,"booksActivityButton"),layout=find(host.contentItem,"layoutButton");
    check(bell.iconName==="bell"&&bell.text==="Notifications"&&bell.width===layout.width&&bell.width===42,"Books notification button size or label differs");
    const activity=Array.from(page.data).find(item=>item.objectName==="booksNotifications");
@@ -167,6 +169,11 @@ ShellRoot {
    page.tab="overview";
    check(!find(page,"booksFind").showLoading,"Find still has nested spinners");
    page.searchOpen=true;const search=find(host.contentItem,"bookSearch");search.text="fixture";
+   page.links=[{name:"Fixture"}];
+   const fields=find(toolbar,"bookSearchBy");
+   check(fields.visible&&fields.text==="All","wrong book search field");
+   fields.clicked();check(fields.popup.visible,"search menu missing");
+   host.escapeHandler();check(search.text==="fixture","site menu Escape cleared search");
    host.escapeHandler();check(host.opened&&search.text===""&&page.searchOpen,"search clear priority wrong");
    host.escapeHandler();check(host.opened&&!page.searchOpen,"search close priority wrong");
    Theme.setMode("light");input.wait(40);
@@ -240,6 +247,51 @@ ShellRoot {
   }
  }catch(error){console.error("DISPLAY_FAIL",error.message+" "+error.stack);Qt.quit();}finally{driver.restart();}}}
  Timer {interval:11000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout at "+root.step);Qt.quit();}}
+}
+""",
+            setup=setup,
+        )
+
+    def test_catalogue_search_fields_and_filters(self):
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ id:root
+ InteractionState {id:interactions}
+ SpaceHost {id:host;interactionState:interactions}
+ function check(value,message){if(!value)throw new Error(message);}
+ function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
+ Timer {interval:80;running:true;repeat:true;onTriggered:{try{
+  if(!host.currentPage){SpaceState.open("books",Quickshell.screens[0]);return;}
+  const page=host.currentPage;if(page.loading||!page.active)return;
+  const toolbar=page.toolbarTarget;
+  const source=find(toolbar,"bookSource"),fields=find(toolbar,"bookSearchBy"),filters=find(toolbar,"filtersButton");
+  check(source.currentText==="Books"&&source.count===3,"missing catalogues");
+  page.searchOpen=true;page.links=[{name:"Fixture"}];
+  const search=find(toolbar,"bookSearch");search.text="fixture";
+  filters.clicked();
+  const panel=find(toolbar,"inlineFilters"),language=find(panel,"bookLanguage"),genre=find(panel,"bookGenre");
+  check(panel.visible&&find(panel,"bookSource")===source,"catalogue selector is outside the top-bar filter");
+  check(language.visible&&!genre.visible,"book controls missing from top bar");
+  language.text="eng";find(panel,"applyBookFilters").clicked();
+  check(panel.visible&&page.filters.language==="eng","applying filters collapsed the top bar");
+  check(fields.popup.itemAt(6).text==="Search on another site"&&fields.popup.itemAt(7).text==="Fixture","site group order");
+  fields.popup.itemAt(5).triggered();check(page.searchBy==="isbn","ISBN field");
+  source.activated(2);
+  check(fields.text==="Title"&&search.text==="fixture"&&!page.filters.language,"manga switch");
+  check(fields.popup.itemAt(2).text==="Characters"&&fields.popup.itemAt(3).text==="Staff","manga fields");
+  check(panel.visible&&!language.visible&&genre.visible,"manga controls missing from top bar");
+  host.escapeHandler();fields.popup.itemAt(2).triggered();
+  check(page.searchBy==="characters"&&!filters.visible,"character search leaked title controls");
+  source.activated(1);
+  check(page.catalogueFilters.scans&&fields.text==="All"&&filters.visible,"archive filters");
+  source.activated(0);
+  check(!page.catalogueFilters.scans&&page.filters.language==="eng","lost Books filters");
+  SpaceState.close("books");console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",error.message+" "+error.stack);Qt.quit();}}}
+ Timer {interval:9000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout");Qt.quit();}}
 }
 """,
             setup=setup,

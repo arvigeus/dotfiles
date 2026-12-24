@@ -76,6 +76,48 @@ class BooksBackendTests(unittest.TestCase):
                 self.backend.browse(dict(query='Sam', filters=dict(searchBy=mode)))
                 self.assertEqual(api.call_args.args[1]['q'], f'{mode}:"Sam"')
 
+    def test_archive_returns_readable_works_even_for_author_search(self):
+        doc = dict(key='/works/OL1W', title='Example', ebook_access='public')
+        with patch.object(
+            self.backend,
+            'request',
+            return_value=dict(docs=[doc, doc | dict(ia=['scan1'])]),
+        ) as api:
+            result = self.backend.browse(
+                dict(query='Ada', filters=dict(searchBy='author', scans=True))
+            )
+        self.assertEqual(api.call_args.args[0], '/search.json')
+        self.assertEqual(
+            api.call_args.args[1]['q'], 'ebook_access:public AND author:"Ada"'
+        )
+        self.assertEqual([book['scanId'] for book in result['items']], ['scan1'])
+
+    def test_manga_browses_without_text_and_scopes_title_filters(self):
+        page = dict(media=[], pageInfo=dict(hasNextPage=True))
+        with patch(
+            'spaces.movies.backend.anilist', return_value=dict(Page=page)
+        ) as api:
+            filters = dict(searchBy='manga')
+            result = self.backend.browse(dict(filters=filters))
+            self.assertEqual(result['next'], '25')
+            self.assertIsNone(api.call_args.args[1]['q'])
+            self.assertEqual(api.call_args.args[1]['sort'], ['POPULARITY_DESC'])
+            self.backend.browse(dict(query='Test', filters=filters))
+            self.assertEqual(api.call_args.args[1]['sort'], ['SEARCH_MATCH'])
+            filters.update(genre='Drama', minYear='1999', maxYear='2005', sort='rating')
+            self.backend.browse(dict(query='Test', filters=filters, offset=25))
+            self.assertEqual(
+                api.call_args.args[1],
+                dict(
+                    q='Test',
+                    page=2,
+                    sort=['SCORE_DESC'],
+                    genre='Drama',
+                    after=19981231,
+                    before=20060101,
+                ),
+            )
+
     def test_manga_staff_credits(self):
         staff = dict(id=3, name=dict(full='Sam'), primaryOccupations=['Writer'])
         manga = dict(

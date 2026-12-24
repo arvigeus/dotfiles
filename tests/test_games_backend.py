@@ -1550,6 +1550,13 @@ class GamesBackendTests(unittest.TestCase):
         self.assertEqual(shared['libraryStores'], ['steam', 'epic'])
         self.assertEqual(shared['installedBy'], ['steam'])
         self.assertEqual(shared['ownedBy'], ['epic'])
+        for source in ('steam', 'epic'):
+            self.assertEqual(
+                len(self.backend.library_games(dict(source=source))['items']), 2
+            )
+        self.assertFalse(
+            self.backend.library_games(dict(source='epic', mode='installed'))['items']
+        )
         availability = self.backend.availability({'gameId': shared['id']})['stores']
         self.assertEqual(
             [row['primaryAction']['type'] for row in availability],

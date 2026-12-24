@@ -21,7 +21,9 @@ progress is not synchronized.
 
 See [architecture](ARCHITECTURE.md) for providers, matching and storage.
 
-Use **Public scans** to find readable Archive copies. **Search web** sends the
-typed query to a chosen link. **Web links** on a work can use its ISBN instead.
+In **Browse**, **Internet Archive** shows public scans indexed by Open Library.
+**Manga** uses AniList. Use the filter button to show the catalogue selector and
+filters in the toolbar. The menu beside the search field also lists configured
+sites that accept a text query. **Web links** on a work can use its ISBN instead.
 Search also accepts Open Library work and edition links, Goodreads books and
 WorldCat records. Matching depends on Open Library's identifiers.
