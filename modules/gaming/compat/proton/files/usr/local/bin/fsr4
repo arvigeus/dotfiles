@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Match Bazzite's tested 4.1.2 provider from AMD Adrenalin 26.10.1.
+directory="${XDG_DATA_HOME:-$HOME/.local/share}/fsr4"
+provider="$directory/amdxcffx64.dll"
+version=4.1.2
+digest=d044b9133f11a5e4c6d286455215c419
+notes=https://www.amd.com/en/resources/support-articles/release-notes/rn-rad-win-26-10-1.html
+driver=whql-amd-software-adrenalin-edition-26.10.1-win11-c.exe
+recipe=https://raw.githubusercontent.com/ublue-os/bazzite/main/system_files/desktop/shared/usr/share/ublue-os/just/99-bazzite-fsr4.just
+
+matches_provider() {
+    [[ -f $1 && $(md5sum < "$1") == "$digest  -" ]]
+}
+
+check_version() {
+    local metadata latest checksum
+    metadata=$(curl -fsS --max-time 15 --max-filesize 262144 "$recipe") || return 1
+    latest=$(sed -n "s/^ *FSR_VERSION='\([0-9.]*\)'$/\1/p" <<< "$metadata")
+    checksum=$(sed -n "s/^ *DLL_MD5='\([a-f0-9]*\)'$/\1/p" <<< "$metadata")
+    if [[ ! $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! $checksum =~ ^[a-f0-9]{32}$ ]]; then
+        echo 'Unrecognized Bazzite FSR metadata.' >&2
+        return 1
+    fi
+    if [[ $latest != "$version" || $checksum != "$digest" ]]; then
+        echo "Bazzite provider changed (FSR $latest). Review the fsr4 pin before upgrading."
+    else
+        echo "FSR $version matches Bazzite."
+    fi
+}
+
+if [[ ${1-} == --check || ${1-} == --update ]]; then
+    if [[ $1 == --update && ! -f $provider ]]; then
+        downloads=$(xdg-user-dir DOWNLOAD 2>/dev/null || echo "$HOME/Downloads")
+        [[ -f $downloads/$driver ]] || exit 0
+        "$0" --install "$downloads/$driver"
+    fi
+    if matches_provider "$provider"; then
+        echo "Installed FSR $version"
+    else
+        echo "No matching provider. Download from $notes or run fsr4 --download."
+    fi
+    check_version
+    exit 0
+fi
+
+if [[ ${1-} == --download && ${2-} != --accept-amd-eula ]]; then
+    echo "Review AMD's license and download terms at $notes"
+    echo 'If you agree, run fsr4 --download --accept-amd-eula'
+    exit 2
+fi
+
+if [[ $# == 2 && ( $1 == --install || $1 == --download ) ]]; then
+    mkdir -p -- "$directory"
+    temporary=$(mktemp -d "$directory/.install.XXXXXXXX")
+    trap 'rm -rf -- "$temporary"' EXIT
+    if [[ $1 == --download ]]; then
+        if matches_provider "$provider"; then
+            echo "FSR $version already installed."
+            exit 0
+        fi
+        archive="$temporary/$driver"
+        curl --fail --show-error --location --proto '=https' --connect-timeout 15 \
+            --max-time 1800 --referer "$notes" --output "$archive" \
+            "https://drivers.amd.com/drivers/$driver" || {
+            echo "Download manually from $notes and use fsr4 --install DRIVER.exe" >&2
+            exit 1
+        }
+    else
+        archive=$(realpath -e -- "$2")
+    fi
+    7z x -y -ssc- "-o$temporary" '-ir!amdxcffx64.dll' "$archive" >/dev/null
+    while IFS= read -r -d '' candidate; do
+        if matches_provider "$candidate"; then
+            mv -fT -- "$candidate" "$provider"
+            echo "Installed FSR 4.1.2 in $directory"
+            exit 0
+        fi
+    done < <(find "$temporary" -type f -iname amdxcffx64.dll -print0)
+    echo 'Expected the FSR 4.1.2 DLL from AMD Adrenalin 26.10.1.' >&2
+    exit 1
+fi
+
+if [[ $# == 0 || $1 == --* ]]; then
+    echo 'Usage: fsr4 --check | --download | --install DRIVER.exe | %command%' >&2
+    exit 2
+fi
+
+if matches_provider "$provider"; then
+    export PROTON_FSR4_UPGRADE="$provider"
+    export PROTON_FSR4_MODEL=int8_rdna2
+else
+    echo 'FSR 4.1.2 unavailable. Run fsr4 --install DRIVER.exe. Launching without overrides.' >&2
+fi
+exec "$@"

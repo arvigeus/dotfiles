@@ -1,4 +1,9 @@
 {
+    "packages": [
+        "7zip",
+        "curl",
+        "proton-cachyos-slr"
+    ],
     "extra": {
         "flatpak": {
             "packages": [

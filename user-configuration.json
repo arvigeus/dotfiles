@@ -1216,6 +1216,16 @@
                 "mode": "0644"
             },
             {
+                "source": "modules/gaming/compat/proton/files/home/.config/topgrade.d/fsr4.toml",
+                "target": "home/.config/topgrade.d/fsr4.toml",
+                "mode": "0644"
+            },
+            {
+                "source": "modules/gaming/compat/proton/files/usr/local/bin/fsr4",
+                "target": "/usr/local/bin/fsr4",
+                "mode": "0755"
+            },
+            {
                 "source": "modules/gaming/games/diablo-1/files/etc/bash.bashrc.d/diablo.sh",
                 "target": "/etc/bash.bashrc.d/diablo.sh",
                 "mode": "0644"
@@ -4287,6 +4297,7 @@
         "rdfind",
         "dosbox",
         "ntsync-autoload",
+        "proton-cachyos-slr",
         "gamescope",
         "switcheroo-control",
         "umu-launcher",
