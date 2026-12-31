@@ -86,7 +86,7 @@ copy or opens the first compatible web link. Supply your own games and firmware.
 Override the folder with `rom_root` in `games.json`. See
 [retro settings](ARCHITECTURE.md#retro) for emulator overrides.
 
-**Look up on Hasheous** sends the selected release's SHA-1 to Hasheous.
+**Hasheous** sends the selected release's SHA-1 to Hasheous.
 A mapped game can use your existing IGDB credentials. **RomM** opens your
 server's player when configured. See [retro settings](ARCHITECTURE.md#retro).
 

@@ -97,7 +97,7 @@ Their selection generation pins the destination through TMDB-to-IMDb ID hydratio
 so late catalogue replies cannot replace it. Playback resolves the provider's
 required IMDb/TMDB identity in the backend even if UI hydration is still pending.
 Explicit card playback waits for provider initialization and the selected title's
-file inventory, preferring a matching local file, then the first Watch online
+file inventory, preferring a matching local file, then the first Watch
 provider. Hiding the page, changing title or opening another card cancels queued
 card playback before it starts.
 

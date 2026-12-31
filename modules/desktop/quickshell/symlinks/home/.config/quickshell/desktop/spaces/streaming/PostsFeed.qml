@@ -188,7 +188,7 @@ ListView {
                         Layout.fillWidth: true
                     }
                     MovieButton {
-                        text: "Open post on YouTube"
+                        text: "YouTube"
                         iconName: "globe"
                         onClicked: root.controller.openPost(card.post.id)
                     }

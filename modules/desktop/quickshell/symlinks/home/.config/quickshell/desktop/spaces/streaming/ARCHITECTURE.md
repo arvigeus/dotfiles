@@ -73,7 +73,7 @@ status for restricted videos. Membership, private, sign-in, region, format and
 network errors map to fixed, actionable messages. Cached catalogue records supply
 Watch independently of detail extraction; metadata failure never
 prevents mpv from trying a public video. Native playback does not import browser
-cookies. Open on YouTube launches the browser through Apps/UWSM for account access.
+cookies. YouTube launches the browser through Apps/UWSM for account access.
 
 Backdrops use YouTube's public `sd2.jpg` sampled video still (typically tens of
 kilobytes), with the catalogue thumbnail as fallback. No stream resolution,

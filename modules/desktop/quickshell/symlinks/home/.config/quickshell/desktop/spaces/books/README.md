@@ -34,7 +34,7 @@ Open **Issues & volumes** or **Volumes & chapters** to filter releases and
 read them in the browser. Missing numbers between releases offer a search on
 your first configured search site, falling back to Internet Archive.
 
-**Read online** groups scan, Open Library and configured provider options.
+**Read** groups scan, Open Library and configured provider options.
 The menu beside the search field lists sites that accept a text query.
 Links on a work can use its ISBN instead.
 Search also accepts Open Library work and edition links, Goodreads books and

@@ -1913,7 +1913,7 @@ FocusScope {
                         showLoading: false
                         busy: root.playLoading
                         enabled: !root.playLoading && (root.localFiles.length > 0 || root.providers.length > 0)
-                        text: root.canContinue ? "Continue S" + String(root.bookmark.season).padStart(2, "0") + "E" + String(root.bookmark.number).padStart(2, "0") : root.localFiles.length && root.watchIndex === 0 ? "Watch locally" : "Watch online"
+                        text: root.canContinue ? "Continue S" + String(root.bookmark.season).padStart(2, "0") + "E" + String(root.bookmark.number).padStart(2, "0") : "Watch"
                         options: (root.localFiles.length ? ["Local"] : []).concat(root.providers)
                         currentIndex: root.watchIndex
                         onTriggered: index => {

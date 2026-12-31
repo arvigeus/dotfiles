@@ -1508,14 +1508,14 @@ Item {
                             objectName: "openLocalBook"
                             visible: root.localFiles.length > 0
                             iconName: "folder-open"
-                            text: "Open local book"
+                            text: "Open file"
                             onClicked: External.launch(["xdg-open", root.localFiles[0].path], root.host)
                         }
                         SplitButton {
                             id: onlineButton
                             objectName: "readOnlineButton"
                             visible: root.workSelected || root.serialized
-                            text: "Read online"
+                            text: "Read"
                             iconName: "book-open"
                             showLoading: false
                             busy: root.offersLoading || root.providerResolving
@@ -1604,7 +1604,7 @@ Item {
                         maximumLineCount: 2
                     }
                     MovieButton {
-                        text: "Retry details"
+                        text: "Retry"
                         onClicked: root.refreshBook()
                     }
                 }
@@ -1823,7 +1823,7 @@ Item {
                             MovieButton {
                                 visible: !!root.editionsNext
                                 enabled: !root.editionsLoading
-                                text: root.editionsLoading ? "Loading editions…" : "Load more editions"
+                                text: root.editionsLoading ? "Loading editions…" : "Load more"
                                 onClicked: root.loadEditions(true)
                             }
                         }
@@ -1950,7 +1950,7 @@ Item {
                     footer: MovieButton {
                         visible: !!root.authorNext
                         enabled: !root.authorLoading
-                        text: root.authorLoading ? "Loading works…" : "Load more works"
+                        text: root.authorLoading ? "Loading works…" : "Load more"
                         onClicked: root.loadAuthorWorks(true)
                     }
                 }

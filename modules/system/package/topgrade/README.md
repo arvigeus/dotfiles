@@ -7,6 +7,9 @@ needrestart offers service restarts
 when it has an interactive terminal. Run `sudo needrestart -r i` to review
 them again or `sudo needrestart -k` to check for a pending kernel reboot.
 
+The summary omits skipped steps by default. Use `system-update --show-skipped`
+to see why steps were skipped. Verbose mode also includes them.
+
 Run `package-maintenance` separately to review orphan packages and configuration
 changes.
 

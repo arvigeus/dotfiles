@@ -13,7 +13,7 @@ for Space-specific entries.
 Keep region and player preferences in [media.json](media.example.json).
 Player/browser windows run independently.
 In the poster rail or grid, **Enter / controller A** starts the selected movie
-using the current **Watch locally / Watch online** choice.
+using the source selected under **Watch**.
 
 For downloads, enable qBittorrent’s Web UI and search plugins; configure its
 shared connection in `~/.config/quickshell/desktop/integrations/torrents.json` using

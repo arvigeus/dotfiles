@@ -47,7 +47,7 @@ changes instead of binding `currentIndex`.
 Season controls are disabled until seasons exist. Selection and episode generations
 reject superseded responses; clearing a title invalidates its episode catalogue.
 Refresh title bypasses the cached season list (one hour) and reloads the open
-season. Watch online opens Episodes only for a provider whose `series_url` has
+season. Watch opens Episodes only for a provider whose `series_url` has
 `{season}`/`{episode}`; others open their series page. An episode click follows
 the chosen watch option: an online provider streams even episodes kept locally,
 while Local plays the file or falls back to the title's saved URL, then the

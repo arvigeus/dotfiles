@@ -261,7 +261,7 @@ MovieStyle.Panel {
                     onClicked: root.actionRequested("epic_auth", "epic")
                 }
                 MovieButton {
-                    text: "Refresh library"
+                    text: "Refresh"
                     iconName: "refresh-cw"
                     enabled: !root.busy
                     onClicked: root.actionRequested("refresh_store", "epic")
@@ -299,7 +299,7 @@ MovieStyle.Panel {
                     onClicked: root.section === "itch" && !root.state.itch ? root.urlRequested(root.state.itchInstallUrl) : root.actionRequested(root.section, root.section)
                 }
                 MovieButton {
-                    text: "Refresh library"
+                    text: "Refresh"
                     iconName: "refresh-cw"
                     enabled: !root.busy
                     onClicked: root.actionRequested("refresh_store", root.section)
@@ -334,7 +334,7 @@ MovieStyle.Panel {
         ColumnLayout {
             MovieButton {
                 objectName: "gamesProtonPlus"
-                text: "Open ProtonPlus"
+                text: "ProtonPlus"
                 iconName: "settings"
                 enabled: !!root.state.protonplus && !root.busy
                 onClicked: root.actionRequested("protonplus", "")

@@ -703,7 +703,7 @@ ColumnLayout {
     MovieButton {
         visible: !!root.reviewJobId
         iconName: "arrow-left"
-        text: "Back to results"
+        text: "Back"
         onClicked: {
             root.reviewJobId = "";
             root.reviewFiles = [];

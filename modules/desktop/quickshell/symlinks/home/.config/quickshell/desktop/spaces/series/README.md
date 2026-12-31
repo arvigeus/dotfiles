@@ -16,7 +16,7 @@ Movies and Series share this file. Give a playback provider `movie_url`,
 for Space-specific entries.
 Keep region and player preferences in [media.json](../movies/media.example.json).
 Playback templates use
-`series_url`; with `{season}`/`{episode}`, Watch online opens Episodes to pick
+`series_url`; with `{season}`/`{episode}`, Watch opens Episodes to pick
 one, otherwise it opens the series page.
 
 For downloads, configure the shared `~/.config/quickshell/desktop/integrations/torrents.json`

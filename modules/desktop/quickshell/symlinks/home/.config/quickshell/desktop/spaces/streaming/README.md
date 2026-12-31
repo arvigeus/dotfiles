@@ -7,9 +7,9 @@ to build your feed; search also accepts video URLs.
 
 Members-only uploads are hidden. **Posts** combines your followed creators' public
 updates, images, polls and shared videos. Voting and comments open on YouTube.
-**Open on YouTube** uses your browser when a video requires sign-in.
+**YouTube** uses your browser when a video requires sign-in.
 
-**Summarize video** and **Ask Gemini** analyze the actual public video on request.
+**Summarize** and **Ask Gemini** analyze the actual public video on request.
 Answers are cached. These actions send the video URL and your question to Gemini;
 API quotas apply. The key lives in
 `~/.config/quickshell/desktop/integrations/gemini-api-key`.

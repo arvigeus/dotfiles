@@ -216,7 +216,7 @@ ColumnLayout {
 
         MovieButton {
             iconName: "arrow-left"
-            text: "All scan results"
+            text: "All results"
             enabled: !root.importing
             onClicked: {
                 ++root.lookupGeneration;

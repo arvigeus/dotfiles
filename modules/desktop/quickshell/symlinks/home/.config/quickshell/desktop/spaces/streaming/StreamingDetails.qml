@@ -80,7 +80,7 @@ ColumnLayout {
         }
         MovieButton {
             visible: !!root.accessNotice
-            text: "Open on YouTube"
+            text: "YouTube"
             iconName: "globe"
             onClicked: root.controller.openYouTube()
         }
@@ -163,7 +163,7 @@ ColumnLayout {
                 spacing: 10
                 MovieButton {
                     objectName: "streamingSummary"
-                    text: "Summarize video"
+                    text: "Summarize"
                     enabled: root.controller.gemini && !root.controller.commandPending && !root.accessNotice
                     onClicked: root.controller.startJob("analyze", {
                         videoId: root.video.id

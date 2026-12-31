@@ -10,7 +10,7 @@ pages include a picture, biography, albums and a playable song collection.
 Playback prefers cached files. New local songs appear automatically with an upload
 indicator; **Not uploaded** shows just those songs. **Info** reuses available metadata
 and reads missing tags, embedded lyrics and format details in the background through
-WebDAV, without caching the song. **Edit metadata** enables editing immediately;
+WebDAV, without caching the song. **Edit** enables editing immediately;
 background values never replace your edits. **Fetch lyrics** explicitly looks for
 lyrics and opens an editable draft, ready to save. Lyrics providers share
 `~/.config/audio-tools/lyrics.json` with Audio tools.

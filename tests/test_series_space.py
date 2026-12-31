@@ -720,7 +720,7 @@ ShellRoot {
   }
   if(step===11){
    if(page.bookmark)return;
-   check(watch.text==="Watch locally","clearing did not reset Continue");
+   check(watch.text==="Watch","clearing did not reset Continue");
    SpaceState.close("series");console.log("DISPLAY_PASS");Qt.quit();
   }
  }catch(e){console.error("DISPLAY_FAIL",step,e);Qt.quit();}}}

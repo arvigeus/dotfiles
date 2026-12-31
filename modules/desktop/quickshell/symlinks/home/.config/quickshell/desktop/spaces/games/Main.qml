@@ -1752,7 +1752,7 @@ Item {
                     MovieButton {
                         visible: root.retroGame
                         enabled: !root.detailLoading
-                        text: "Look up on Hasheous"
+                        text: "Hasheous"
                         onClicked: root.retroLookup("retro_metadata")
                     }
                     SplitButton {
@@ -2052,7 +2052,7 @@ Item {
                                     }
                                     MovieButton {
                                         visible: !!settingRow.modelData.folder
-                                        text: "Open installation folder"
+                                        text: "Open folder"
                                         iconName: "folder-open"
                                         enabled: !root.settingsSaving
                                         onClicked: root.settingsAction("folder", settingRow.modelData.store)

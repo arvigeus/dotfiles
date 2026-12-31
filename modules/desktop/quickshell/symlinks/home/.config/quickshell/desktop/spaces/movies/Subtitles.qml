@@ -775,7 +775,7 @@ ColumnLayout {
 
                 MovieButton {
                     iconName: "search"
-                    text: "Search subtitles"
+                    text: "Search"
                     enabled: !!root.path && !!root.inventory.configured && root.languages.length > 0 && !root.searching
                     onClicked: root.search()
                 }

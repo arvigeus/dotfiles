@@ -1,4 +1,5 @@
 [misc]
+show_skipped = false
 # Disks owns manual cleanup; retain package caches for rollback and pacdiff.
 cleanup = false
 # Use pacdiff's sudoedit support so Meld runs as the desktop user.

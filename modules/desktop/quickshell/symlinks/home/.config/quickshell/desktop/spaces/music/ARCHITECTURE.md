@@ -36,10 +36,10 @@ missing values. Format/rate/bit-depth details reflect whatever the source expose
 A missing server path disables saving and moving rather than guessing a filename;
 the metadata draft can still be edited while its preview resolves.
 The title and muted subtitle with file details and play count share the header
-with the editing controls: Edit metadata becomes Cancel while editing, with Save
+with the editing controls: Edit becomes Cancel while editing, with Save
 beside it.
 
-Edit metadata immediately enables every field and the cover pencil, reusing the
+Edit immediately enables every field and the cover pencil, reusing the
 metadata already loaded by Info. `knownFields`
 distinguishes unavailable values from known empty tags; `touched` records explicit
 user intent, including clearing an unknown field. `changes` contains only touched
@@ -89,7 +89,7 @@ local saving retain the draft; upload failures retain the saved file and permit
 a retry without rewriting tags.
 
 The path field and Move button stay at the bottom, outside the metadata editor.
-A path draft disables Edit metadata; editing disables the path and Move. Move jobs
+A path draft disables Edit; editing disables the path and Move. Move jobs
 carry no tag/cover edits and never prepare or download audio. No delete action or
 automatic media eviction exists; adding deletion requires an explicit interface
 action with hold-to-confirm.

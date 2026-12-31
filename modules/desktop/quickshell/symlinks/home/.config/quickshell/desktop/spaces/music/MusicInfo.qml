@@ -320,7 +320,7 @@ MovieStyle.Panel {
         operation = "";
         if (failure) {
             setMessage(failure, true);
-            tagError = "Reload metadata to check the current values. Your draft will be kept.";
+            tagError = "Reload to check the current values. Your draft will be kept.";
             return;
         }
         const rel = result.relativePath || originalPath;
@@ -518,14 +518,14 @@ MovieStyle.Panel {
             MovieButton {
                 objectName: "musicInfoOpen"
                 visible: root.song?.source === "catalogue:youtube"
-                text: "Open in YouTube Music"
+                text: "YouTube Music"
                 iconName: "globe"
                 onClicked: root.catalogueRequested(root.song)
             }
             MovieButton {
                 objectName: root.editing ? "musicCancelMetadata" : "musicEditMetadata"
                 visible: root.editable
-                text: root.editing ? "Cancel" : "Edit metadata"
+                text: root.editing ? "Cancel" : "Edit"
                 iconName: root.editing ? "x" : "pencil"
                 enabled: !root.busy && (root.editing || !root.pathDirty)
                 onClicked: root.editing ? root.cancelEdits() : root.prepare()
@@ -564,7 +564,7 @@ MovieStyle.Panel {
                     }
                     MovieButton {
                         objectName: "musicReloadTags"
-                        text: "Reload metadata"
+                        text: "Reload"
                         visible: !!root.tagError
                         enabled: !root.busy && !root.loadingTags
                         onClicked: root.loadFileTags()

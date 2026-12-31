@@ -83,7 +83,7 @@ hide/close.
 
 The [registry](../../integrations/ARCHITECTURE.md#space-providers) enables
 `open-library` for the catalogue. `books.json` holds the optional contact.
-The Read online split button groups public destinations, release lists and
+The Read split button groups public destinations, release lists and
 configured links. Its provider lookup searches providers with `offers`. Find searches providers with
 `download`. Each capability supports search and its own resolution purpose.
 Offers carry a stable `providerId` and a separate display name.
@@ -97,10 +97,10 @@ Failures return `{success:false,error}`. Offers can include format, identifiers
 cover_url and page_url; other fields are dropped, text fields must be strings and
 counts whole numbers, while `id`, `ref` and identifiers stay opaque.
 
-Read online and downloads share one match for the selected Work: ISBNs from its
+Read and downloads share one match for the selected Work: ISBNs from its
 first 72 editions decide when any are known, otherwise the exact normalized title
 plus a shared author. A download matches inside its transfer job, reading
-editions as Read online does, so its identity never depends on which tabs were
+editions as Read does, so its identity never depends on which tabs were
 opened first and the ordered control lane stays fast. A matching download takes
 the Work's identity and library path; anything else, including an offer that
 cannot be checked offline, keeps its own `book-command:` identity. The public

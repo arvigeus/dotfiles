@@ -1004,7 +1004,7 @@ Item {
                     MovieButton {
                         objectName: "pictureFullImage"
                         iconName: "image"
-                        text: qsTr("View full image")
+                        text: qsTr("Full size")
                         enabled: !!root.selected.path
                         onClicked: root.showGallery([
                             {

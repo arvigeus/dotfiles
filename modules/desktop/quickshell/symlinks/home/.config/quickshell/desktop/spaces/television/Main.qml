@@ -893,7 +893,7 @@ Item {
                 footer: MovieButton {
                     visible: root.nextOffset >= 0
                     enabled: !root.loading
-                    text: root.loading ? "Loading channels…" : "Load more channels"
+                    text: root.loading ? "Loading channels…" : "Load more"
                     onClicked: root.browse(true)
                 }
             }
