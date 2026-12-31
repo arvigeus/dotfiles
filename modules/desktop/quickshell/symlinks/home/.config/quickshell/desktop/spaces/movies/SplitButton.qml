@@ -96,7 +96,6 @@ RowLayout {
 
                     text: modelData
                     onTriggered: {
-                        root.currentIndex = index;
                         root.triggered(index);
                     }
 

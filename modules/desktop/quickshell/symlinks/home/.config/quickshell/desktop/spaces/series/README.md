@@ -7,7 +7,9 @@ My Library filters use saved title metadata.
 
 **Continue** reopens the last episode launched for that series, including anime.
 Use **Episodes** to choose another or the reset arrow to clear the bookmark.
-Playback time stays with the player.
+Playback time stays with the player. Save playlist or whole-series addresses
+under **Watch → Series links**. The link button on each episode opens its
+catalogue and saved links. Episode scores depend on the catalogue.
 
 Configure `~/.config/quickshell/desktop/spaces/video/providers.json` (mode 0600)
 for TMDB discovery, optional OMDb search, playback and subtitles.

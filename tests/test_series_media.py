@@ -12,7 +12,7 @@ from unittest.mock import patch
 import support
 
 sys.path.insert(0, str(support.DESKTOP))
-from spaces.movies.backend import Backend
+from spaces.movies.backend import Backend, MediaError, public_episode_info
 from spaces.movies.local import LocalLibrary
 
 
@@ -30,6 +30,41 @@ class SeriesEpisodeTests(unittest.TestCase):
         path.write_text(
             json.dumps(dict(providers=[dict(id='tmdb', env=dict(API_KEY='fixture'))]))
         )
+
+    def test_links_stay_with_their_series_or_episode(self):
+        show = dict(id='tt101', kind='tv', title='Show')
+        url = 'https://example.org/watch'
+
+        def change(scope, **extra):
+            link = dict(scope=scope, url=url) | extra
+            return self.backend.save(dict(title=show, values=dict(watchLink=link)))
+
+        change('series')
+        change('0:1', name='Special')
+        change('1:1')
+        with self.assertRaises(MediaError):
+            change('1:1')
+        for bad in [
+            'javascript:alert(1)',
+            'https://user:pass@example.org',
+            'http://example.org',
+        ]:
+            with self.assertRaises(MediaError):
+                change('1:2', url=bad)
+        change('1:1', remove=True)
+        self.assertEqual(
+            self.backend.personal('tt101')['watchLinks'],
+            {'series': {url: 'example.org'}, '0:1': {url: 'Special'}},
+        )
+
+    def test_public_episode_catalogues(self):
+        info = public_episode_info({}, dict(tvdb_id=349232, rating='7.7'))
+        self.assertEqual(
+            info['catalogUrl'], 'https://thetvdb.com/dereferrer/episode/349232'
+        )
+        self.assertEqual(info['ratingSource'], 'Cinemeta')
+        info = public_episode_info(dict(mazeId=1), dict(rating=dict(average=7)))
+        self.assertEqual((info['ratingSource'], info['rating']), ('TVmaze', 7))
 
     def test_episode_bookmark_survives_reopen_and_clears_independently(self):
         title = dict(id='tt101', kind='tv', title='Show')

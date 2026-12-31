@@ -20,7 +20,15 @@ Series stores a single season/episode pair in the canonical personal record.
 A successful episode resolution for the current selection saves it at handoff,
 before hiding the Space. Season browsing, failed requests and series-page links
 leave it alone. Explicit episode links take precedence over the saved season.
-Continue requires the local file or an episode-capable online provider.
+Continue uses a local file, an episode-capable provider or the first saved
+episode link when neither is available. The personal record stores HTTPS links
+by scope (`series` or `season:episode`), then URL. Edits run inside the personal
+write transaction and alias merges retain distinct links. Series links and
+catalogue pages never change the bookmark.
+
+Season responses carry the episode score, its source and a catalogue URL when
+available. Cinemeta TVDB identifiers resolve through TheTVDB. Episode rows
+reserve the thumbnail column even for local-only episodes.
 
 Series retains discovery/search/filters, anime, favorites, related titles,
 cast/filmography, trailers, provider links, local scanning/playback, subtitles,

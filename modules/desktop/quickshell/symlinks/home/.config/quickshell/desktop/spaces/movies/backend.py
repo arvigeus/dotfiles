@@ -124,6 +124,23 @@ def browse_public(kind, q, f, token, cache=None):
     return rows, f'public:{page + 1}' if data and not q else ''
 
 
+def public_episode_info(t, e):
+    if t.get('mazeId'):
+        return dict(
+            rating=(e.get('rating') or {}).get('average'),
+            ratingSource='TVmaze',
+            catalogUrl=e.get('url') or '',
+        )
+    imdb = e.get('imdb_id') or ''
+    tvdb = str(e.get('tvdb_id'))
+    url = ''
+    if imdb != t.get('imdbId') and re.fullmatch(r'tt[0-9]+', imdb):
+        url = f'https://www.imdb.com/title/{imdb}/'
+    elif re.fullmatch('[1-9][0-9]*', tvdb):
+        url = f'https://thetvdb.com/dereferrer/episode/{tvdb}'
+    return dict(rating=e.get('rating'), ratingSource='Cinemeta', catalogUrl=url)
+
+
 def public_episodes(t, season):
     if t.get('mazeId'):
         data = http(f'{TVMAZE}/shows/{int(t["mazeId"])}/episodes')
@@ -146,6 +163,7 @@ def public_episodes(t, season):
         items=[
             dict(
                 season=str(season),
+                **public_episode_info(t, e),
                 number=e.get('number') or e.get('episode'),
                 title=e.get('name') or e.get('title') or '',
                 plot=re.sub('<[^>]*>', '', e.get('summary') or e.get('overview') or ''),
@@ -747,6 +765,9 @@ class Backend:
         moved = json.loads(rows[alias])
         kept = json.loads(rows.get(canonical, '{}'))
         merged = moved | {key: value for key, value in kept.items() if value}
+        for scope, links in moved.get('watchLinks', {}).items():
+            current = merged.setdefault('watchLinks', {})
+            current[scope] = links | current.get(scope, {})
         merged['favorite'] = bool(moved.get('favorite') or kept.get('favorite'))
         db.execute(
             'INSERT OR REPLACE INTO personal VALUES (?,?)',
@@ -1715,7 +1736,14 @@ class Backend:
                         plot=e.get('overview', ''),
                         image=image_url(e.get('still_path'), 'w300'),
                         date=e.get('air_date') or '',
-                        rating=e.get('vote_average'),
+                        rating=e.get('vote_average')
+                        if e.get('vote_count') != 0
+                        else None,
+                        ratingSource='TMDB',
+                        catalogUrl=(
+                            f'https://www.themoviedb.org/tv/{t["tmdbId"]}'
+                            f'/season/{season}/episode/{e["episode_number"]}'
+                        ),
                     )
                     for e in d.get('episodes', [])
                 ],
@@ -1746,6 +1774,10 @@ class Backend:
                         plot='',
                         image='',
                         date=e.get('Released', ''),
+                        ratingSource='IMDb',
+                        catalogUrl=f'https://www.imdb.com/title/{e["imdbID"]}/'
+                        if re.fullmatch(r'tt[0-9]+', e.get('imdbID') or '')
+                        else '',
                         rating=e.get('imdbRating')
                         if e.get('imdbRating') != 'N/A'
                         else None,
@@ -2027,6 +2059,36 @@ class Backend:
         )
         return self.get(key)
 
+    @staticmethod
+    def change_watch_link(personal, change):
+        scope = change['scope']
+        if not re.fullmatch(r'series|(?:0|[1-9][0-9]*):[1-9][0-9]*', scope):
+            raise MediaError('Invalid episode.')
+        url = change['url'].strip()
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            valid = (
+                parsed.scheme == 'https'
+                and parsed.hostname
+                and parsed.username is None
+                and parsed.port != 0
+                and not re.search(r'[\s\\]', url)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise MediaError('Enter an HTTPS address without credentials.')
+        scopes = personal.setdefault('watchLinks', {})
+        links = scopes.setdefault(scope, {})
+        if change.get('remove'):
+            links.pop(url, None)
+            if not links:
+                del scopes[scope]
+        elif url in links:
+            raise MediaError('This link is already saved here.')
+        else:
+            links[url] = change.get('name', '').strip() or parsed.hostname
+
     def save(self, r):
         t = self.save_title(r['title'])
         with self.db() as db:
@@ -2039,6 +2101,8 @@ class Backend:
             id = alias[0] if alias else t['id']
             row = db.execute('SELECT value FROM personal WHERE id=?', (id,)).fetchone()
             p = json.loads(row[0]) if row else dict(favorite=False, note='', url='')
+            if t.get('kind') == 'tv' and 'watchLink' in r['values']:
+                self.change_watch_link(p, r['values']['watchLink'])
             if t.get('kind') == 'tv' and 'bookmark' in r['values']:
                 mark = r['values']['bookmark']
                 if mark is None:

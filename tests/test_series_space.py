@@ -52,6 +52,9 @@ def setup(root):
                         number=1,
                         title='Season ' + season + ' premiere',
                         plot='Fixture synopsis',
+                        rating=8.25,
+                        ratingSource='TMDB',
+                        catalogUrl='https://example.org/catalog',
                     )
                 ],
                 next='',
@@ -490,7 +493,22 @@ ShellRoot {
   }
   if(root.step===2){
    check(page.episodes.length===1&&page.episodes[0].season==="1","first season missing");
-   const picker=find(page,"seasonPicker");picker.currentIndex=1;picker.activated(1);root.step++;return;
+   const row=find(page,"episodeRow");
+   if(!row)return;
+   check(find(row,"episodeRating").text==="8.3","episode score missing");
+   row.optionsRequested();root.step=20;return;
+  }
+  if(root.step===20){
+   const address=find(page.Overlay.overlay,"watchLinkAddress");
+   if(!address)return;
+   address.text="https://example.org/watch";
+   find(page.Overlay.overlay,"saveWatchLink").clicked();root.step++;return;
+  }
+  if(root.step===21){
+   if(!page.personal.watchLinks)return;
+   check(page.linksFor(page.episodes[0])["https://example.org/watch"]==="example.org","episode link missing");
+   check(!Object.keys(page.seriesLinks).length,"episode link leaked into Watch");
+   const picker=find(page,"seasonPicker");picker.currentIndex=1;picker.activated(1);root.step=3;return;
   }
   if(root.step===3){
    check(page.episodes[0].season==="2","season switch missing");

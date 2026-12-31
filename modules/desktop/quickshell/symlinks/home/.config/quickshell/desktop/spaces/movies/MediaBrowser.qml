@@ -45,9 +45,11 @@ FocusScope {
     // The chosen season; the season picker follows it rather than owning it.
     property string season: ""
     readonly property var bookmark: kind === "tv" ? personal.bookmark : null
-    readonly property bool canContinue: !!bookmark && (localFiles.length && watchIndex === 0
+    readonly property var watchSources: (localFiles.length ? ["Local"] : []).concat(providers)
+    readonly property var seriesLinks: kind === "tv" ? linksFor(null) : ({})
+    readonly property bool canContinue: !!bookmark && (episodeFallback(bookmark) !== "" || (localFiles.length && watchIndex === 0
         ? localFiles.some(file => Number(file.season) === bookmark.season && Number(file.episode) === bookmark.number)
-        : !!episodeProviders[providerIndex])
+        : !!episodeProviders[providerIndex]))
     property string linkedSeason: ""
     property var episodes: []
     property var providerEpisodes: []
@@ -245,6 +247,10 @@ FocusScope {
             return false;
         }
 
+        if (linkPanel.visible) {
+            linkPanel.close();
+            return true;
+        }
         if (gallery.visible) {
             gallery.close();
             return true;
@@ -302,6 +308,7 @@ FocusScope {
     // Every per-title request checks selectionGeneration, so bumping it
     // abandons them all; their loading flags must be cleared here too.
     function resetSelection(title) {
+        linkPanel.close();
         ++selectionGeneration;
         externalPlay.payload = null;
         selectionDelay.stop();
@@ -956,9 +963,35 @@ FocusScope {
         });
     }
 
+    function linkScope(episode) {
+        return episode ? episode.season + ":" + episode.number : "series";
+    }
+
+    function linksFor(episode) {
+        return personal.watchLinks?.[linkScope(episode)] || {};
+    }
+
+    function episodeFallback(episode) {
+        if (!episode || episodeProviders[providerIndex] || localFiles.some(file =>
+            Number(file.season) === Number(episode.season) && Number(file.episode) === Number(episode.number)))
+            return "";
+        return Object.keys(linksFor(episode))[0] || "";
+    }
+
+    function openWatchLink(url, episode) {
+        if (episode)
+            save({bookmark: {season: Number(episode.season), number: Number(episode.number)}});
+        openUrl(url);
+    }
+
     function play(episode, online) {
+        const fallback = episodeFallback(episode);
+        if (fallback) {
+            openWatchLink(fallback, episode);
+            return;
+        }
         // Choose an episode first unless the chosen online provider has no episode URLs.
-        if (!episode && kind === "tv" && (online ? episodeProviders[providerIndex] : localFiles.length)) {
+        if (!episode && kind === "tv" && (!watchSources.length || (online ? episodeProviders[providerIndex] : localFiles.length))) {
             tab = "episodes";
             if (!episodes.length && !episodeLoading)
                 loadEpisodes(false);
@@ -1175,6 +1208,7 @@ FocusScope {
             torrentPanel.closeJobPanel();
             gallery.close();
             scanDialog.close();
+            linkPanel.close();
             selectionDelay.stop();
             pagination.stop();
             localTitles = null;
@@ -1309,6 +1343,134 @@ FocusScope {
         id: gallery
 
         parent: root
+    }
+
+    MovieStyle.Panel {
+        id: linkPanel
+
+        property var episode: null
+        property string error: ""
+        property bool pending: false
+        readonly property var links: root.linksFor(episode)
+        readonly property string heading: episode ? "S" + String(episode.season).padStart(2, "0") + "E" + String(episode.number).padStart(2, "0") + " · " + (episode.title || "Episode") : root.selected.title || ""
+
+        function showFor(item) {
+            episode = item;
+            error = "";
+            address.clear();
+            linkName.clear();
+            open();
+        }
+
+        function change(url, remove) {
+            const generation = root.selectionGeneration;
+            const change = {scope: root.linkScope(episode), url, remove, name: linkName.text};
+            pending = true;
+            service.fetch("save", {title: root.selected, values: {watchLink: change}}, (result, failure) => {
+                pending = false;
+                if (generation !== root.selectionGeneration)
+                    return;
+                if (!failure)
+                    root.personal = result;
+                if (change.scope !== root.linkScope(episode) || !visible) {
+                    if (failure)
+                        root.detailError = failure;
+                    return;
+                }
+                error = failure || "";
+                if (!failure && !remove)
+                    close();
+            });
+        }
+
+        parent: root
+        objectName: "watchLinks"
+        maximumPanelWidth: 510
+        maximumPanelHeight: linkContents.implicitHeight + 2 * padding
+        modal: true
+        onOpened: address.forceActiveFocus()
+
+        contentItem: ColumnLayout {
+            id: linkContents
+            spacing: 10
+
+            RowLayout {
+                MovieStyle.PanelTitle {
+                    Layout.fillWidth: true
+                    text: linkPanel.heading
+                    elide: Text.ElideRight
+                }
+                MovieStyle.PanelClose {
+                    text: "Close links"
+                    onClicked: linkPanel.close()
+                }
+            }
+
+            MovieButton {
+                visible: /^https:\/\//i.test(linkPanel.episode?.catalogUrl || "")
+                text: "Open catalog page"
+                onClicked: {
+                    linkPanel.close();
+                    root.openUrl(linkPanel.episode.catalogUrl);
+                }
+            }
+
+            ListView {
+                id: savedLinks
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 160)
+                visible: count > 0
+                clip: true
+                model: Object.keys(linkPanel.links)
+                ScrollBar.vertical: MovieScrollBar {}
+                delegate: RowLayout {
+                    required property string modelData
+                    width: savedLinks.width
+                    MovieButton {
+                        Layout.fillWidth: true
+                        text: linkPanel.links[parent.modelData] || ""
+                        onClicked: {
+                            linkPanel.close();
+                            root.openWatchLink(parent.modelData, linkPanel.episode);
+                        }
+                    }
+                    MovieIconButton {
+                        iconName: "trash-2"
+                        text: "Remove " + linkPanel.links[parent.modelData]
+                        enabled: !linkPanel.pending
+                        onClicked: linkPanel.change(parent.modelData, true)
+                    }
+                }
+            }
+
+            MovieInput {
+                id: address
+                objectName: "watchLinkAddress"
+                Layout.fillWidth: true
+                placeholderText: linkPanel.episode ? "Episode address (https://…)" : "Series or playlist address (https://…)"
+                onAccepted: if (addLink.enabled) addLink.clicked()
+            }
+            MovieInput {
+                id: linkName
+                Layout.fillWidth: true
+                placeholderText: "Name (optional)"
+                onAccepted: if (addLink.enabled) addLink.clicked()
+            }
+            MovieText {
+                Layout.fillWidth: true
+                visible: !!text
+                text: linkPanel.error
+                wrapMode: Text.Wrap
+            }
+            MovieButton {
+                id: addLink
+                objectName: "saveWatchLink"
+                primary: true
+                text: linkPanel.episode ? "Add episode link" : "Add series link"
+                enabled: !linkPanel.pending && !!address.text.trim()
+                onClicked: linkPanel.change(address.text, false)
+            }
+        }
     }
 
     MovieStyle.Panel {
@@ -1912,11 +2074,22 @@ FocusScope {
                         objectName: "onlineButton"
                         showLoading: false
                         busy: root.playLoading
-                        enabled: !root.playLoading && (root.localFiles.length > 0 || root.providers.length > 0)
+                        enabled: !root.playLoading && (root.kind === "tv" || root.watchSources.length > 0)
                         text: root.canContinue ? "Continue S" + String(root.bookmark.season).padStart(2, "0") + "E" + String(root.bookmark.number).padStart(2, "0") : "Watch"
-                        options: (root.localFiles.length ? ["Local"] : []).concat(root.providers)
+                        options: root.kind === "tv" ? (root.watchSources.length ? root.watchSources : ["Episodes"]).concat(Object.values(root.seriesLinks), ["Series links…"]) : root.watchSources
                         currentIndex: root.watchIndex
                         onTriggered: index => {
+                            if (root.kind === "tv") {
+                                const offset = index - Math.max(1, root.watchSources.length);
+                                if (offset >= 0) {
+                                    const url = Object.keys(root.seriesLinks)[offset];
+                                    if (url)
+                                        root.openWatchLink(url, null);
+                                    else
+                                        linkPanel.showFor(null);
+                                    return;
+                                }
+                            }
                             root.watchIndex = index;
                             root.play(root.canContinue ? root.bookmark : null, !(root.localFiles.length && index === 0));
                         }
@@ -2475,6 +2648,7 @@ FocusScope {
                             }) || ({})
                             // An explicit online choice streams even episodes kept locally.
                             onClicked: root.play(episode, root.localFiles.length > 0 && root.watchIndex > 0)
+                            onOptionsRequested: linkPanel.showFor(episode)
                             onFindRequested: {
                                 root.torrentEpisode = ({
                                         "season": episode.season,
