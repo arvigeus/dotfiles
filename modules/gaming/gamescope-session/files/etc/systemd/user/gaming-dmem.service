@@ -1,0 +1,8 @@
+[Unit]
+Description=Enable device memory protection for gaming scopes
+StopWhenUnneeded=yes
+ConditionPathExists=/sys/fs/cgroup/dmem.capacity
+
+[Service]
+ExecStart=/usr/bin/dmemcg-booster
+ExecStopPost=/usr/local/lib/gaming-session/reset-protection

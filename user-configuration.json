@@ -193,6 +193,7 @@
             "wallpiper-hyprland",
             "wlrctl",
             "voxtype-bin",
+            "dmemcg-booster",
             "itch-setup-bin",
             "legendary",
             "librespeed-cli-bin",
@@ -659,6 +660,7 @@
             "cargo-update"
         ],
         "masked_user_services": [
+            "dmemcg-booster-user.service",
             "app-blueman@autostart.service",
             "app-nm\\x2dapplet@autostart.service"
         ],
@@ -903,6 +905,11 @@
             {
                 "source": "modules/desktop/hyprland/files/usr/local/bin/session-mode",
                 "target": "/usr/local/bin/session-mode",
+                "mode": "0755"
+            },
+            {
+                "source": "modules/desktop/hyprland/files/usr/local/bin/vram-prioritize",
+                "target": "/usr/local/bin/vram-prioritize",
                 "mode": "0755"
             },
             {
@@ -1236,6 +1243,11 @@
                 "mode": "0644"
             },
             {
+                "source": "modules/gaming/gamescope-session/files/etc/systemd/user/gaming-dmem.service",
+                "target": "/etc/systemd/user/gaming-dmem.service",
+                "mode": "0644"
+            },
+            {
                 "source": "modules/gaming/gamescope-session/files/usr/bin/steamos-session-select",
                 "target": "/usr/bin/steamos-session-select",
                 "mode": "0755"
@@ -1243,6 +1255,11 @@
             {
                 "source": "modules/gaming/gamescope-session/files/usr/local/bin/gaming-session",
                 "target": "/usr/local/bin/gaming-session",
+                "mode": "0755"
+            },
+            {
+                "source": "modules/gaming/gamescope-session/files/usr/local/lib/gaming-session/reset-protection",
+                "target": "/usr/local/lib/gaming-session/reset-protection",
                 "mode": "0755"
             },
             {
@@ -4161,6 +4178,7 @@
             "modules/system/package/repositories/pre.sh"
         ],
         "scripts": [
+            "modules/gaming/gamescope-session/scripts/40_gaming-dmem.sh",
             "modules/system/performance/gravity-mark/scripts/40_gravity-mark.sh",
             "modules/base/xdg/scripts/45_user-directories.sh",
             "modules/media/tools/audio/scripts/50_audio-tools.sh",

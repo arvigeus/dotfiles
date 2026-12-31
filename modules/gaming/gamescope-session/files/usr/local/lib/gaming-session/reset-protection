@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# app.slice outlives Steam. Its parent is owned by the system booster.
+limit=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/app.slice/dmem.low
+[[ -w $limit ]] || exit 0
+while read -r region _; do
+    printf '%s 0\n' "$region" > "$limit"
+done < /sys/fs/cgroup/dmem.capacity

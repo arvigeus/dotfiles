@@ -25,6 +25,33 @@ screens are wired to the integrated GPU. On a single-GPU system the same native
 launcher uses the default GPU. This module owns the switcheroo-control dependency
 and service.
 
+## VRAM protection
+
+The AUR package installs after archinstall enables native services, so
+`40_gaming-dmem.sh` enables the system booster after package installation.
+It manages the shared cgroup hierarchy. Mask the package's globally enabled
+user service so it cannot start with every graphical desktop. Instead the
+transient `gaming-steam.scope` and any
+[opt-in desktop scopes](../../desktop/hyprland/ARCHITECTURE.md#opt-in-vram-protection)
+under `app.slice` pull in `gaming-dmem.service`. When the last scope empties,
+systemd stops the user booster and clears protection on the shared app slice. The system booster owns the user manager's parent
+limits. Hyprland has no focus policy here.
+
+Gamescope 3.17.4 writes all GPU limits through one buffered stream. Linux
+accepts one region per write. The staged `dmem.so` makes only cgroup
+`dmem.low` write streams unbuffered. The launcher restores the original
+preload environment before starting Steam. With no library or controller it
+uses the direct launcher. Games sharing Steam's scope share its protection.
+
+To check focus protection during gameplay, read `dmem.low` under
+`/sys/fs/cgroup$(systemctl --user show gaming-steam.scope -p ControlGroup --value)`.
+Check the actual game's cgroup if Steam starts a separate scope. Compare
+against `/sys/fs/cgroup/dmem.capacity` for each GPU. Verify with a competing
+allocation in the same app slice, since a background slice can be evicted
+even if focus writes fail. Retest without the shim on Gamescope upgrades.
+
+## Steam integration
+
 Steam only offers features the session advertises, so the launcher exports the
 SteamOS flags that match the Gamescope options it passes: multiple Xwayland
 servers, VRR, tearing, HDR (only with `--hdr-enabled`), Mangoapp presets, dynamic

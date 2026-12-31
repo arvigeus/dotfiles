@@ -28,6 +28,14 @@ On the desktop, focused fullscreen games recognized through Proton, Steam or
 Gamescope suppress ordinary notification popups. Critical alerts still appear.
 Switching away resumes normal delivery without changing Do Not Disturb.
 
+Use `vram-prioritize COMMAND [ARG ...]` for a VRAM-heavy game. In Steam, set
+the individual game's launch options to `vram-prioritize %command%`. This
+protects the largest VRAM pool without changing which GPU runs the game.
+Start the game directly if its launcher reuses an existing process.
+
+Under memory pressure, concurrent local AI requests can slow down even after
+the game closes. The wrapper leaves loaded models alone.
+
 **Restart → Reload session** starts a fresh desktop session, closing running applications.
 Gaming exits, startup failures and a compositor startup timeout return to Hyprland.
 Returning from gaming can take about 30 seconds while Steam and Gamescope shut down.

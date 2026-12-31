@@ -4,5 +4,13 @@
     ],
     "services": [
         "switcheroo-control.service"
-    ]
+    ],
+    "extra": {
+        "aur_packages": [
+            "dmemcg-booster"
+        ],
+        "masked_user_services": [
+            "dmemcg-booster-user.service"
+        ]
+    }
 }

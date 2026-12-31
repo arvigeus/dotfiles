@@ -19,6 +19,21 @@ games or per-title `no_vrr` exceptions. NotificationCenter checks the tag
 state at delivery time. This leaves notification history and manual DND intact.
 The dedicated Gamescope session runs outside Hyprland.
 
+### Opt-in VRAM protection
+
+`vram-prioritize` creates a transient user scope under `app.slice` and shares
+[the gaming booster](../../gaming/gamescope-session/ARCHITECTURE.md#vram-protection)
+with Gamescope. It waits for a writable `dmem.low` in its own scope and writes
+the capacity of the largest DRM VRAM region once, before executing the command.
+This selects the RX 6800S on the Zephyrus without hardcoding a PCI address.
+The limit is best-effort eviction protection. It neither reserves memory nor
+selects a rendering device.
+
+Protection follows scope membership, including children that remain in the
+scope. Existing processes and separate scopes are unaffected by the request.
+There is no focus listener or model lifecycle action. If the controller or
+booster is unavailable the wrapper fails before starting the command.
+
 ## Configuration loading
 
 `hyprland.lua` loads each component with Hyprland's `require()`, which searches

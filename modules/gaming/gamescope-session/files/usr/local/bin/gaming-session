@@ -153,6 +153,18 @@ fi
 # Honor Steam's PrefersNonDefaultGPU policy for Steam and its games, independently
 # of the GPU that must scan out Gamescope's display.
 client=(switcherooctl launch "$steam_bin" -gamepadui -steamos3)
+preload=()
+dmem_lib=${SYSTEM_GAMING_DMEM_LIB:-/usr/local/lib/gaming-session/dmem.so}
+if [[ -r $dmem_lib && -r /sys/fs/cgroup/dmem.capacity ]]; then
+    # Keep the workaround out of Steam, Proton and their 32-bit processes.
+    preload=("LD_PRELOAD=$dmem_lib${LD_PRELOAD:+:$LD_PRELOAD}")
+    restore=(-u LD_PRELOAD)
+    if [[ -v LD_PRELOAD ]]; then restore=("LD_PRELOAD=$LD_PRELOAD"); fi
+    client=(env "${restore[@]}" systemd-run --user --scope --quiet --collect
+        --unit=gaming-steam.scope --slice=app.slice
+        --property=Wants=gaming-dmem.service --property=After=gaming-dmem.service
+        -- "${client[@]}")
+fi
 args=(--backend drm --steam --xwayland-count 2 --adaptive-sync --mangoapp)
 if [[ -n ${SESSION_MODE_READY_FD:-} ]]; then
     [[ $SESSION_MODE_READY_FD =~ ^[0-9]+$ ]] || {
@@ -188,7 +200,7 @@ if [[ $SYSTEM_GAMING_HDR == 1 ]]; then
     session_env+=(STEAM_GAMESCOPE_HDR_SUPPORTED=1)
 fi
 
-command=(env "${session_env[@]}" "$gamescope_bin" "${args[@]}" -- "${client[@]}")
+command=(env "${session_env[@]}" "${preload[@]}" "$gamescope_bin" "${args[@]}" -- "${client[@]}")
 if [[ ${SYSTEM_GAMING_DRY_RUN:-0} == 1 ]]; then
     printf '%q ' "${command[@]}"
     printf '\n'

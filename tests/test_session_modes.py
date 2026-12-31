@@ -125,6 +125,7 @@ elif name=='steam':
             SESSION_TEST_ROOT=str(self.root),
             XDG_RUNTIME_DIR=str(self.runtime),
             SYSTEM_GAMING_DRM_ROOT=str(self.drm),
+            SYSTEM_GAMING_DMEM_LIB=str(self.root / 'dmem.so'),
             SYSTEM_GAMING_SYSTEM_CONFIG='/nonexistent',
             SYSTEM_GAMING_USER_CONFIG='/nonexistent',
             PYTHONDONTWRITEBYTECODE='1',
@@ -484,6 +485,39 @@ elif name=='steam':
         result = self.gaming('--check', SYSTEM_GAMING_GPU='1002:73df')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('No connected display', result.stderr)
+
+    def test_gaming_booster_wraps_steam_and_preserves_preload(self):
+        module = GAMING.parents[4]
+        systemctl = self.binary / 'systemctl'
+        systemctl.write_text(
+            '#!/bin/sh\ntest "$*" = "enable dmemcg-booster-system.service"\n'
+        )
+        systemctl.chmod(0o755)
+        subprocess.run(
+            [str(module / 'scripts/40_gaming-dmem.sh')],
+            env=dict(self.env, DOTFILES_SYSTEM_STAGE=str(self.root)),
+            check=True,
+        )
+        library = self.root / 'usr/local/lib/gaming-session/dmem.so'
+        self.assertTrue(library.is_file())
+        if not Path('/sys/fs/cgroup/dmem.capacity').exists():
+            self.skipTest('Kernel lacks the device memory controller')
+        for previous, restore in (
+            ('', 'LD_PRELOAD='),
+            ('libm.so.6', 'LD_PRELOAD=libm.so.6'),
+        ):
+            result = self.gaming(
+                SYSTEM_GAMING_DRY_RUN='1',
+                SYSTEM_GAMING_DMEM_LIB=str(library),
+                LD_PRELOAD=previous,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f'LD_PRELOAD={library}', result.stdout)
+            self.assertIn(f'-- env {restore} systemd-run --user --scope', result.stdout)
+            self.assertIn('--unit=gaming-steam.scope --slice=app.slice', result.stdout)
+            self.assertIn('--property=Wants=gaming-dmem.service', result.stdout)
+            self.assertIn('-- switcherooctl launch steam', result.stdout)
+        self.assertFalse((self.runtime / 'gaming-session').exists())
 
     def test_output_preferences_choose_and_filter_the_scanout_gpu(self):
         self.drm_card('card1', '1002:1681', {'eDP-2': 'connected', 'DP-3': 'connected'})

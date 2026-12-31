@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# == 0 )) || [[ $1 == --help || $1 == -h ]]; then
+    echo 'Usage: vram-prioritize [--] COMMAND [ARG ...]'
+    (( $# )) || exit 2
+    exit 0
+fi
+if [[ $1 == -- ]]; then shift; fi
+(( $# )) || { echo 'vram-prioritize: missing command' >&2; exit 2; }
+
+# Choose the largest VRAM region without changing the application's GPU.
+region=
+capacity=0
+if [[ -r /sys/fs/cgroup/dmem.capacity ]]; then
+    while read -r device bytes; do
+        if [[ $device == drm/*/vram && $bytes =~ ^[0-9]+$ ]] && (( bytes > capacity )); then
+            region=$device
+            capacity=$bytes
+        fi
+    done < /sys/fs/cgroup/dmem.capacity
+fi
+if [[ -z $region ]]; then
+    echo 'vram-prioritize: no GPU VRAM reported by the dmem controller' >&2
+    exit 1
+fi
+
+# Set the limit inside the new scope, before the application allocates VRAM.
+# Pass the command as argv so even shell syntax and Steam placeholders are literal.
+scope=vram-prioritize-$$.scope
+exec systemd-run --user --scope --quiet --collect --expand-environment=no \
+    --unit="$scope" --slice=app.slice \
+    --property=Requires=gaming-dmem.service --property=After=gaming-dmem.service \
+    -- bash -euc '
+        scope=$1 region=$2 capacity=$3
+        shift 3
+        IFS=: read -r _ _ group < /proc/self/cgroup
+        [[ $group == */app.slice/"$scope" ]] || {
+            echo "vram-prioritize: unexpected scope $group" >&2
+            exit 1
+        }
+        limit=/sys/fs/cgroup$group/dmem.low
+        # The booster enables controllers asynchronously on its first launch.
+        for ((i=0; i<100; i++)); do
+            [[ -w $limit ]] && break
+            sleep 0.02
+        done
+        if [[ ! -w $limit ]]; then
+            echo "vram-prioritize: dmem unavailable; check dmemcg-booster-system.service and gaming-dmem.service" >&2
+            exit 1
+        fi
+        printf "%s %s\\n" "$region" "$capacity" > "$limit"
+        exec -- "$@"
+    ' vram-prioritize "$scope" "$region" "$capacity" "$@"
