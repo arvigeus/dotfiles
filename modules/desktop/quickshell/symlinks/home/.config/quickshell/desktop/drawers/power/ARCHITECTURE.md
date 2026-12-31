@@ -23,9 +23,9 @@ property. Buttons are disabled while any session action is pending, so clicks
 cannot queue switches whose later confirmations overwrite each other.
 
 Without a PowerProfiles service (the VM host), Quickshell still reports Balanced.
-The session helper checks once at startup whether the name is owned or
-activatable, matching Quickshell's own startup read. `modesAvailable: false`
-hides the modes; `null` (unchecked or failed check) keeps them.
+Each session helper checks on startup whether the name is owned or
+activatable. `modesAvailable: false` hides the modes. A null value (unchecked
+or failed check) keeps them.
 
 ## PowerService
 
@@ -53,9 +53,15 @@ name is read once per helper run.
 
 ## PowerSession
 
-`session.py` starts with the shell and lives for its lifetime. It receives one
-JSON request per line and writes one state line per request, plus unsolicited
-lines at startup and when a recording ends. Only replies to actions set
+`session.py` starts with the shell to reconcile saved charge limits. After 60 s
+without observers, pending actions, charge restoration or an active recording,
+the shell closes stdin to release both helper processes. Opening Battery or
+Performance restarts them once the previous process exits. Quickshell stays
+connected to UPower throughout.
+
+The helper receives one JSON request per line and writes one state line per
+request, plus unsolicited lines at startup and when a recording ends.
+Only replies to actions set
 `reply: true`, which `PowerSession` counts as pending work. `power` reports
 forward UPower's `OnBattery`, or null without a ready laptop battery.
 Operations: `power`, `profile`, `charge-limit`, `charge-once`,

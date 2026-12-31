@@ -9,6 +9,7 @@ import urllib.request
 from pathlib import Path
 
 from integrations.providers import external_link
+from spaces.movies.provider_http import open_provider
 
 # Directory, Lurkle platform, core, unambiguous extensions, libretro database
 SYSTEMS = {
@@ -152,7 +153,9 @@ def catalog(db, system, refresh):
                 + urllib.parse.quote(SYSTEMS[system][3])
                 + '.dat'
             )
-            with urllib.request.urlopen(url, timeout=15) as response:
+            with open_provider(
+                urllib.request.Request(url), timeout=15, error_type=ValueError
+            ) as response:
                 rows = parse_dat(response.read(32 * 1024 * 1024).decode())
             db._cache_put(key, rows)
         except (OSError, ValueError):

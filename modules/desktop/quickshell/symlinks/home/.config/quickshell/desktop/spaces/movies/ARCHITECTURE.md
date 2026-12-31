@@ -40,9 +40,33 @@ warning. Refresh must not cancel pending playback or unrelated tab requests.
 Use cropped artwork and directional gradients for legibility without obscuring
 the opposite side. Rating links retain full-color service marks, readable scores
 and accessible names. `Catalogue.update()` reconciles identity-keyed JSON payloads
-to preserve delegates, decoded images and scroll position; appended pages dedupe.
+to preserve delegates, decoded images and scroll position. It inserts contiguous
+runs of new rows in a single model operation and deduplicates appended pages.
+The returned array and model have identical order, so individual artwork and
+detail updates can patch the payload at the corresponding index.
 This differs from the role-based shell `ui/Models.js`. `ScrollArea` sizes to its
 single child unless content dimensions are explicit.
+
+The main Space catalogues opt into `WheelScroll.smoothSteps`. A full wheel
+notch moves immediately and eases to its destination over 100 ms. In grids
+and horizontal rails, further notches in the same direction retarget the
+scheduled frame without another intermediate layout pass. Vertical lists
+apply the first part of each step immediately. Reversing direction drops
+the remaining travel. Fractional wheels and touchpad gestures keep their
+direct paths. Keyboard repositioning, native movement
+and hiding the view interrupt the animation. Only an active step needs frames.
+
+Movies, Series, Books, Games, Pictures and Streaming recycle cards in their
+grids and rails. `ArtworkCard` creates image buffers on the first usable source.
+Hiding or pooling a card clears both buffers but keeps the objects for reuse,
+so the next record cannot crossfade from a previous record's image. Radio
+and Television close the quality menu and clear the logo URL on pooling.
+During a burst the empty image object can be reused. Any left in the pool
+are unloaded when the motion ends.
+During a wheel burst or native flick, cards and logos keep loaded pixels and
+can reuse resolved URLs. New remote requests wait until motion settles.
+Buffered cards outside the viewport also defer cold requests. If layout
+moves a new card offscreen before dispatch, its listener withdraws immediately.
 
 `ActivityIndicator` derives concurrent tasks/progress from live request and job
 snapshots. It animates only while active/pending and disappears while idle/hidden.
@@ -57,6 +81,15 @@ actions. `TorrentService` reports observed import/review transitions to the desk
 notification server, without replaying the initial snapshot. Monitoring continues
 while an accepted download is active and the Space is hidden; closing the Space
 leaves qBittorrent running but stops UI notifications until it is reopened.
+
+Before starting a torrent worker, the monitor asks the catalogue worker for
+finished downloads in the Space's library. A missing torrent table or empty
+queue yields an empty list. Imported and review records use the same snapshot
+format as live jobs. An unfinished row, a failed read or a concurrent torrent
+operation redirects the poll to the dedicated worker. Once started it stays
+with the page to preserve searches and scan review tokens. Only video filename
+matching loads GuessIt and its language tables.
+
 Selection and tab generations prevent older replies from clearing newer loading
 state or replacing content; `resetSelection()` clears all per-title requests.
 External title cards return to Overview even when the same title is selected.
@@ -107,6 +140,10 @@ not download availability or current cinema screenings.
 ## Artwork and response caches
 
 `ImageCache.qml` coalesces duplicate artwork requests through `ArtworkCache.qml`.
+Each instance dispatches up to four distinct URLs to match the worker pool.
+Canceling the last listener removes an undispatched URL. In-flight downloads
+can still fill the cache. The in-memory URL map retains up to 2,000 results
+in access order with a one-hour lifetime.
 Games, Pictures and Books use independent instances of this component with their
 own cache namespaces. Movies, Series and Streaming share the default `ImageCache`
 instance and its `movies` namespace. The cache lazily owns a Python
@@ -128,6 +165,11 @@ Qt's decoded-image cache stays enabled; cover images decode at their rendered
 width and output scale, capped by the component's requested resolution. Grid and
 rail cache buffers retain nearby delegates for quick scroll reversals. An evicted
 image can still be decoded from disk without another provider download.
+Opaque backdrops fade the incoming buffer over the previous frame at full
+opacity. Both buffer orders use the same stacking rule. Failed loads keep
+the fallback or previous buffer during retry without animating empty pixels.
+With Qt's software renderer, each shading gradient is cached as a strip along
+its varying axis. GPU rendering uses the native gradients.
 
 `MediaService.fetch()` retains up to 80 successful metadata/detail/tab responses
 for 15 minutes and coalesces identical pending reads. Keys use title identity,
@@ -141,8 +183,10 @@ used by a personal row (favorite, note, URL) or a local file: favorites and the
 My Library view are built from them. Never clear title records as artwork-cache
 maintenance.
 
-Media metadata and OpenSubtitles API requests honor `Retry-After` on HTTP 429 and
-503, using either a delay in seconds or an HTTP date. Requests to that host fail
+The shared HTTP helper covers Movies and Series metadata, anime sources,
+OpenSubtitles API calls, Books, Games, Music catalogue requests, Radio Browser,
+IPTV-org and XMLTV. It honors `Retry-After` on HTTP 429 and 503 as seconds or
+an HTTP date. A 429 without a usable future deadline starts a one-minute wait. Requests to that host fail
 locally with the remaining wait until the deadline passes. Cached results remain
 available. The deadline is shared across workers and Space restarts through
 `$XDG_RUNTIME_DIR/quickshell-media-retry.sqlite`, with an in-process fallback
@@ -200,7 +244,13 @@ matching accepts stored names and ISO codes. Active numeric bounds exclude
 unknown values; sorting places unknown values last. Reset restores the local
 inventory, and an empty filtered result is distinct from an empty library.
 
-The initial inventory doubles as the first local catalogue. One SQLite query
+The initial inventory doubles as the first local catalogue. While My Library is
+visible, local searches and filters reuse its records. Refresh and library changes
+read a new inventory. Hiding or leaving My Library releases the unfiltered snapshot.
+A completed search stays in place on restore. Only an interrupted debounce resumes.
+Artwork replies update the snapshot even when a search has since hidden the row.
+
+One SQLite query
 resolves the inventory's aliases and cached metadata via `json_each`. File paths
 and torrent state always come from the local inventory. After scrolling settles,
 the visible grid or rail requests missing posters in batches of up to eight.

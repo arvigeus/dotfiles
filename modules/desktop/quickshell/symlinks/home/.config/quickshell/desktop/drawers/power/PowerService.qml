@@ -16,6 +16,7 @@ Singleton {
     property bool loaded: false
     property string error: ""
     property var owners: []
+    onOwnersChanged: PowerSession.observing = owners.length > 0
     readonly property bool detailed: owners.some(entry => entry.details)
     readonly property int interval: detailed ? 2000 : 10000
     readonly property bool running: worker.running

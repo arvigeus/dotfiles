@@ -31,12 +31,13 @@ DRAWERS = {
     'assistant': 'assistantComposer',
 }
 DEFAULT_WORKLOADS = ('capture', 'spaces')
-OFFSCREEN_WORKLOADS = (*DRAWERS, 'startup', 'launcher-search')
+OFFSCREEN_WORKLOADS = (*DRAWERS, 'startup', 'launcher-search', 'spaces-library')
 # Label, unit, minimum absolute increase, minimum relative increase.
 METRICS = {
     **{name: ('first open', 'ms', 20, 0.15) for name in DRAWERS},
     'startup': ('shell ready', 'ms', 30, 0.15),
     'launcher-search': ('results ready', 'ms', 20, 0.15),
+    'spaces-library': ('open, filter, clear and select', 'ms', 50, 0.15),
     'idle-cpu': ('one core', '%', 0.5, 0.25),
     'idle-memory': ('anonymous memory', 'MiB', 32, 0.15),
 }
@@ -115,6 +116,43 @@ DRAWER_DRIVER = """
     }
 }
 """
+LIBRARY_DRIVER = """
+    Timer {
+        property int stage: 0
+        property double started: 0
+        property var field: null
+        interval: 16
+        running: true
+        repeat: true
+        FIND_CONTROL
+        onTriggered: {
+            const page = spaceHost.currentPage;
+            if (stage === 0) {
+                started = Date.now();
+                SpaceState.open("movies", Quickshell.screens[0]);
+                stage++;
+            } else if (stage === 1 && page?.titles.length === 1000) {
+                page.searchOpen = true;
+                field = findControl(spaceHost.contentItem, "mediaSearch");
+                field.text = "needle";
+                stage++;
+            } else if (stage === 2 && page.titles.length === 10) {
+                field.clear();
+                stage++;
+            } else if (stage === 3 && page.titles.length === 1000) {
+                page.searchOpen = false;
+                page.catalogueFocus.forceActiveFocus();
+                page.catalogueFocus.currentIndex = 130;
+                stage++;
+            } else if (stage === 4 && page.selected.id === "item130"
+                    && page.catalogueFocus.currentItem?.title.id === page.selected.id) {
+                console.log("BENCHMARK_MS " + (Date.now() - started));
+                Qt.quit();
+            }
+        }
+    }
+}
+"""
 STARTUP_DRIVER = """
     Timer {
         interval: 16
@@ -180,10 +218,33 @@ def driver_for(workload):
         )
     if workload == 'startup':
         return STARTUP_DRIVER
+    if workload == 'spaces-library':
+        return LIBRARY_DRIVER.replace('FIND_CONTROL', FIND_CONTROL)
     return LAUNCHER_DRIVER.replace('FIND_CONTROL', FIND_CONTROL)
 
 
 def prepare_workload(root, workload):
+    if workload == 'spaces-library':
+        (root / 'spaces/movies/backend.py').write_text("""import json, sys
+items = [dict(id=f'item{i}', kind='movie', year='2024', overview='test' * 25,
+              title=('Needle' if i % 100 == 0 else 'Title') + str(i)) for i in range(1000)]
+for line in sys.stdin:
+    request = json.loads(line)
+    op = request['op']
+    if op == 'init':
+        result = dict(providers=[], episodeProviders=[], animeProviders=[], genres=[])
+    elif op == 'local_titles':
+        result = dict(items=items)
+    elif op == 'details':
+        result = request['title']
+    elif op == 'artwork':
+        result = dict(title=request['title'], warnings=[])
+    elif op in ('local_posters', 'local_files', 'finished_downloads'):
+        result = []
+    else:
+        result = {}
+    print(json.dumps(dict(id=request['id'], result=result)), flush=True)
+""")
     if workload == 'assistant':
         (root / 'drawers/assistant/backend.py').write_text(
             'import json, sys\n'
@@ -524,7 +585,7 @@ def main():
                 json.dumps(
                     {
                         'method': METHOD,
-                        'metric': 'offscreen first-open latency in milliseconds',
+                        'metric': 'offscreen latency in milliseconds',
                         'workloads': {
                             **{
                                 name: {'ready_control': control}
@@ -535,6 +596,9 @@ def main():
                             },
                             'launcher-search': {
                                 'ready_when': 'the expected application row is selected'
+                            },
+                            'spaces-library': {
+                                'ready_when': 'the requested movie is selected after filtering and clearing a local library'
                             },
                         },
                         'live_workloads': {

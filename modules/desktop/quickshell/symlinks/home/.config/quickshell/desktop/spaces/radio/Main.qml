@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "../../ui"
+import "../../ui/Models.js" as Models
 import "../movies"
 import "Stations.js" as Stations
 
@@ -13,8 +14,9 @@ Item {
     property var toolbarTarget: null
     property var backdropTarget: null
     property real toolbarHeight: 46
-    property var initialFocus: searchOpen ? search : stationList
+    property var initialFocus: mixerOpen ? (soundSearchOpen ? soundQuery : mixer) : searchOpen ? search : stationList
     property bool initialized: false
+    property double refreshAfter: 0
     property bool needsBrowse: false
     property bool loading: false
     property bool resolving: false
@@ -25,11 +27,45 @@ Item {
     property bool syncEnabled: false
     property string syncError: ""
     property bool searchOpen: false
+    property bool mixerOpen: false
+    readonly property var mix: mixer.item
+    property bool namingMix: false
+    property bool soundSearchOpen: false
+    function closeSoundSearch() {
+        soundSearchOpen = false;
+        soundProvider.popup.close();
+        soundQuery.clear();
+    }
+    function searchSounds(immediate) {
+        if (soundSearchOpen)
+            mix.search(soundQuery.text.trim(), mix.freesound && soundProvider.currentIndex === 1 ? "freesound" : "commons", immediate);
+    }
+    function closeMixEditor() {
+        namingMix = false;
+        mixName.clear();
+    }
+    function saveMix() {
+        if (!namingMix) {
+            namingMix = true;
+            mixName.text = mix.selectedName;
+            mixName.forceActiveFocus();
+            mixName.selectAll();
+        } else if (mixName.text.trim() && !mix.busy && mix.total) {
+            mix.store(mixName.text.trim(), false, closeMixEditor);
+        }
+    }
+    onMixerOpenChanged: if (!mixerOpen) {
+        mixes.popup.close();
+        closeSoundSearch();
+        closeMixEditor();
+    }
     property bool filtersOpen: false
     property bool compactRows: false
     property string country: ""
     property var genres: []
     property var qualities: ({})
+    readonly property var favoriteIndex: Stations.favoriteIndex(favorites)
+    property var unavailable: new Set()
     property var favorites: []
     property var results: []
     property var rows: []
@@ -101,7 +137,7 @@ Item {
     }
     function favorite(key) {
         const station = rowsByKey[key];
-        return favorites.some(item => item.groupKey === key || (station && Stations.sameFavorite(item, station)));
+        return favoriteIndex.groups.has(key) || (!!station && Stations.hasFavorite(favoriteIndex, station));
     }
     function acceptFavorites(items) {
         const records = [];
@@ -136,36 +172,47 @@ Item {
             saveError = failure || "";
         });
     }
+    function favoriteVariants(checking) {
+        const variants = [];
+        for (const item of favorites) {
+            for (const variant of item.variants) {
+                if (checking) {
+                    if (!variant.source)
+                        variants.push(variant.stationuuid);
+                } else if (variant.source || !unavailable.has(variant.stationuuid)) {
+                    variants.push(variant);
+                }
+            }
+        }
+        return variants;
+    }
     function displayRows(preserve) {
         const selected = stationList.currentIndex >= 0 ? stationModel.get(stationList.currentIndex)?.key : "";
         const scroll = stationList.contentY;
         const query = search.text.trim().toLowerCase();
-        const pinned = favorites.filter(item => (!query || [item.name, item.country, item.tags, item.language].join(" ").toLowerCase().includes(query)) && (!country || item.country === country) && genres.every(tag => item.tags.split(",").some(value => Stations.genreKey(value) === Stations.genreKey(tag))));
-        const next = pinned.concat(Stations.groupStations(results).filter(item => !pinned.some(saved => Stations.sameFavorite(saved, item))));
+        const available = unavailable.size ? Stations.groupStations(favoriteVariants(false)) : favorites;
+        const pinned = available.filter(item => (!query || [item.name, item.country, item.tags, item.language].join(" ").toLowerCase().includes(query)) && (!country || item.country === country) && genres.every(tag => item.tags.split(",").some(value => Stations.genreKey(value) === Stations.genreKey(tag))));
+        const visibleFavorites = available === favorites && pinned.length === favorites.length ? favoriteIndex : Stations.favoriteIndex(pinned);
+        const next = pinned.concat(Stations.groupStations(results).filter(item => !Stations.hasFavorite(visibleFavorites, item)));
         rows = next;
         const indexed = {};
         for (const item of next)
             indexed[item.groupKey] = item;
         rowsByKey = indexed;
         // Keep delegates and scroll position stable as additional stream variants arrive.
+        const remaining = Models.retain(stationModel, new Set(next.map(item => item.groupKey)), "key");
         for (let i = 0; i < next.length; ++i) {
-            if (i < stationModel.count && stationModel.get(i).key === next[i].groupKey)
-                continue;
-            let found = -1;
-            for (let j = i + 1; j < stationModel.count; ++j)
-                if (stationModel.get(j).key === next[i].groupKey) {
-                    found = j;
-                    break;
-                }
-            if (found >= 0)
-                stationModel.move(found, i, 1);
-            else
+            if (!remaining.length) {
+                stationModel.append(next.slice(i).map(item => ({
+                            key: item.groupKey
+                        })));
+                break;
+            }
+            if (!Models.place(stationModel, remaining, i, next[i].groupKey))
                 stationModel.insert(i, {
                     key: next[i].groupKey
                 });
         }
-        if (stationModel.count > next.length)
-            stationModel.remove(next.length, stationModel.count - next.length);
         const index = preserve ? next.findIndex(item => item.groupKey === selected) : -1;
         stationList.currentIndex = index >= 0 ? index : next.length ? 0 : -1;
         if (preserve)
@@ -173,7 +220,7 @@ Item {
         else
             stationList.positionViewAtBeginning();
     }
-    function browse(append) {
+    function browse(append, verify = false) {
         if (!initialized)
             return;
         if (!active) {
@@ -187,9 +234,11 @@ Item {
         searchDelay.stop();
         error = "";
         notice = "";
+        const checkFavorites = !append && (verify || !refreshAfter || Date.now() >= refreshAfter);
         const offset = append ? nextOffset : 0;
         loading = true;
         if (!append) {
+            refreshAfter = Date.now() + 86400000;
             nextOffset = -1;
             results = [];
             displayRows(false);
@@ -198,6 +247,7 @@ Item {
             query: search.text.trim(),
             country: country,
             tags: genres,
+            favoriteIds: checkFavorites ? favoriteVariants(true) : [],
             offset: offset
         }, (result, failure) => {
             if (generation !== browseGeneration)
@@ -207,6 +257,8 @@ Item {
                 error = failure;
                 return;
             }
+            if (result.unavailable)
+                unavailable = new Set(result.unavailable);
             const incoming = result.items || [];
             const seen = new Set((append ? results : []).map(item => item.stationuuid));
             results = (append ? results : []).concat(incoming.filter(item => !seen.has(item.stationuuid)));
@@ -268,7 +320,8 @@ Item {
     function toggleFavorite(station) {
         if (!station || favoriteSaving || syncing)
             return;
-        const next = favorite(station.groupKey) ? favorites.filter(item => !Stations.sameFavorite(item, station)) : [station].concat(favorites);
+        const removing = favorite(station.groupKey) ? Stations.favoriteIndex([station]) : null;
+        const next = removing ? favorites.filter(item => !Stations.hasFavorite(removing, item)) : [station].concat(favorites);
         favoriteSaving = true;
         favoritesService.request("favorites-save", {
             favorites: next
@@ -346,6 +399,7 @@ Item {
                 return;
             ++root.browseGeneration;
             root.loading = false;
+            root.mixerOpen = false;
             root.searchOpen = true;
             search.text = payload.item.name;
             searchDelay.stop();
@@ -387,6 +441,25 @@ Item {
         });
     }
     function dismissTransient() {
+        if (soundProvider.popup.visible) {
+            soundProvider.popup.close();
+            return true;
+        }
+        if (soundSearchOpen) {
+            if (soundQuery.text)
+                soundQuery.clear();
+            else
+                closeSoundSearch();
+            return true;
+        }
+        if (mixes.popup.visible) {
+            mixes.popup.close();
+            return true;
+        }
+        if (namingMix) {
+            closeMixEditor();
+            return true;
+        }
         if (countryMenu.visible) {
             countryMenu.close();
             return true;
@@ -398,6 +471,11 @@ Item {
         for (const child of stationList.contentItem.children) {
             if (child.closeMenu && child.closeMenu())
                 return true;
+        }
+        if (mixerOpen) {
+            mixerOpen = false;
+            activate();
+            return true;
         }
         if (filtersOpen) {
             filtersOpen = false;
@@ -415,6 +493,7 @@ Item {
     }
     onActiveChanged: {
         if (!active) {
+            mix?.stopPreview();
             if (searchDelay.running)
                 needsBrowse = true;
             searchDelay.stop();
@@ -425,7 +504,7 @@ Item {
                 if (child.closeMenu)
                     child.closeMenu();
         } else if (initialized) {
-            if (needsBrowse)
+            if (needsBrowse || (!loading && Date.now() >= refreshAfter))
                 browse(false);
             syncFavorites();
             refreshStatus();
@@ -483,13 +562,24 @@ Item {
         height: root.toolbarHeight
         visible: root.active
         spacing: 8
-        MovieText {
+        MovieTab {
             objectName: "radioStationHeading"
             text: "Stations"
-            font.bold: true
+            iconName: "boom-box"
+            highlighted: !root.mixerOpen
+            onClicked: root.mixerOpen = false
+        }
+        MovieTab {
+            objectName: "radioAmbientButton"
+            text: "Ambient mixer"
+            iconName: mixer.item?.running ? "volume-2" : "wind"
+            highlighted: root.mixerOpen
+            enabled: root.initialized
+            onClicked: root.mixerOpen = true
         }
         MovieText {
             objectName: "radioStationCount"
+            visible: !root.mixerOpen
             text: root.rows.length.toLocaleString()
             color: MovieStyle.muted
         }
@@ -501,7 +591,7 @@ Item {
         Flickable {
             id: inlineFilters
             objectName: "radioFilters"
-            visible: root.filtersOpen
+            visible: !root.mixerOpen && root.filtersOpen
             Layout.fillWidth: true
             Layout.preferredWidth: filterFields.implicitWidth
             Layout.minimumWidth: 110
@@ -598,7 +688,7 @@ Item {
             id: search
             clearable: true
             objectName: "radioSearch"
-            visible: root.searchOpen
+            visible: !root.mixerOpen && root.searchOpen
             Layout.preferredWidth: Math.min(300, root.width * 0.25)
             Layout.minimumWidth: 100
             placeholderText: "Search stations…"
@@ -606,7 +696,54 @@ Item {
             onTextChanged: root.scheduleBrowse()
             onAccepted: root.browse(false)
         }
+        MovieChoice {
+            id: mixes
+            objectName: "ambientSaved"
+            visible: root.mixerOpen && !root.soundSearchOpen && !root.namingMix && count > 0
+            enabled: !root.mix?.busy
+            Layout.preferredWidth: Math.min(220, root.width * 0.2)
+            Layout.minimumWidth: 90
+            model: root.mix?.saved || []
+            textRole: "name"
+            displayText: root.mix?.selectedName || "Saved mixes"
+            currentIndex: root.mix?.saved.findIndex(m => m.name === root.mix.selectedName) ?? -1
+            Accessible.name: "Saved mixes"
+            onActivated: index => root.mix.selectMix(index)
+        }
+        MovieInput {
+            id: mixName
+            objectName: "ambientName"
+            visible: root.mixerOpen && root.namingMix
+            enabled: !root.mix?.busy
+            Layout.preferredWidth: Math.min(260, root.width * 0.25)
+            Layout.minimumWidth: 100
+            placeholderText: "Mix name"
+            maximumLength: 80
+            onAccepted: root.saveMix()
+            Keys.onEscapePressed: root.closeMixEditor()
+        }
+        MovieIconButton {
+            toolbar: true
+            visible: root.mixerOpen && !root.soundSearchOpen && !root.namingMix && !!root.mix?.selectedName
+            enabled: !root.mix?.busy
+            iconName: "trash-2"
+            text: "Delete saved mix"
+            onClicked: root.mix.store(root.mix.selectedName, true, root.closeMixEditor)
+        }
+        MovieIconButton {
+            toolbar: true
+            objectName: "ambientPlay"
+            visible: root.mixerOpen
+            enabled: !!root.mix?.total
+            iconName: root.mix?.running ? "pause" : "play"
+            text: root.mix?.running ? "Pause mix" : "Play mix"
+            onClicked: {
+                root.mix.error = "";
+                root.mix.running = !root.mix.running;
+            }
+        }
         Item {
+            visible: !root.mixerOpen
             Layout.minimumWidth: 28
             Layout.maximumWidth: 28
             Layout.preferredHeight: 28
@@ -617,9 +754,71 @@ Item {
                 tasks: [task(root.loading, "browse", "Loading stations…"), task(root.resolving, "resolve", "Connecting to station…"), task(root.commandPending, "player", "Updating playback…"), task(root.favoriteSaving, "favorites", "Saving favorites…"), task(root.syncing, "sync", "Syncing favorites…"), task(root.countriesLoading, "countries", "Loading countries…"), task(root.genresLoading, "genres", "Loading genres…")]
             }
         }
+        MovieChoice {
+            id: soundProvider
+            objectName: "ambientProvider"
+            visible: root.soundSearchOpen && !!root.mix?.freesound
+            model: ["Wikimedia Commons", "Freesound"]
+            Layout.preferredWidth: 210
+            Layout.minimumWidth: 100
+            Accessible.name: "Recording source"
+            onActivated: {
+                root.searchSounds(true);
+                soundQuery.forceActiveFocus();
+            }
+        }
+        MovieInput {
+            id: soundQuery
+            objectName: "ambientQuery"
+            visible: root.soundSearchOpen
+            clearable: true
+            maximumLength: 120
+            Layout.preferredWidth: Math.min(300, root.width * 0.25)
+            Layout.minimumWidth: 100
+            placeholderText: "Search online sounds…"
+            Accessible.name: "Search online sounds"
+            onTextChanged: root.searchSounds(false)
+            onAccepted: root.searchSounds(true)
+        }
+        MovieIconButton {
+            toolbar: true
+            objectName: "ambientSearch"
+            visible: root.mixerOpen
+            iconName: "search"
+            text: "Search online sounds"
+            highlighted: root.soundSearchOpen
+            onClicked: {
+                if (root.soundSearchOpen) {
+                    root.closeSoundSearch();
+                } else {
+                    root.closeMixEditor();
+                    root.soundSearchOpen = true;
+                    soundQuery.forceActiveFocus();
+                }
+            }
+        }
+        MovieIconButton {
+            toolbar: true
+            objectName: "ambientSave"
+            visible: root.mixerOpen && !root.soundSearchOpen
+            enabled: !!root.mix?.total && !root.mix.busy && (!root.namingMix || !!mixName.text.trim())
+            iconName: root.namingMix ? "check" : "save"
+            text: root.namingMix && root.mix?.saved.some(m => m.name === mixName.text.trim()) ? "Update mix" : "Save mix"
+            onClicked: root.saveMix()
+        }
+        MovieIconButton {
+            toolbar: true
+            objectName: "ambientClear"
+            visible: root.mixerOpen && !root.soundSearchOpen
+            enabled: !root.mix?.busy && (root.namingMix || !!root.mix?.total || !!root.mix?.online.some(c => !root.mix.isPinned(c)) || !!root.mix?.selectedName)
+            text: root.namingMix ? "Cancel save" : "Clear mix"
+            iconName: "x"
+            onClicked: root.namingMix ? root.closeMixEditor() : root.mix.selectMix(-1)
+        }
         MovieIconButton {
             toolbar: true
             objectName: "radioSearchButton"
+            visible: !root.mixerOpen
             iconName: "search"
             text: "Search stations"
             highlighted: root.searchOpen
@@ -634,6 +833,7 @@ Item {
         MovieIconButton {
             toolbar: true
             objectName: "radioFiltersButton"
+            visible: !root.mixerOpen
             iconName: "sliders-horizontal"
             text: "Station filters"
             highlighted: root.filtersOpen || !!root.country || root.genres.length > 0
@@ -642,11 +842,12 @@ Item {
         MovieIconButton {
             toolbar: true
             objectName: "radioRefresh"
+            visible: !root.mixerOpen
             iconName: "refresh-cw"
             text: "Refresh stations and sync favorites"
             onClicked: {
                 if (root.initialized) {
-                    root.browse(false);
+                    root.browse(false, true);
                     root.syncFavorites();
                 } else
                     root.error = "Close Radio in Spaces and reopen it to retry loading saved records.";
@@ -670,6 +871,7 @@ Item {
         spacing: 12
         RowLayout {
             Layout.fillWidth: true
+            visible: !root.mixerOpen
             Layout.preferredHeight: 74
             spacing: 14
             MovieIcon {
@@ -715,7 +917,7 @@ Item {
         }
         RowLayout {
             Layout.fillWidth: true
-            visible: !!root.exportPath || !!root.error || !!root.saveError || !!root.syncError || !!root.playbackError
+            visible: !!root.playbackError || (!root.mixerOpen && (!!root.exportPath || !!root.error || !!root.saveError || !!root.syncError))
             MovieText {
                 Layout.fillWidth: true
                 text: [root.error, root.saveError, root.exportPath, root.syncError, root.playbackError].filter(Boolean).join("\n")
@@ -736,7 +938,7 @@ Item {
         }
         Flow {
             Layout.fillWidth: true
-            visible: !!root.country || root.genres.length > 0
+            visible: !root.mixerOpen && (!!root.country || root.genres.length > 0)
             spacing: 5
             MovieButton {
                 visible: !!root.country
@@ -760,14 +962,32 @@ Item {
         }
         Rectangle {
             Layout.fillWidth: true
+            visible: !root.mixerOpen
             height: 1
             color: MovieStyle.border
         }
+        Loader {
+            id: mixer
+            property bool compact: root.compactRows
+            property bool searching: root.soundSearchOpen && !!soundQuery.text.trim()
+            onSearchingChanged: if (!searching && item) item.cancelSearch()
+            Connections {
+                target: mixer.item
+                function onRecordingAdded() { root.closeSoundSearch(); }
+            }
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: root.mixerOpen
+            onVisibleChanged: if (visible && !source.toString())
+                setSource("AmbientMixer.qml", {worker: service, host: root.host})
+        }
         Item {
+            visible: !root.mixerOpen
             Layout.fillWidth: true
             Layout.fillHeight: true
             ListView {
                 id: stationList
+                reuseItems: true
                 objectName: "radioStationList"
                 anchors.fill: parent
                 clip: true
@@ -776,7 +996,7 @@ Item {
                 activeFocusOnTab: true
                 keyNavigationEnabled: true
                 keyNavigationWraps: false
-                onContentYChanged: if (root.active)
+                onContentYChanged: if (root.active && root.nextOffset >= 0)
                     pagination.restart()
                 Keys.onReturnPressed: if (currentItem)
                     root.play(currentItem.station)
@@ -788,6 +1008,12 @@ Item {
                     root.play(currentItem.station)
                 delegate: Rectangle {
                     id: row
+                    property bool pooled: false
+                    ListView.onPooled: {
+                        pooled = true;
+                        closeMenu();
+                    }
+                    ListView.onReused: pooled = false
                     required property string key
                     required property int index
                     readonly property var station: root.rowsByKey[key] || ({})
@@ -850,12 +1076,14 @@ Item {
                             }
                             Loader {
                                 id: logo
+                                // Reuse the empty image during bursts. Pooling always drops the URL.
                                 anchors.fill: parent
-                                active: root.active && !root.compactRows && /^https?:\/\//i.test(row.station.favicon || "")
+                                active: (!row.pooled || stationListWheel.fastScrolling) && root.active && !root.compactRows && /^https?:\/\//i.test(row.station.favicon || "")
                                 sourceComponent: CachedImage {
                                     objectName: "radioLogo:" + row.index
                                     cacheService: stationArtwork
-                                    remoteSource: row.station.favicon
+                                    deferLoad: stationListWheel.fastScrolling
+                                    remoteSource: row.pooled ? "" : row.station.favicon
                                     fillMode: Image.PreserveAspectFit
                                     sourceSize.width: 108
                                     sourceSize.height: 108
@@ -889,8 +1117,10 @@ Item {
                             id: quality
                             objectName: "radioQuality:" + row.index
                             Layout.preferredWidth: Math.min(180, root.width * 0.20)
-                            model: (row.station.qualityOptions || []).map(item => item.label)
-                            currentIndex: root.qualityIndex(row.station)
+                            // Reusing a row with the same single choice needs no new model.
+                            readonly property string singleLabel: row.station.qualityOptions?.length === 1 ? row.station.qualityLabel : ""
+                            model: singleLabel ? [singleLabel] : (row.station.qualityOptions || []).map(item => item.label)
+                            currentIndex: singleLabel ? 0 : root.qualityIndex(row.station)
                             Accessible.name: "Stream quality for " + row.station.name
                             onActivated: index => root.chooseQuality(row.station, index)
                         }
@@ -933,7 +1163,9 @@ Item {
                     }
                 }
                 WheelScroll {
+                    id: stationListWheel
                     view: stationList
+                    smoothSteps: root.active
                     wheelStep: 330
                 }
                 ScrollBar.vertical: MovieScrollBar {}

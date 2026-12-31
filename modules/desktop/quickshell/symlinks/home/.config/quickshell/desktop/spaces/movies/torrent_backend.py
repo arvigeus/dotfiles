@@ -31,6 +31,7 @@ from spaces.movies.local import (
     VIDEO_EXTENSIONS,
     LocalLibrary,
     destination,
+    download_snapshot,
     episode_numbers,
     identity,
     in_extra_library,
@@ -1035,15 +1036,7 @@ class TorrentBackend:
         }
 
     def jobs(self, request):
-        with self.db() as db:
-            saved = db.execute(
-                'SELECT id,save_path,title_json,status,message,torrent_hash,created_at '
-                'FROM torrent_downloads ORDER BY rowid DESC'
-            ).fetchall()
-        if request.get('kind'):
-            saved = [
-                row for row in saved if json.loads(row[2])['kind'] == request['kind']
-            ]
+        saved = self.library.download_rows(request.get('kind'))
         active = [row for row in saved if row[3] not in ('imported', 'review')]
         torrents = []
         if active:
@@ -1052,13 +1045,12 @@ class TorrentBackend:
         for (
             job_id,
             save_path,
-            payload,
+            title,
             status,
             message,
             torrent_hash,
             created_at,
         ) in saved:
-            title = json.loads(payload)
             torrent = self.find_job_torrent(job_id, torrent_hash, torrents)
             if torrent and not torrent_hash:
                 with self.db() as db:
@@ -1095,27 +1087,9 @@ class TorrentBackend:
             if not torrent and status == 'queued' and time.time() - created_at > 120:
                 message = 'qBittorrent did not add this torrent. Check for a duplicate or invalid search result.'
             output.append(
-                {
-                    'id': job_id,
-                    'titleId': identity(title),
-                    'kind': title['kind'],
-                    'savePath': torrent['save_path'] if torrent else save_path,
-                    'active': status not in ('imported', 'review')
-                    and (bool(torrent) or not message),
-                    'title': title.get('title') or '',
-                    'status': status
-                    if status in ('imported', 'review')
-                    else (torrent.get('state') if torrent else status),
-                    'progress': progress,
-                    'total': int(torrent.get('size') or 0) if torrent else 0,
-                    'downloaded': int(torrent.get('downloaded') or 0) if torrent else 0,
-                    'speed': int(torrent.get('dlspeed') or 0) if torrent else 0,
-                    'eta': int(torrent.get('eta') or 0)
-                    if torrent and torrent.get('eta') not in (None, 8640000)
-                    else None,
-                    'record': title,
-                    'message': message,
-                }
+                download_snapshot(
+                    job_id, title, save_path, status, message, progress, torrent
+                )
             )
         return output
 

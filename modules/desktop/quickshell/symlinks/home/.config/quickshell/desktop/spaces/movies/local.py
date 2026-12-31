@@ -475,6 +475,32 @@ def write_nfo(path, title, *, original_name='', release_name='', source=''):
     )
 
 
+def download_snapshot(
+    job_id, title, save_path, status, message, progress, torrent=None
+):
+    return {
+        'id': job_id,
+        'titleId': identity(title),
+        'kind': title['kind'],
+        'savePath': torrent['save_path'] if torrent else save_path,
+        'active': status not in ('imported', 'review')
+        and (bool(torrent) or not message),
+        'title': title.get('title') or '',
+        'status': status
+        if status in ('imported', 'review')
+        else (torrent.get('state') if torrent else status),
+        'progress': progress,
+        'total': int(torrent.get('size') or 0) if torrent else 0,
+        'downloaded': int(torrent.get('downloaded') or 0) if torrent else 0,
+        'speed': int(torrent.get('dlspeed') or 0) if torrent else 0,
+        'eta': int(torrent.get('eta') or 0)
+        if torrent and torrent.get('eta') not in (None, 8640000)
+        else None,
+        'record': title,
+        'message': message,
+    }
+
+
 class LocalLibrary:
     def __init__(self, data):
         self.data = Path(data)
@@ -500,6 +526,36 @@ class LocalLibrary:
                 yield db
         finally:
             db.close()
+
+    def download_rows(self, kind):
+        with self.db() as db:
+            # The torrent worker creates its own tables on first use.
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='torrent_downloads'"
+            ).fetchone():
+                return []
+            rows = db.execute(
+                'SELECT id,save_path,title_json,status,message,torrent_hash,created_at '
+                'FROM torrent_downloads ORDER BY rowid DESC'
+            ).fetchall()
+        saved = []
+        for job_id, path, payload, status, message, torrent_hash, created_at in rows:
+            title = json.loads(payload)
+            if not kind or title['kind'] == kind:
+                saved.append(
+                    (job_id, path, title, status, message, torrent_hash, created_at)
+                )
+        return saved
+
+    def finished_downloads(self, kind):
+        """Return None when live progress or import work needs qBittorrent."""
+        rows = self.download_rows(kind)
+        if any(row[3] not in ('imported', 'review') for row in rows):
+            return None
+        return [
+            download_snapshot(job_id, title, path, status, message, 1.0)
+            for job_id, path, title, status, message, _, _ in rows
+        ]
 
     def add(
         self,

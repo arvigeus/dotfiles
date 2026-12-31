@@ -13,12 +13,23 @@ function streamUrls(station) {
         .filter(Boolean).map(value => String(value).trim().replace(/#.*$/, ""));
 }
 
-function sameFavorite(a, b) {
-    if (a.groupKey && a.groupKey === b.groupKey) return true;
-    const ids = new Set([a, ...(a.variants || [])].map(item => item.stationuuid));
-    if ([b, ...(b.variants || [])].some(item => ids.has(item.stationuuid))) return true;
-    const urls = new Set(streamUrls(a));
-    return streamUrls(b).some(url => urls.has(url));
+// A favorite may reappear under a different group, UUID or stream variant.
+function favoriteIndex(items) {
+    const groups = new Set(), ids = new Set(), urls = new Set();
+    for (const item of items) {
+        if (item.groupKey) groups.add(item.groupKey);
+        for (const variant of [item, ...(item.variants || [])])
+            if (variant.stationuuid) ids.add(variant.stationuuid);
+        for (const url of streamUrls(item)) urls.add(url);
+    }
+    return {groups, ids, urls};
+}
+
+function hasFavorite(index, item) {
+    if (index.groups.has(item.groupKey)) return true;
+    if (!index.ids.size && !index.urls.size) return false;
+    if (index.ids.has(item.stationuuid) || item.variants?.some(v => index.ids.has(v.stationuuid))) return true;
+    return streamUrls(item).some(url => index.urls.has(url));
 }
 
 function stationGroupKey(station) {

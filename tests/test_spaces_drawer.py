@@ -229,6 +229,11 @@ ShellRoot {
   for(const name of names)SpaceState.close(name);
   SpaceState.host=null;
   check(!calls.length&&!closes,"Spaces entry ran a session action or closed the drawer itself");
+  for(const name of ["Lock","Sleep","Restart","Shutdown"]){
+   const slot=find(drawer,"session"+name+"Options").contentItem;
+   const glyph=slot.children[0];
+   check(glyph.width>0&&glyph.width===glyph.height&&Math.abs(2*glyph.y+glyph.height-slot.height)<=1,name+" arrow stretched or off center");
+  }
   const sleep=find(drawer,"session-action-suspend");
   check(sleep.holdDuration===2000,"two-second hold missing");
   check(sleep.contentItem.children.length===1,"action retained labels");

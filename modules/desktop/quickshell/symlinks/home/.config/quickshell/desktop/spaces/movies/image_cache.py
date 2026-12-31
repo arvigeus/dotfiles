@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -61,33 +62,39 @@ class ArtworkCache:
         with self._prune_lock:
             now = time.time()
             files = []
-            for path in self.directory.iterdir():
-                if path.is_symlink():
-                    continue
-                if re.fullmatch(r'\.download-\d+-.*', path.name):
+            total = 0
+            # One directory pass and at most one stat per entry. Downloads
+            # serialize here, so defer Path allocation and sorting until eviction.
+            with os.scandir(self.directory) as entries:
+                for entry in entries:
+                    partial = entry.name.startswith('.download-') and re.fullmatch(
+                        r'\.download-\d+-.*', entry.name
+                    )
+                    if not partial and not re.fullmatch(
+                        r'[a-f0-9]{64}\.img', entry.name
+                    ):
+                        continue
                     try:
-                        if now - path.stat().st_mtime > 86400:
-                            path.unlink(missing_ok=True)
+                        info = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        if now - info.st_mtime > (86400 if partial else self.retention):
+                            os.unlink(entry.path)
+                        elif not partial:
+                            files.append((info.st_mtime, info.st_size, entry.path))
+                            total += info.st_size
                     except FileNotFoundError:
-                        pass
-                    continue
-                if not re.fullmatch(r'[a-f0-9]{64}\.img', path.name):
-                    continue
-                try:
-                    stat = path.stat()
-                    if now - stat.st_mtime > self.retention:
-                        path.unlink(missing_ok=True)
-                    else:
-                        files.append((stat.st_mtime, stat.st_size, path))
-                except FileNotFoundError:
-                    continue
-            total, count = sum(size for _, size, _ in files), len(files)
-            for _, size, path in sorted(files):
-                if count <= self.max_files and total <= self.max_bytes:
-                    break
-                path.unlink(missing_ok=True)
+                        continue
+            count = len(files)
+            if count <= self.max_files and total <= self.max_bytes:
+                return
+            files.sort()
+            for _, size, path in files:
+                Path(path).unlink(missing_ok=True)
                 total -= size
                 count -= 1
+                if count <= self.max_files and total <= self.max_bytes:
+                    break
 
     def fetch(self, url, *, refresh=False):
         if not isinstance(url, str) or len(url) > 8192:

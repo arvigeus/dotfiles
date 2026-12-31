@@ -29,6 +29,7 @@ as the opt-in update check does.
 | `assistant` | First open until the composer is usable and the fixture's local status check finishes | 20 ms and 15% |
 | `startup` | Launch of the private session until the shell UI, theme and notifications are ready | 30 ms and 15% |
 | `launcher-search` | Edit a query until the expected application row is selected from a 500-entry fixture | 20 ms and 15% |
+| `spaces-library` | Open Movies with 1,000 local records, filter to ten, clear and navigate until the requested poster and detail selection agree | 50 ms and 15% |
 | `idle-cpu` | CPU time for the live service and its helpers, as a percentage of one core | 0.5 percentage points and 25% |
 | `idle-memory` | Anonymous memory for the live service and its helpers | 32 MiB and 15% |
 
@@ -58,6 +59,8 @@ An increase must reach both thresholds and have a candidate lower quartile
 above the baseline upper quartile to be flagged (exit 2). An increase of that
 size with overlapping samples is inconclusive (exit 3).
 
+The library fixture uses a synthetic worker and the actual Space host, search
+delay and catalogue. It excludes disk scans, network access and artwork downloads.
 The fixture exercises QML readiness before compositor presentation. For a
 workload outside these probes, pick an observable outcome and measure it before
 and after. Reuse the appropriate

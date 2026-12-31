@@ -36,6 +36,26 @@ def setup(root):
 class RadioSpaceTests(unittest.TestCase):
     run_qml = support.run_qml
 
+    def test_favorites_match_groups_and_alternate_streams(self):
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "spaces/radio/Stations.js" as Stations
+ShellRoot {
+ Timer {interval:1;running:true;onTriggered:{try{
+  const index=Stations.favoriteIndex([
+   {groupKey:"first",stationuuid:"a",variants:[{stationuuid:"b",url_resolved:"https://radio/live#old"}]},
+   {groupKey:"second",stationuuid:"c"}
+  ]);
+  for(const item of [{groupKey:"second"},{stationuuid:"b"},{variants:[{stationuuid:"a"}]},
+                     {variants:[{url:"https://radio/live#new"}]}])
+   if(!Stations.hasFavorite(index,item))throw Error("missed favorite "+JSON.stringify(item));
+  if(Stations.hasFavorite(index,{url:"https://radio/other"}))throw Error("merged unrelated streams");
+  console.log("DISPLAY_PASS");Qt.quit();
+ }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
+}""",
+        )
+
     def test_toolbar_list_filters_playback_hide_resume_close_and_races(self):
         self.run_qml(
             """import QtQuick
@@ -69,10 +89,13 @@ ShellRoot {
    check(find(host.contentItem,"radioBackground").color.toString()==="#000000","background is not black");
    check(!find(host.contentItem,"radioDiscover")&&!find(host.contentItem,"radioFavorites"),"browse tabs still visible");
    const list=find(page,"radioStationList");check(list.height>500&&list.count===100,"scrolling list missing");
+   const quality=find(page,"radioQuality:0");
+   check(quality.count===1&&quality.displayText===page.rows[0].qualityLabel,"wrong single stream");
    const variant=Object.assign({},page.results[0],{stationuuid:"22222222-2222-2222-2222-222222222222",bitrate:64});
    page.results=page.results.concat([variant]);page.displayRows(true);
    check(page.rows.length===100&&page.rows[0].qualityOptions.length===2,"stream variants were not grouped");
    page.chooseQuality(page.rows[0],1);
+   check(quality.count===2&&quality.currentIndex===1,"added stream did not update the selector");
    check(page.qualities[page.rows[0].groupKey]===variant.stationuuid,"stream quality selection failed");
    Theme.setMode("light");check(find(page,"radioNowPlaying").color.toString()==="#ffffff","light theme broke immersive text");
    page.browse(true);root.step++;return;

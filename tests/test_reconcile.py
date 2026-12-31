@@ -16,6 +16,7 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts'))
 import reconcile
+import reconcile_assets
 import reconcile_packages
 import reconcile_services
 
@@ -78,6 +79,79 @@ class FileReconciliationTests(unittest.TestCase):
                 for path in (self.state_dir / 'backups').rglob('config')
             )
         )
+
+    def test_unchanged_files_skip_manifest_serialization(self):
+        self.sync()
+        with patch.object(reconcile.State, 'save') as save:
+            self.assertTrue(self.sync()[0])
+            save.assert_not_called()
+
+    def test_home_preview_matches_staging_for_modes_and_link_targets(self):
+        alias = self.root / 'alias'
+        alias.symlink_to(self.source)
+        config = {
+            'extra': {
+                'files': [dict(source='alias', target='home/copied', mode='0600')],
+                'symlinks': [dict(source='alias', target='home/linked')],
+            }
+        }
+        home = self.root / 'home'
+
+        def differences():
+            return list(reconcile_assets.home_differences(config, self.root, home))
+
+        self.assertEqual(differences(), [home / 'copied', home / 'linked'])
+        self.assertFalse(home.exists())
+        reconcile_assets.stage_home_assets(config, self.root, home)
+        self.assertEqual(differences(), [])
+        (home / 'copied').chmod(0o644)
+        self.assertEqual(differences(), [home / 'copied'])
+        (home / 'copied').chmod(0o600)
+        (home / 'linked').unlink()
+        (home / 'linked').symlink_to(self.source)
+        self.assertEqual(differences(), [home / 'linked'])
+
+    def test_disappearing_source_after_preflight_is_never_a_removal(self):
+        self.sync()
+        fingerprint = reconcile.fingerprint
+
+        def disappear(path):
+            record = fingerprint(path)
+            if path == self.source:
+                self.source.unlink(missing_ok=True)
+            return record
+
+        with patch.object(reconcile, 'fingerprint', side_effect=disappear):
+            with self.assertRaisesRegex(ValueError, 'Missing source'):
+                self.sync()
+        self.assertEqual(self.target.read_text(), 'repository\n')
+        self.assertFalse((self.state_dir / 'backups').exists())
+
+    def test_failed_subdirectory_scan_preserves_the_entire_scope(self):
+        self.sync()
+        stage = self.root / 'stage'
+        blocked = stage / 'unreadable'
+        blocked.mkdir(parents=True)
+        (stage / 'new').write_text('new')
+        scandir = os.scandir
+
+        def scan(path):
+            if Path(path) == blocked:
+                raise PermissionError('unreadable')
+            return scandir(path)
+
+        with patch('os.scandir', side_effect=scan):
+            with self.assertRaisesRegex(PermissionError, 'unreadable'):
+                reconcile.publish_tree(
+                    stage,
+                    self.target.parent,
+                    os.getuid(),
+                    os.getgid(),
+                    reconcile.State(self.state_dir),
+                    'test',
+                )
+        self.assertEqual(self.target.read_text(), 'repository\n')
+        self.assertFalse((self.target.parent / 'new').exists())
 
     def test_first_adoption_preserves_an_unknown_existing_file(self):
         self.target.parent.mkdir()
@@ -404,12 +478,46 @@ class ApplyPlanningTests(unittest.TestCase):
     ):
         self.workflow()
 
+    def test_shell_restart_is_standalone_and_unprivileged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wrapper = root / 'apply.sh'
+            wrapper.write_text((REPO / 'apply.sh').read_text())
+            for name in ('systemctl', 'sudo', 'validate.sh'):
+                script = root / name
+                script.write_text('#!/bin/sh\necho "${0##*/} $*" >> "$LOG"\n')
+                script.chmod(0o755)
+            log = root / 'log'
+
+            def invoke(*args):
+                return subprocess.run(
+                    ['bash', str(wrapper), *args],
+                    env=dict(
+                        os.environ, PATH=f'{root}:' + os.environ['PATH'], LOG=str(log)
+                    ),
+                    capture_output=True,
+                    text=True,
+                )
+
+            self.assertIn('--restart-shell', invoke('--help').stdout)
+            for option in ('--dry-run', '--no-package-review'):
+                self.assertNotEqual(invoke(option, '--restart-shell').returncode, 0)
+            self.assertFalse(log.exists())
+            result = invoke('--restart-shell')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(), 'systemctl --user restart desktop-shell.service\n'
+            )
+
     def test_failed_early_hook_prevents_package_transactions_and_restores_runtime_link(
         self,
     ):
         self.workflow(fail_pre=True)
 
-    def workflow(self, fail_pre=False):
+    def test_file_conflicts_reach_the_caller_as_exit_status_two(self):
+        self.workflow(conflict=True)
+
+    def workflow(self, fail_pre=False, conflict=False):
         module = self.load()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -459,6 +567,8 @@ class ApplyPlanningTests(unittest.TestCase):
                     raw['packages'] = ['edited-during-apply']
                     config.write_text(json.dumps(raw))
                 if 'fixture-custom-command' in argv:
+                    if conflict:
+                        raise subprocess.CalledProcessError(2, argv)
                     state = reconcile.State(state_root / str(account.pw_uid))
                     state.data['files']['hook-checkpoint'] = {}
                     state.save()
@@ -497,12 +607,21 @@ class ApplyPlanningTests(unittest.TestCase):
                 if fail_pre:
                     with self.assertRaises(subprocess.CalledProcessError):
                         module.main()
+                elif conflict:
+                    with (
+                        patch('sys.stderr', new_callable=io.StringIO),
+                        self.assertRaises(SystemExit) as error,
+                    ):
+                        module.cli()
+                    self.assertEqual(error.exception.code, 2)
                 else:
                     module.main()
             self.assertEqual(runtime.resolve(), config)
             transactions = [call for call in calls if call[0] == 'pacman']
             if fail_pre:
                 self.assertEqual(transactions, [])
+            elif conflict:
+                self.assertNotIn(['review'], calls)
             else:
                 self.assertEqual(
                     transactions, [['pacman', '-Syu', '--needed', '--', 'wanted']]

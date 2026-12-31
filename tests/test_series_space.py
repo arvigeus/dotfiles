@@ -188,11 +188,15 @@ def local_setup(root):
                     json.dumps(show | dict(episodeTitle=name)),
                 ),
             )
-    # Remote seasons arrive before the local inventory; playback never launches.
+    # Stop at player handoff, without spawning a real external player.
+    (root / 'spaces/movies/External.qml').write_text(
+        'pragma Singleton\nimport QtQuick\nQtObject { function launch(command, host) {} }'
+    )
     worker(
         root,
         """def handle(request):
  if request['op']=='play':
+  if request['episode']==4:return dict(type='direct',command=['fixture'])
   raise MediaError(f"fixture online={bool(request.get('online'))} provider={request.get('provider')} episode={request.get('episode')}")
  if request['op']=='episodes' and request.get('season') is None:time.sleep(0.3)
  if request['op']=='episodes' and request.get('season') is not None and request.get('refresh'):raise MediaError('fixture episode metadata unavailable')
@@ -490,7 +494,7 @@ ShellRoot {
   }
   if(root.step===3){
    check(page.episodes[0].season==="2","season switch missing");
-   const toggle=find(host.contentItem,"catalogueLayoutToggle");input.mouseClick(toggle,toggle.width/2,toggle.height/2);page.save({favorite:true});
+   const toggle=find(host.contentItem,"catalogueLayoutToggle");input.mouseClick(toggle,toggle.width/2,toggle.height/2);page.save({favorite:true,bookmark:{season:2,number:1}});
    SpaceState.open("movies",Quickshell.screens[0]);root.step++;return;
   }
   if(root.step===4){
@@ -512,6 +516,7 @@ ShellRoot {
   if(root.step===6){check(page===root.moviesPage,"close recreated Movies");SpaceState.open("series",Quickshell.screens[0]);root.step++;return;}
   if(root.step===7){
    check(page!==root.seriesPage&&page.personal.favorite,"fresh open lost Series favorite");
+   check(page.season==="2"&&page.bookmark?.number===1,"bookmark did not restore season");
    check(page.gridMode,"Series preference not restored");
    check(page.tab==="overview","fresh open reused disposed navigation");
    SpaceState.close("movies");SpaceState.close("series");console.log("DISPLAY_PASS");Qt.quit();
@@ -685,6 +690,7 @@ ShellRoot {
    row.clicked();step++;return;
   }
   if(step===5){
+   check(!page.bookmark,"failed playback saved a bookmark");
    check(page.detailError==="fixture online=True provider=0 episode=1","online choice played the local copy: "+page.detailError);
    page.tab="overview";watch.triggered(2);step++;return;
   }
@@ -705,6 +711,16 @@ ShellRoot {
   }
   if(step===9){
    check(page.detailError==="fixture episode metadata unavailable"&&page.episodes[0].plot==="Episode synopsis 1"&&page.episodes[3].title==="Local four","offline refresh discarded metadata or local-only episodes");
+   page.play(page.episodes[3],false);step++;return;
+  }
+  if(step===10){
+   if(!page.bookmark)return;
+   check(page.bookmark.number===4&&watch.text==="Continue S02E04","local episode was not bookmarked");
+   page.save({bookmark:null});step++;return;
+  }
+  if(step===11){
+   if(page.bookmark)return;
+   check(watch.text==="Watch locally","clearing did not reset Continue");
    SpaceState.close("series");console.log("DISPLAY_PASS");Qt.quit();
   }
  }catch(e){console.error("DISPLAY_FAIL",step,e);Qt.quit();}}}

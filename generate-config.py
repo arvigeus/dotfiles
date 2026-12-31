@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -169,18 +170,28 @@ def hook(path):
     return path.relative_to(REPO).as_posix()
 
 
+def asset_sources(directory):
+    # rglob suppresses scan failures, turning an unreadable subtree into
+    # apparent removals in the next manifest.
+    for source in sorted(directory.iterdir()):
+        if source.name == '__pycache__':
+            continue
+        if stat.S_ISDIR(source.lstat().st_mode):
+            yield from asset_sources(source)
+        elif source.suffix not in ('.pyc', '.pyo'):
+            yield source
+
+
 def collect(module_dirs, extra):
     """Add module assets and hooks to extra; every destination has one owner."""
+    scripts = []
     for directory in module_dirs:
+        children = {child.name for child in directory.iterdir()}
         for kind in ('files', 'symlinks'):
-            for source in sorted((directory / kind).rglob('*')):
+            if kind not in children:
+                continue
+            for source in asset_sources(directory / kind):
                 asset = source.relative_to(directory / kind)
-                if (
-                    not source.is_file()
-                    or '__pycache__' in asset.parts
-                    or asset.suffix in ('.pyc', '.pyo')
-                ):
-                    continue
                 target = (
                     asset.as_posix()
                     if asset.parts[0] == 'home'
@@ -194,17 +205,16 @@ def collect(module_dirs, extra):
                     entry['mode'] = '0755' if source.stat().st_mode & 0o111 else '0644'
                 extra[kind].append(entry)
         for name, kind in (('prerequisite.sh', 'checks'), ('pre.sh', 'pre')):
-            if (directory / name).is_file():
+            if name in children:
                 extra[kind].append(hook(directory / name))
+        if 'scripts' in children:
+            scripts.extend(
+                script
+                for script in (directory / 'scripts').iterdir()
+                if script.name.endswith('.sh')
+            )
     # Hooks run in one global order: by filename, then by module path.
-    scripts = sorted(
-        (
-            script
-            for directory in module_dirs
-            for script in (directory / 'scripts').glob('*.sh')
-        ),
-        key=lambda script: (script.name, script.relative_to(REPO).as_posix()),
-    )
+    scripts.sort(key=lambda script: (script.name, script.relative_to(REPO).as_posix()))
     extra['scripts'] = [hook(script) for script in scripts]
     validate_assets(extra)
 

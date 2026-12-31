@@ -22,6 +22,8 @@ Item {
     property bool initializing: false
     property bool loading: false
     property bool detailLoading: false
+    property bool searchPending: false
+    property bool appending: false
     property bool commandPending: false
     property bool jobPolling: false
     property bool statusPolling: false
@@ -203,8 +205,13 @@ Item {
     function browse(append, refresh) {
         if (!initialized || !active || (append && (loading || !more)))
             return;
+        if (!append) {
+            searchDelay.stop();
+            searchPending = false;
+        }
         const generation = ++browseGeneration;
         pagination.stop();
+        appending = !!append;
         const next = append ? page + 1 : 0;
         loading = true;
         error = "";
@@ -271,6 +278,7 @@ Item {
             railScroll: rail.contentX,
             selected: selected,
             detailsPending: detailLoading,
+            needsBrowse: searchDelay.running || (loading && !appending),
             answer: answer,
             answeredQuestion: answeredQuestion,
             detailTab: detailTab,
@@ -278,6 +286,7 @@ Item {
             postsScroll: postsView.contentY,
             pageKeys: pageKeys
         };
+        searchDelay.stop();
         browseGeneration++;
         detailGeneration++;
         loading = detailLoading = false;
@@ -304,7 +313,7 @@ Item {
             detailGeneration++;
             detailLoading = false;
         }
-        if (!view)
+        if (!view || view.needsBrowse)
             browse(false);
         else {
             pendingViewRestore = view;
@@ -314,7 +323,7 @@ Item {
         }
     }
     function select(video, preserveState) {
-        const generation = ++detailGeneration;
+        ++detailGeneration;
         selected = video;
         if (!preserveState) {
             answer = "";
@@ -325,6 +334,20 @@ Item {
         detailError = "";
         if (!preserveState)
             detailTab = "overview";
+        // Show the selection immediately. A click and multiple arrow events
+        // in one frame only need details for the final card.
+        detailsDelay.restart();
+    }
+    Timer {
+        id: detailsDelay
+        interval: 0
+        onTriggered: root.requestSelectedDetails()
+    }
+    function requestSelectedDetails() {
+        if (!detailLoading || !selected)
+            return;
+        const generation = detailGeneration;
+        const video = selected;
         service.request("details", {
             videoId: video.id
         }, (result, failure) => {
@@ -344,9 +367,13 @@ Item {
                 return;
             }
             selected = Object.assign({}, video, result);
-            updatingCatalogue = true;
-            videos = Models.update(videoModel, videos, videos.map(item => item.id === result.id ? Object.assign({}, item, result) : item), false, item => item.id + (item.localPath ? (item.audio ? ":audio" : ":video") : ""));
-            updatingCatalogue = false;
+            const index = videos.findIndex(item => item.id === result.id);
+            if (index >= 0) {
+                const next = videos.slice();
+                next[index] = Object.assign({}, next[index], result);
+                videos = next;
+                videoModel.setProperty(index, "payload", JSON.stringify(next[index]));
+            }
         });
     }
     function command(op, args, callback) {
@@ -536,10 +563,11 @@ Item {
         if (!active) {
             channelsOpen = false;
             activity.close();
+            searchPending = searchDelay.running;
             searchDelay.stop();
             pagination.stop();
         } else if (initialized) {
-            if (tab === "posts" ? !posts.length : !videos.length)
+            if (searchPending || (!loading && (tab === "posts" ? !posts.length : !videos.length)))
                 browse(false);
             status();
             schedulePagination();
@@ -730,6 +758,7 @@ Item {
             }
             GridView {
                 id: grid
+                reuseItems: true
                 objectName: "streamingGrid"
                 visible: root.tab !== "posts" && root.gridMode
                 clip: true
@@ -741,6 +770,7 @@ Item {
                 keyNavigationEnabled: true
                 keyNavigationWraps: false
                 delegate: VideoCard {
+                    deferArtwork: gridWheel.fastScrolling
                     required property string payload
                     required property int index
                     video: JSON.parse(payload)
@@ -758,7 +788,9 @@ Item {
                 onContentYChanged: root.schedulePagination()
                 onContentHeightChanged: root.schedulePagination()
                 Desktop.WheelScroll {
+                    id: gridWheel
                     view: grid
+                    smoothSteps: root.active
                     wheelStep: Math.max(360, grid.cellHeight * 1.25)
                 }
                 ScrollBar.vertical: MovieScrollBar {}
@@ -775,6 +807,7 @@ Item {
             }
             ListView {
                 id: rail
+                reuseItems: true
                 objectName: "streamingRail"
                 anchors.bottom: parent.bottom
                 width: parent.width
@@ -787,6 +820,7 @@ Item {
                 keyNavigationEnabled: true
                 keyNavigationWraps: false
                 delegate: VideoCard {
+                    deferArtwork: railWheel.fastScrolling
                     required property string payload
                     required property int index
                     video: JSON.parse(payload)
@@ -804,7 +838,9 @@ Item {
                 onContentXChanged: root.schedulePagination()
                 onContentWidthChanged: root.schedulePagination()
                 Desktop.WheelScroll {
+                    id: railWheel
                     view: rail
+                    smoothSteps: root.active
                     orientation: Qt.Horizontal
                     verticalToHorizontal: true
                     wheelStep: 360

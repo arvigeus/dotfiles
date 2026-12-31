@@ -281,6 +281,26 @@ class GenerationTests(unittest.TestCase):
                         (repo / 'user-configuration.json').read_bytes(), previous
                     )
 
+    def test_broken_asset_does_not_drop_its_destination_from_the_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            shutil.copy(REPO / 'generate-config.py', repo)
+            host = repo / 'modules/hosts/vm'
+            asset = host / 'symlinks/home/.config/example'
+            asset.parent.mkdir(parents=True)
+            asset.write_text('original')
+            (host / 'config.json').write_text('{"hostname":"vm"}')
+            command = ['python3', str(repo / 'generate-config.py'), 'vm']
+            subprocess.run(command, capture_output=True, check=True)
+            output = repo / 'user-configuration.json'
+            original = output.read_bytes()
+            asset.unlink()
+            asset.symlink_to('missing')
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(asset.relative_to(repo)), result.stderr)
+            self.assertEqual(output.read_bytes(), original)
+
 
 if __name__ == '__main__':
     unittest.main()

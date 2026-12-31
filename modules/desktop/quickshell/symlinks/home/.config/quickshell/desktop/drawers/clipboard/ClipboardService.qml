@@ -10,6 +10,8 @@ Singleton {
     property bool paused: false
     property bool loading: false
     property bool started: false
+    property QtObject owner: null
+    property alias idleTimeout: idle.interval
     property string error: ""
     // Refreshes after delete/clear keep the drawer's current search.
     property string query: ""
@@ -17,13 +19,16 @@ Singleton {
     property var thumbnails: ({})
     property var thumbnailPending: ({})
 
+    function prepare(): void {
+        if (!worker.running && worker.stdinEnabled)
+            worker.running = true;
+    }
     function start(): void {
-        if (worker.running)
-            return;
-        worker.running = true;
-        Qt.callLater(() => request({
+        // Clean stale previews at login. A later list includes status itself.
+        if (!worker.running)
+            request({
                 op: "status"
-            }));
+            });
     }
     function refresh(): void {
         request({
@@ -78,11 +83,10 @@ Singleton {
         };
     }
     function request(value): void {
-        if (!worker.running)
-            start();
         if (value.op === "list" || value.op === "status")
             loading = true;
         requestQueue = requestQueue.concat([value]);
+        prepare();
         pump();
     }
     function pump(): void {
@@ -100,8 +104,10 @@ Singleton {
         try {
             result = JSON.parse(line);
         } catch (_) {
-            error = qsTr("Could not read clipboard history.");
-            return;
+            result = {
+                op: "error",
+                error: qsTr("Could not read clipboard history.")
+            };
         }
         worker.busy = false;
         if (result.op === "error") {
@@ -148,6 +154,20 @@ Singleton {
     }
     signal copied
 
+    Timer {
+        id: idle
+        interval: 30000
+        running: root.started && !root.owner && !worker.busy && !root.requestQueue.length
+        onTriggered: {
+            root.started = false;
+            root.entries = [];
+            root.query = "";
+            root.thumbnails = {};
+            root.thumbnailPending = {};
+            // EOF lets the backend remove private previews before a restart.
+            worker.stdinEnabled = false;
+        }
+    }
     Process {
         id: worker
         property bool busy: false
@@ -165,6 +185,12 @@ Singleton {
         onExited: (code, status) => {
             root.started = false;
             busy = false;
+            if (!stdinEnabled) {
+                stdinEnabled = true;
+                if (root.requestQueue.length)
+                    worker.running = true;
+                return;
+            }
             // The next worker starts with an empty preview cache.
             root.thumbnails = {};
             root.thumbnailPending = {};
@@ -172,7 +198,7 @@ Singleton {
             root.available = false;
             root.error = qsTr("Clipboard history service stopped.");
             if (root.requestQueue.length)
-                Qt.callLater(() => root.start());
+                worker.running = true;
         }
     }
 }

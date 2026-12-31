@@ -24,6 +24,11 @@ Escape close it. The Notifications bell follows the layout control and combines
 provider transfers with the selected book's torrent jobs. See the
 [shared header contract](../movies/ARCHITECTURE.md#presentation-contract).
 
+The first local list determines the initial tab and supplies its rows. Local
+title and author searches filter that snapshot until the next library read.
+Leaving My Library or hiding Books releases the snapshot. Explicit refreshes
+and library changes still request current records.
+
 Open restores one lazy instance. Hide retains selections, search/filter drafts,
 layout and jobs. It stops search debounce, pagination, delayed detail loads and
 idle torrent polling. Background transfers keep polling until settled. Hidden
@@ -78,7 +83,8 @@ hide/close.
 
 The [registry](../../integrations/ARCHITECTURE.md#space-providers) enables
 `open-library` for the catalogue. `books.json` holds the optional contact.
-Read online searches providers with `offers`. Find searches providers with
+The Read online split button groups public destinations, release lists and
+configured links. Its provider lookup searches providers with `offers`. Find searches providers with
 `download`. Each capability supports search and its own resolution purpose.
 Offers carry a stable `providerId` and a separate display name.
 Only the originating package receives an opaque reference for resolution.
@@ -140,14 +146,38 @@ lookups use matching editions for ISBN and public scan identifiers.
 
 ## Search modes
 
-Browse retains filters separately for Books, Internet Archive and Manga.
+Browse retains filters separately for Books, Audiobooks, Manga, Comics and Periodicals.
 The toolbar filter toggle reveals a horizontally scrollable inline row containing
 the catalogue selector and controls for the active catalogue. Changing catalogue
 preserves the query and resets its search field. Books author searches return
-profiles and filter their works by author ID. Internet
-Archive uses Open Library’s public access filter and requires a scan ID.
-Its author field searches works directly to keep that restriction.
+profiles and filter their works by author ID. The Internet Archive switch on
+Books uses Open Library’s public access filter and requires a scan ID. Its
+author field searches works directly to keep that restriction.
+
+Audiobooks uses Apple Books for store listings and the Internet Archive switch
+for LibriVox. Only the latter exposes chapter playback. The chapter list and
+Music share the [listening backend](../music/ARCHITECTURE.md#public-audio).
+The host passes Music a collection identity and optional chapter ID on a user
+action. Music resolves its own queue and owns playback even after Books closes.
 Manga uses AniList popularity for discovery and relevance for title queries.
 Genre, sort and publication years apply to titles only. Character and staff
 searches use AniList profiles. Names are global to AniList and the profile pane lists manga credits.
 Manga IDs stay separate from Open Library works and their edition actions.
+
+## Serialized publications
+
+Comics and Periodicals query the public Internet Archive collections
+`comics` and `magazine_rack`. Their cards retain Archive identifiers prefixed
+by shelf. Favorites preserve these records and AniList manga metadata without
+passing them through Open Library work normalization.
+
+The release panel loads on first use. The worker caches each source separately
+for six hours and can serve stale entries if a refresh fails. Selection changes
+invalidate pending replies. Archive collections prefer public BookReader scans
+to matching PDFs. Discovery checks up to 1,000 public scans for exact normalized
+series titles and terminal numbers or year-month dates. MangaDex lookup tries
+the English and romanized titles but requires a matching AniList ID. Hosted
+English chapters take precedence over external links for the same volume and
+chapter. Archive matches supplement the list without replacing known chapters.
+Only unambiguous numeric sequences spanning at most 500 numbers infer gaps.
+Dated issues and chapters with restarted numbering do not imply missing rows.

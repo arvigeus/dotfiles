@@ -128,6 +128,115 @@ class DiscoveryTests(unittest.TestCase):
         local = search.search(dict(kind='movie', filters=dict(availability='local')))
         self.assertEqual([row['title'] for row in local['items']], ['Home'])
 
+    def test_offline_search_publishes_once_and_skips_unneeded_saved_cards(self):
+        self.seed_movies()
+        events = []
+        with patch.object(search, 'card', wraps=search.card) as build:
+            result = search.search(
+                dict(kind='movie', online=False, limit=1), events.append
+            )
+        self.assertEqual(events, [result])
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual(result['items'][0]['title'], 'Home')
+
+    def test_full_shortlist_skips_provider_only_after_filtering_and_deduplication(self):
+        self.seed_movies()
+        events = []
+        with patch.object(search, 'online_results') as remote:
+            result = search.search(dict(kind='movie', limit=2), events.append)
+        remote.assert_not_called()
+        self.assertEqual(events, [result])
+        self.assertEqual(
+            [row['title'] for row in result['items']], ['Home', 'Space comedy']
+        )
+        with patch.object(search, 'online_results', return_value=([], '')) as remote:
+            search.search(dict(kind='movie', limit=2, filters={'genre': 'Comedy'}))
+        remote.assert_called_once()
+
+    def test_filter_only_local_episodes_and_downloads_need_no_online_query(self):
+        self.local_movie('tv', 'Home series', episode=2)
+        with patch.object(search, 'online_results') as remote:
+            for kind in ('episode', 'youtube'):
+                with self.assertRaisesRegex(ValueError, 'require query text'):
+                    search.search(dict(kind=kind))
+                result = search.search(
+                    dict(kind=kind, filters={'availability': 'local'})
+                )
+                self.assertEqual(len(result['items']), int(kind == 'episode'))
+        remote.assert_not_called()
+
+    def test_popularity_sort_can_promote_a_later_saved_title(self):
+        items = self.seed_movies()
+        path = self.root / 'data/quickshell/desktop/spaces/movies/library.sqlite'
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                'UPDATE cache SET value=? WHERE key=?',
+                (json.dumps(items[-1] | {'popularity': 900}), 'title:tt005'),
+            )
+        result = search.search(
+            dict(kind='movie', online=False, limit=2, filters={'sort': 'popular'})
+        )
+        self.assertEqual(
+            [r['title'] for r in result['items']], ['Home', 'Unknown metadata']
+        )
+
+    def test_local_album_and_artist_outrank_the_first_page_of_saved_music(self):
+        from spaces.music.cloud_index import CatalogueIndex
+
+        path = self.root / 'library.sqlite'
+        audio = self.root / 'track.flac'
+        audio.touch()
+        index = CatalogueIndex(
+            SimpleNamespace(account_id='fixture'), self.root, lambda item: item
+        )
+        with closing(sqlite3.connect(path)) as db, db:
+            index.create(db)
+            for kind in ('album', 'artist'):
+                for i in range(50):
+                    index.put(
+                        db,
+                        dict(
+                            kind=kind,
+                            id=str(i),
+                            title=f'Item {i:02}',
+                            source='nextcloud',
+                        ),
+                    )
+            for i in (0, 49):
+                index.put(
+                    db,
+                    dict(
+                        kind='song',
+                        id=str(i),
+                        albumId=str(i),
+                        artistIds=[str(i)],
+                        title='Track',
+                        local=True,
+                        localPath=str(audio if i else self.root / 'missing'),
+                    ),
+                )
+        with patch.object(search, 'music_path', return_value=path):
+            for kind in ('album', 'artist'):
+                with (
+                    self.subTest(kind=kind),
+                    patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connect,
+                ):
+                    result = search.search(dict(kind=kind, online=False, limit=2))
+                    self.assertEqual(
+                        [(r['title'], r['availability']) for r in result['items']],
+                        [('Item 49', 'Local'), ('Item 00', 'Saved')],
+                    )
+                    self.assertEqual(connect.call_count, 1)
+            original = path.read_bytes()
+            with patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connect:
+                mixed = search.search(dict(kind='music', online=False, limit=3))
+                self.assertEqual(connect.call_count, 1)
+            self.assertEqual(
+                [(r['kind'], r['availability']) for r in mixed['items']],
+                [('song', 'Local'), ('album', 'Local'), ('artist', 'Local')],
+            )
+            self.assertEqual(path.read_bytes(), original)
+
     def test_movie_discovery_uses_real_provider_filters_without_title_text(self):
         from spaces.movies.backend import Backend
 

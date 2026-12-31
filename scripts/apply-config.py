@@ -10,12 +10,13 @@ import os
 from pathlib import Path
 import pwd
 import re
-import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 
-from reconcile import Files, State, publish_tree, tree_entries
+from reconcile import Files, State, publish_tree, scan_tree
+from reconcile_assets import home_differences, system_assets
 from reconcile_packages import managers, review_removals, scan
 
 RUNTIME_CONFIG = Path('/run/system-configuration.json')
@@ -291,13 +292,6 @@ def preflight(raw, repo):
 
 
 def show_plan(raw, repo, installation, state, uid, gid, home):
-    from importlib.util import module_from_spec, spec_from_file_location
-
-    spec = spec_from_file_location(
-        'reconcile_files_cli', repo / 'scripts/reconcile-files.py'
-    )
-    assets = module_from_spec(spec)
-    spec.loader.exec_module(assets)
     missing, candidates = scan(
         installation.packages, raw['extra'], dict(managers(pwd.getpwuid(uid)))
     )
@@ -306,30 +300,11 @@ def show_plan(raw, repo, installation, state, uid, gid, home):
     for package in candidates:
         print(f'  {package}')
     with tempfile.TemporaryDirectory() as directory:
-        Files(state).sync('assets', assets.system_assets(raw, repo, Path(directory)))
-    Files(state).sync('native', tree_entries(installation.target, Path('/'), 0, 0))
-    with tempfile.TemporaryDirectory() as directory:
-        entries = []
-        for kind in ('files', 'symlinks'):
-            for entry in raw['extra'][kind]:
-                if not entry['target'].startswith('home/'):
-                    continue
-                source = repo / entry['source']
-                prepared = Path(directory) / str(len(entries))
-                if kind == 'symlinks':
-                    prepared.symlink_to(source)
-                else:
-                    shutil.copy2(source, prepared)
-                    prepared.chmod(int(entry['mode'], 8))
-                entries.append((prepared, home / entry['target'][5:], uid, gid))
-        from reconcile import check_parents, fingerprint
-
-        for source, target, _, _ in entries:
-            check_parents(target)
-            if fingerprint(source) != fingerprint(target):
-                print(
-                    f'Home asset draft differs: {target} (final output compared after hooks)'
-                )
+        Files(state).sync('assets', system_assets(raw, repo, Path(directory)))
+    native, _ = scan_tree(installation.target, Path('/'), 0, 0)
+    Files(state).sync('native', native)
+    for target in home_differences(raw, repo, home):
+        print(f'Home asset draft differs: {target} (final output compared after hooks)')
     print('Enabled system services:', ', '.join(sorted(set(installation.services))))
     print(
         'Enabled user services:',
@@ -447,12 +422,20 @@ def main():
     print('Apply complete. Reboot to activate session and boot changes.')
 
 
-if __name__ == '__main__':
+def cli():
     try:
         main()
     except KeyboardInterrupt:
         raise SystemExit(
             'Apply interrupted; completed file changes are recorded and can be reconciled on the next run.'
         ) from None
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except subprocess.CalledProcessError as error:
+        # In particular, configure.sh returns 2 for unresolved file conflicts.
+        print(error, file=sys.stderr)
+        raise SystemExit(error.returncode if error.returncode > 0 else 1) from error
+    except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error
+
+
+if __name__ == '__main__':
+    cli()

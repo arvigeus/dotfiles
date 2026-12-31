@@ -2699,6 +2699,10 @@
                 "target": "home/.config/quickshell/desktop/icons/film.svg"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/flame.svg",
+                "target": "home/.config/quickshell/desktop/icons/flame.svg"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/folder-open.svg",
                 "target": "home/.config/quickshell/desktop/icons/folder-open.svg"
             },
@@ -2931,6 +2935,10 @@
                 "target": "home/.config/quickshell/desktop/icons/thermometer.svg"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/train.svg",
+                "target": "home/.config/quickshell/desktop/icons/train.svg"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/icons/trash-2.svg",
                 "target": "home/.config/quickshell/desktop/icons/trash-2.svg"
             },
@@ -3099,6 +3107,10 @@
                 "target": "home/.config/quickshell/desktop/spaces/books/README.md"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/books/ReleaseList.qml",
+                "target": "home/.config/quickshell/desktop/spaces/books/ReleaseList.qml"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/books/backend.py",
                 "target": "home/.config/quickshell/desktop/spaces/books/backend.py"
             },
@@ -3117,6 +3129,10 @@
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/books/qmldir",
                 "target": "home/.config/quickshell/desktop/spaces/books/qmldir"
+            },
+            {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/books/releases.py",
+                "target": "home/.config/quickshell/desktop/spaces/books/releases.py"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/games/ARCHITECTURE.md",
@@ -3587,6 +3603,10 @@
                 "target": "home/.config/quickshell/desktop/spaces/music/inventory.py"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/music/listening.py",
+                "target": "home/.config/quickshell/desktop/spaces/music/listening.py"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/music/local_files.py",
                 "target": "home/.config/quickshell/desktop/spaces/music/local_files.py"
             },
@@ -3691,6 +3711,10 @@
                 "target": "home/.config/quickshell/desktop/spaces/radio/ARCHITECTURE.md"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/radio/AmbientMixer.qml",
+                "target": "home/.config/quickshell/desktop/spaces/radio/AmbientMixer.qml"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/radio/FilterMenu.qml",
                 "target": "home/.config/quickshell/desktop/spaces/radio/FilterMenu.qml"
             },
@@ -3709,6 +3733,10 @@
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/radio/Stations.js",
                 "target": "home/.config/quickshell/desktop/spaces/radio/Stations.js"
+            },
+            {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/radio/ambient.py",
+                "target": "home/.config/quickshell/desktop/spaces/radio/ambient.py"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/radio/api.py",
@@ -3819,12 +3847,20 @@
                 "target": "home/.config/quickshell/desktop/spaces/television/README.md"
             },
             {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/television/Schedule.qml",
+                "target": "home/.config/quickshell/desktop/spaces/television/Schedule.qml"
+            },
+            {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/television/backend.py",
                 "target": "home/.config/quickshell/desktop/spaces/television/backend.py"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/television/catalogue.py",
                 "target": "home/.config/quickshell/desktop/spaces/television/catalogue.py"
+            },
+            {
+                "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/television/guide.py",
+                "target": "home/.config/quickshell/desktop/spaces/television/guide.py"
             },
             {
                 "source": "modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop/spaces/television/player.py",

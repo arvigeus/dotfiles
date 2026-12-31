@@ -81,12 +81,36 @@ Item {
         }
     }
 
+    readonly property bool longForm: !!currentTrack?.collection && ["concerts", "podcasts", "audiobooks"].includes(currentTrack.source)
+    readonly property bool useShuffle: !longForm && shuffleEnabled
+    readonly property bool useRepeat: !longForm && repeatAllEnabled
+    property double savedPosition: 0
+    signal checkpointed(string trackId, string collection, real seconds, bool finished)
+
+    function checkpoint(finished) {
+        if (!longForm || !playerProcess || (!finished && (position === savedPosition || position < 0)))
+            return;
+        savedPosition = position;
+        const track = currentTrack;
+        const seconds = finished ? 0 : position;
+        service.request("checkpoint", {
+            track: {source: track.source, collection: track.collection, id: track.id},
+            seconds: seconds,
+            finished: !!finished
+        }, (_, failure) => {
+            if (failure)
+                notice = failure;
+            else
+                checkpointed(track.id, track.collection, seconds, !!finished);
+        });
+    }
+
     function hasUnplayedNext() {
-        return shuffleEnabled ? shuffleHistory.length < queueSongs.length : currentTrackIndex + 1 < queueSongs.length;
+        return useShuffle ? shuffleHistory.length < queueSongs.length : currentTrackIndex + 1 < queueSongs.length;
     }
 
     function canGoNext() {
-        return !!currentTrack && currentTrackIndex >= 0 && queueSongs.length > 0 && (repeatAllEnabled || hasUnplayedNext());
+        return !!currentTrack && currentTrackIndex >= 0 && queueSongs.length > 0 && (useRepeat || hasUnplayedNext());
     }
 
     function canGoPrevious() {
@@ -94,7 +118,7 @@ Item {
             return false;
         if (position > 0)
             return true;
-        return shuffleEnabled ? playHistory.length > 0 : currentTrackIndex > 0;
+        return useShuffle ? playHistory.length > 0 : currentTrackIndex > 0;
     }
 
     function syncMprisState() {
@@ -116,8 +140,8 @@ Item {
                 position: position,
                 duration: duration,
                 volume: volume,
-                shuffleEnabled: shuffleEnabled,
-                repeatAllEnabled: repeatAllEnabled,
+                shuffleEnabled: useShuffle,
+                repeatAllEnabled: useRepeat,
                 canNext: canGoNext(),
                 canPrevious: canGoPrevious(),
                 canSeek: !!playerProcess
@@ -166,10 +190,12 @@ Item {
             seekTo(Number(payload.value || 0));
             break;
         case "shuffle":
-            shuffleEnabled = !!payload.value;
+            if (!longForm)
+                shuffleEnabled = !!payload.value;
             break;
         case "repeat":
-            repeatAllEnabled = !!payload.value;
+            if (!longForm)
+                repeatAllEnabled = !!payload.value;
             break;
         case "volume":
             changeVolume(Number(payload.value || 0) * 100);
@@ -189,6 +215,7 @@ Item {
             return;
         // Shown at once; the next poll confirms where mpv landed.
         position = Math.max(0, value);
+        checkpoint(false);
         service.request("player-command", {
             ipcPath: ipcPath,
             action: "seek",
@@ -218,6 +245,8 @@ Item {
         if (!ipcPath)
             return;
         playerPaused = !playerPaused;
+        if (playerPaused)
+            checkpoint(false);
         syncMprisState();
         // mpv owns the state; MPRIS may have changed it while polling was off.
         service.request("player-command", {
@@ -265,7 +294,7 @@ Item {
             return;
         preloadGeneration = playGeneration;
         let index = currentTrackIndex + 1;
-        if (shuffleEnabled && queueSongs.length > 1) {
+        if (useShuffle && queueSongs.length > 1) {
             const others = queueSongs.map((track, index) => index).filter(index => index !== currentTrackIndex);
             const unplayed = others.filter(index => !shuffleHistory.includes(index));
             const candidates = unplayed.length ? unplayed : others;
@@ -291,6 +320,7 @@ Item {
             shuffleHistory = shuffleHistory.concat([index]);
         const generation = ++playGeneration;
         pendingVideoGeneration = track.videoId ? generation : -1;
+        checkpoint(false);
         const previousProcess = playerProcess;
         const previousIpcPath = ipcPath;
         playerProcess = null;
@@ -306,6 +336,7 @@ Item {
         currentTrackIndex = index;
         artworkUrl = "";
         position = 0;
+        savedPosition = 0;
         duration = Number(track.duration) || 0;
         playerPaused = false;
         preparing = true;
@@ -353,6 +384,7 @@ Item {
                 syncMprisState();
                 return;
             }
+            position = savedPosition = Number(result.start) || 0;
             ipcPath = result.ipcPath || "";
             streamReused = !!result.reused;
             playerProcess = process;
@@ -383,6 +415,7 @@ Item {
     function playerExited(process, code) {
         if (playerProcess !== process)
             return;
+        checkpoint(code === 0);
         const completedTrack = currentTrack;
         const socketPath = ipcPath;
         const retry = !!code && streamReused && position < 1;
@@ -419,11 +452,11 @@ Item {
         if (!queueSongs.length)
             return;
         let nextIndex;
-        if (shuffleEnabled && queueSongs.length > 1) {
+        if (useShuffle && queueSongs.length > 1) {
             let candidates = queueSongs.map((track, index) => index).filter(index => index !== currentTrackIndex);
             candidates = candidates.filter(index => !shuffleHistory.includes(index));
             if (!candidates.length) {
-                if (repeatAllEnabled) {
+                if (useRepeat) {
                     shuffleHistory = [currentTrackIndex];
                     candidates = queueSongs.map((track, index) => index).filter(index => index !== currentTrackIndex);
                 } else if (!fromEnd) {
@@ -441,12 +474,12 @@ Item {
             nextIndex = currentTrackIndex + 1;
         }
         if (nextIndex >= queueSongs.length) {
-            if (!repeatAllEnabled && !fromEnd) {
+            if (!useRepeat && !fromEnd) {
                 stopPlayback();
                 playMessage = "End of queue.";
                 return;
             }
-            if (!repeatAllEnabled) {
+            if (!useRepeat) {
                 playMessage = "Queue finished.";
                 return;
             }
@@ -463,7 +496,7 @@ Item {
             return;
         }
         let previous = Math.max(0, currentTrackIndex - 1);
-        if (shuffleEnabled && playHistory.length) {
+        if (useShuffle && playHistory.length) {
             previous = playHistory[playHistory.length - 1];
             playHistory = playHistory.slice(0, -1);
         }
@@ -475,6 +508,7 @@ Item {
     }
 
     function stopPlayback() {
+        checkpoint(false);
         ++playGeneration;
         pendingVideoGeneration = -1;
         const process = playerProcess;
@@ -506,6 +540,7 @@ Item {
     }
 
     Component.onDestruction: {
+        checkpoint(false);
         const process = playerProcess;
         const socketPath = ipcPath;
         playerProcess = null;
@@ -538,7 +573,11 @@ Item {
                     root.pendingVideoGeneration = -1;
                     root.videoReady();
                 }
+                if (root.longForm && result.mediaReady === false)
+                    return;
                 root.position = Number(result.position) || 0;
+                if (root.longForm && (Math.abs(root.position - root.savedPosition) >= 10 || result.paused && !root.playerPaused))
+                    root.checkpoint(false);
                 root.duration = Number(result.duration) || root.duration;
                 root.playerPaused = !!result.paused;
                 if (root.position > 0)

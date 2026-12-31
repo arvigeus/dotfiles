@@ -53,6 +53,20 @@ while True:
 
 
 class RadioTests(unittest.TestCase):
+    def test_favorite_health_uses_directory_beyond_first_page(self):
+        rows = [
+            dict(stationuuid='live', lastcheckok=1),
+            dict(stationuuid='dead', lastcheckok=0),
+        ]
+        with patch.object(api, 'api_get', return_value=rows) as lookup:
+            missing = api.unavailable_favorites(
+                ['page', 'live', 'dead', 'gone'], [dict(stationuuid='page')]
+            )
+            self.assertEqual(missing, ['dead', 'gone'])
+            lookup.assert_called_once_with(
+                '/json/stations/byuuid', {'uuids': 'dead,gone,live'}
+            )
+
     def test_catalogue_cache_retention_limits_age_entries_and_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

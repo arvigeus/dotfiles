@@ -24,7 +24,9 @@ from functools import cached_property
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from spaces.movies.provider_http import open_provider
 from integrations import private
+from spaces.books import releases
 from spaces.books.providers import CommandProviders, normalize_result
 from spaces.movies.local import (
     BOOK_EXTENSIONS,
@@ -382,6 +384,7 @@ def manga_book(node):
         id=f'manga:{node["id"]}',
         title=node['title'].get('english') or node['title']['romaji'],
         source='anilist',
+        romaji=node['title'].get('romaji') or '',
         authors=authors,
         coverSmall=(node.get('coverImage') or {}).get('large') or '',
         description=node.get('description') or '',
@@ -611,7 +614,7 @@ class BooksBackend:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=18) as response:
+            with open_provider(request, timeout=18, error_type=BooksError) as response:
                 payload = json.load(response)
                 if not isinstance(payload, dict):
                     raise BooksError('Open Library returned an unexpected response.')
@@ -619,10 +622,6 @@ class BooksBackend:
         except urllib.error.HTTPError as error:
             code = error.code
             error.close()
-            if code == 429:
-                raise BooksError(
-                    'Open Library is busy. Wait a moment, then retry.'
-                ) from None
             if code == 404:
                 raise BooksError('Open Library does not have this record.') from None
             if code == 422:
@@ -669,7 +668,8 @@ class BooksBackend:
                 book = json.loads(payload)
             except ValueError:
                 continue
-            book = merge_book(book, {})
+            if not releases.serial(book):
+                book = merge_book(book, {})
             book['favorite'] = True
             records.append(book)
         return records
@@ -699,13 +699,32 @@ class BooksBackend:
 
     def _save_favorite(self, book, favorite, *, refresh=False):
         """Save or remove a favorite; refresh updates only one that still exists."""
-        normalized = normalize_work(book)
+        serialized = releases.serial(book)
+        if serialized:
+            normalized = {
+                key: book[key]
+                for key in (
+                    'id',
+                    'title',
+                    'source',
+                    'authors',
+                    'romaji',
+                    'coverSmall',
+                    'description',
+                    'firstPublishYear',
+                    'scanId',
+                    'storeUrl',
+                )
+                if key in book
+            }
+        else:
+            normalized = normalize_work(book)
         if not normalized:
             raise BooksError(
                 'This selection does not have a valid Open Library Work ID.'
             )
         identifier = normalized['id']
-        cached = self.get_cache('work:' + identifier)
+        cached = None if serialized else self.get_cache('work:' + identifier)
         if isinstance(cached, dict):
             normalized = merge_book(normalized, cached)
         with self._write_lock, self.db(self.data_db) as db:
@@ -714,7 +733,7 @@ class BooksBackend:
             ).fetchone()
             if refresh and not row:
                 return {'favorite': False}
-            if row:
+            if row and not serialized:
                 try:
                     normalized = merge_book(json.loads(row[0]), normalized)
                 except ValueError:
@@ -778,6 +797,22 @@ class BooksBackend:
 
     def _fetch_browse(self, query, filters, offset, *, author_key=None):
         mode = filters.get('searchBy')
+        if filters.get('shelf') == 'audiobooks':
+            from spaces.music import listening
+
+            try:
+                return listening.books(
+                    query, filters, offset, publication_years(filters)
+                )
+            except releases.ReleaseError as error:
+                raise BooksError(str(error)) from None
+        if filters.get('shelf') in releases.SHELVES:
+            try:
+                return releases.browse(
+                    query, filters, offset, PAGE_SIZE, publication_years(filters)
+                )
+            except releases.ReleaseError as error:
+                raise BooksError(str(error)) from None
         if mode == 'manga' or (query and mode in ('staff', 'characters')):
             return manga_search(mode, query, offset, filters)
         if query and mode == 'author' and not filters.get('scans'):
@@ -1328,7 +1363,9 @@ class BooksBackend:
                 request = urllib.request.Request(
                     url, headers={'User-Agent': 'Desktop Books/1.0'}
                 )
-                with urllib.request.urlopen(request, timeout=15) as response:
+                with open_provider(
+                    request, timeout=15, error_type=BooksError
+                ) as response:
                     content_type = response.headers.get_content_type()
                     if content_type in (
                         'text/html',
@@ -1413,6 +1450,8 @@ class BooksBackend:
             return self.queue_provider_download(request)
         if op == 'local_list':
             return self._mark_favorites(self.local.list('book'))
+        if op == 'finished_downloads':
+            return self.local.finished_downloads(request.get('kind'))
         if op == 'local_files':
             return self.local.files(request['title'])
         if op == 'link':
@@ -1460,6 +1499,23 @@ class BooksBackend:
             return self.provider_offers(request)
         if op == 'providerResolve':
             return self.provider_resolve(request)
+        if op == 'chapters':
+            from spaces.music import listening
+
+            try:
+                return listening.browse(
+                    dict(
+                        item=request['book'],
+                        source='audiobooks',
+                        refresh=request.get('refresh', False),
+                    )
+                )
+            except listening.MusicError as error:
+                raise BooksError(str(error)) from None
+        if op == 'releases':
+            return releases.listing(
+                self, request['book'], request.get('refresh', False)
+            )
         if op == 'snapshot':
             return self.snapshot(request)
         if op == 'browse':
@@ -1611,13 +1667,15 @@ def main():
     try:
         serve(
             backend.handle,
-            errors=(BooksError, ValueError, OSError),
+            errors=(BooksError, releases.ReleaseError, ValueError, OSError),
             latest=(
                 'browse',
                 'details',
                 'authorDetails',
                 'authorWorks',
                 'editions',
+                'releases',
+                'chapters',
                 'personal',
                 'providerSearch',
                 'providerOffers',

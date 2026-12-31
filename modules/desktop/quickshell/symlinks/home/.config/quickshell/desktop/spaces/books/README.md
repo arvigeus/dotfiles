@@ -1,7 +1,7 @@
 # Books
 
-Open Library discovery and search, favorites, author profiles and editions in a
-fullscreen cover browser. Local ebooks open in the system reader. Put ebook
+Browse books, audiobooks, manga, comics and periodicals with favorites, author profiles,
+editions and release lists. Local ebooks open in the system reader. Put ebook
 files anywhere under the XDG Documents `Books` folder, then use **My Library →
 Refresh**: recognized files are added at once and any it cannot identify open a
 review where you choose their catalogue match. **Find** searches qBittorrent and
@@ -21,9 +21,21 @@ progress is not synchronized.
 
 See [architecture](ARCHITECTURE.md) for providers, matching and storage.
 
-In **Browse**, **Internet Archive** shows public scans indexed by Open Library.
-**Manga** uses AniList. Use the filter button to show the catalogue selector and
-filters in the toolbar. The menu beside the search field also lists configured
-sites that accept a text query. **Web links** on a work can use its ISBN instead.
+Use the filter button in **Browse** to choose a catalogue. **Internet Archive
+only** limits Books to public scans. **Comics** and **Periodicals** search the
+Archive directly. **Manga** uses AniList for discovery and MangaDex for
+English chapters.
+
+**Audiobooks** shows Apple Books listings. Enable **Internet Archive only**
+for playable LibriVox recordings. **Listen** resumes in Music, or choose a
+specific chapter. Books and Music share listening progress on this desktop.
+
+Open **Issues & volumes** or **Volumes & chapters** to filter releases and
+read them in the browser. Missing numbers between releases offer a search on
+your first configured search site, falling back to Internet Archive.
+
+**Read online** groups scan, Open Library and configured provider options.
+The menu beside the search field lists sites that accept a text query.
+Links on a work can use its ISBN instead.
 Search also accepts Open Library work and edition links, Goodreads books and
 WorldCat records. Matching depends on Open Library's identifiers.

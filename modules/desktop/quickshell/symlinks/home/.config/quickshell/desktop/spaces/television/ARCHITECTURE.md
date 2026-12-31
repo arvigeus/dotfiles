@@ -1,5 +1,23 @@
 # Television implementation
 
+## Programme schedules
+
+Once the channel list is visible, a background worker checks both XMLTV
+indexes and returns the last programme end time for each channel and feed.
+A fixed-width slot keeps rows aligned while listings load or are unavailable.
+The visible browser checks expiry once a minute. Opening the calendar reads
+the matching rows from Broadcast Atlas then Kanya, preferring the selected IPTV-org
+channel@feed over a channel-wide listing within each source. The stream keeps
+the feed ID separately from its display label. Times are Unix seconds until
+the popup formats them locally. It shows up to 100 current and future entries.
+Closing the popup invalidates pending replies and stops the progress timer.
+
+Each source has a six-hour SQLite index. Refresh serializes downloads, parses
+gzip incrementally with a 100 MB expanded limit and atomically replaces the
+index only after a complete, nonempty import. On failure, unexpired programmes
+in the old index remain usable. Channel refresh and playback do not require
+a guide.
+
 ## Presentation and hosting
 
 Television is a new `television` entry in the existing `SpaceState`/`SpaceHost`
@@ -10,6 +28,10 @@ It has a black background, the Channels label/count and search/filters in the
 shared top row, and a virtualized vertical channel list. There is no Radio-style
 large now-playing heading and no Nextcloud integration. Channel rows show country, feed languages, categories,
 numbered alternate streams/qualities, optional website and favorite actions.
+The list reuses channel rows. Entering the pool closes any open stream menu
+and releases the logo loader. Without favorites or filters, paging slices the
+directory directly. Text matching runs only when a query is present.
+
 Missing websites reserve the same space so stream selectors stay aligned.
 The default layout stacks channel names over metadata and reserves a fixed slot
 for each logo. A TV icon fills the slot until a logo is ready, keeping titles
@@ -32,8 +54,8 @@ channels, streams, feeds, countries, languages, categories and blocklist. Four
 bounded reader threads fetch these lists, each with a 12-second timeout and a
 24 MiB response limit. A successful refresh atomically replaces one normalized
 snapshot; partial failures and empty results retain the prior snapshot. Initial
-open uses cached data immediately and refreshes when older than a day. Later
-Refresh is explicit; there is no periodic network refresh while hidden.
+open uses cached data immediately and refreshes when older than a day. Restore checks the same deadline with a 15-minute retry delay after failure.
+Manual Refresh bypasses the deadline. Hidden spaces do no periodic refresh.
 
 Provider channel IDs remain stable. Streams are grouped beneath their channel;
 feed names/languages and resolution/availability labels come from the provider.
@@ -50,7 +72,8 @@ Search covers names/aliases, countries, languages and categories. Country,
 language and category filters combine; results use finite 100-channel pages.
 One discovery list pins local favorites without separate browse tabs. Favorites
 use current provider data when present and retain their last complete stream
-snapshot if the directory is offline or a channel disappears. Private records
+snapshot for use when no directory is available. Missing favorites stay saved
+but hidden until they return. Streams referencing missing, closed or replaced channels are excluded. Private records
 are validated before replacement;
 invalid records are reported without erasing their file. Anonymous public streams
 may lack a country, language or category and consequently do not match those

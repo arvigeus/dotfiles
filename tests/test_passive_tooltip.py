@@ -58,20 +58,20 @@ FloatingWindow {
         input.mouseMove(root.contentItem, 400, 200);
         input.mouseMove(button, 35, 20);
     }
-    function label() { return tip.contentItem.children[0].children[0]; }
+    function label() { return tip.popupLoader.item.contentItem.children[0].children[0]; }
     Timer { interval: 1100; running: true; repeat: true; onTriggered: {
         try {
             if (stage === 0) {
                 for (let i = 0; i < 100; i++) button.text = "Unhovered dynamic title " + i;
-                check(label().text === "", "unhovered titles requested text layout");
+                check(!tip.popupLoader.item, "unhovered titles created a window");
                 button.text = "Open application";
                 field.forceActiveFocus();
                 hoverButton();
                 check(button.hovered && !tip.visible, "hover should wait for the delay");
             } else if (stage === 1) {
                 check(tip.visible && field.activeFocus, "tooltip missing or took input focus");
-                check(!tip.grabFocus && tip.mask.width === 0 && tip.mask.height === 0
-                    && tip.mask.regions.length === 0, "tooltip accepts input");
+                check(!tip.popupLoader.item.grabFocus && tip.popupLoader.item.mask.width === 0 && tip.popupLoader.item.mask.height === 0
+                    && tip.popupLoader.item.mask.regions.length === 0, "tooltip accepts input");
                 check(tip.text === "Open application", "button text was replaced");
                 check(!label().truncated, "short text was elided by fractional width");
                 check(label().width >= label().implicitWidth, "window rounded text width down");
@@ -93,11 +93,11 @@ FloatingWindow {
             } else if (stage === 5) {
                 check(tip.visible, "changed hint did not reappear");
                 check(label().lineCount > 1 && !label().truncated, "long title did not wrap in full");
-                check(tip.width <= 496, "long title exceeded shared width limit");
+                check(tip.popupLoader.item.width <= 496, "long title exceeded shared width limit");
                 input.mouseMove(root.contentItem, 400, 200);
                 check(!tip.visible, "pointer exit retained tooltip");
                 button.text = "";
-                check(label().text === "", "hidden tooltip retained text layout");
+                check(!tip.popupLoader.item, "hidden tooltip retained its window");
             } else if (stage === 6) {
                 hoverButton();
                 check(!tip.visible, "empty text retained tooltip");

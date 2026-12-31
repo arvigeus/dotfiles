@@ -15,7 +15,9 @@ ListView {
     onContentHeightChanged: paginationCheckRequested()
     onHeightChanged: paginationCheckRequested()
     Desktop.WheelScroll {
+        id: feedWheel
         view: root
+        smoothSteps: true
         wheelStep: 360
     }
     ScrollBar.vertical: MovieScrollBar {}
@@ -23,6 +25,7 @@ ListView {
         id: card
         required property string payload
         readonly property var post: JSON.parse(payload)
+        readonly property bool deferArtwork: !visible || feedWheel.fastScrolling || y + height <= root.contentY || y >= root.contentY + root.height
         width: root.width
         height: body.implicitHeight + 32
         Rectangle {
@@ -58,6 +61,7 @@ ListView {
                             id: avatar
                             objectName: "streamingPostAvatar:" + card.post.id
                             anchors.fill: parent
+                            deferLoad: card.deferArtwork
                             remoteSource: card.post.avatar || ""
                             sourceSize.width: 84
                             fillMode: Image.PreserveAspectCrop
@@ -107,7 +111,9 @@ ListView {
                     contentWidth: imageRow.implicitWidth
                     contentHeight: height
                     Desktop.WheelScroll {
+                        id: imageWheel
                         view: images
+                        smoothSteps: true
                         orientation: Qt.Horizontal
                         verticalToHorizontal: true
                     }
@@ -125,6 +131,7 @@ ListView {
                                 radius: 6
                                 CachedImage {
                                     anchors.fill: parent
+                                    deferLoad: card.deferArtwork || imageWheel.fastScrolling || parent.x + width <= images.contentX || parent.x >= images.contentX + images.width
                                     remoteSource: modelData
                                     sourceSize.width: 960
                                     fillMode: Image.PreserveAspectFit

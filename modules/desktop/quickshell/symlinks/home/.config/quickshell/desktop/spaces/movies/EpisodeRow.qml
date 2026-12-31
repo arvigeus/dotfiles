@@ -7,6 +7,7 @@ MovieButton {
 
     property var episode: ({})
     property var localFile: ({})
+    property bool bookmarked: false
     property bool findAvailable: true
 
     signal findRequested
@@ -37,7 +38,8 @@ MovieButton {
 
             MovieText {
                 Layout.fillWidth: true
-                text: root.text
+                text: root.text + (root.bookmarked ? "   ·   Last opened" : "")
+                color: root.bookmarked ? MovieStyle.accent : MovieStyle.text
                 wrapMode: Text.Wrap
                 font.weight: Font.DemiBold
             }

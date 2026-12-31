@@ -26,7 +26,16 @@ The path and **Move** action at the bottom are separate from metadata editing.
 Moves preserve the audio extension and do not download uncached songs.
 The notifications bell holds transfer progress and controls.
 
-**Browse** opens YouTube Music’s New releases. Press Enter to search across
+In **Browse**, choose **Podcasts**, **Live concerts** or **Audiobooks** for
+public recordings. Search concerts by artist, venue or song. Song matches
+depend on the uploader’s track list. Star a show or individual episode to
+keep it in that source’s favorites.
+
+Podcast episodes remember separate positions. Concerts and LibriVox books
+resume the last track or chapter and play in order. Books shares the same
+audiobook position. Shuffle and repeat preferences still apply to songs.
+
+**YouTube Music** opens New releases. Press Enter to search across
 categories or choose Songs, Albums, Artists or Playlists beside the search
 field. Clear the search to return to releases. Playlists show up to 100 tracks.
 A check mark shows songs already in My Library; a faint one means another album.
@@ -45,7 +54,7 @@ YouTube Music identifies one, **Video** appears beside the duration. It opens
 in an mpv window and replaces the audio queue. Some official videos may
 be missed when titles or artist credits differ.
 
-Browse requires the private YouTube Music package, uv and a JavaScript
+YouTube Music requires its private package, uv and a JavaScript
 runtime such as Deno. The first search may need to install dependencies.
 My Library uses the shared Nextcloud account, Music API key and rclone remote.
 Optional Apple Music metadata supplies charts, release dates and missing

@@ -28,6 +28,7 @@ Singleton {
     readonly property bool busy: (request !== null && !request.background) || queue.some(item => !item.background)
     // Test hook for the helper process.
     readonly property alias worker: worker
+    property alias idleTimeout: idle.interval
     function awakeFor(name: string): bool {
         return !!state.awake[name];
     }
@@ -55,7 +56,7 @@ Singleton {
             });
     }
     function start(): void {
-        if (!worker.running) {
+        if (!worker.running && worker.stdinEnabled) {
             ready = false;
             worker.running = true;
         }
@@ -77,6 +78,15 @@ Singleton {
         worker.write(JSON.stringify(request) + "\n");
     }
     Timer {
+        id: idle
+        interval: 30000
+        running: root.ready && !root.observing && !root.request && !root.queue.length && !Object.keys(root.state.awake).length
+        onTriggered: {
+            root.ready = false;
+            worker.stdinEnabled = false;
+        }
+    }
+    Timer {
         interval: 3000
         repeat: true
         running: root.observing && root.ready
@@ -92,6 +102,9 @@ Singleton {
                     const result = JSON.parse(line);
                     root.state = result.state;
                     root.loaded = true;
+                    // The initial snapshot already includes a fresh status read.
+                    if (!result.reply && !root.ready && root.queue[0]?.op === "status")
+                        root.queue = root.queue.slice(1);
                     root.ready = true;
                     if (result.reply)
                         root.request = null;
@@ -105,6 +118,12 @@ Singleton {
         stderr: StdioCollector {}
         onExited: {
             root.ready = false;
+            if (!stdinEnabled) {
+                stdinEnabled = true;
+                if (root.queue.length)
+                    Qt.callLater(root.start);
+                return;
+            }
             root.request = null;
             root.queue = [];
             root.state = Object.assign({}, root.state, {

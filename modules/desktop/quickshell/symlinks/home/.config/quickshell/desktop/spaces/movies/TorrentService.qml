@@ -9,6 +9,7 @@ Worker {
     startOnDemand: true
     timeout: 600000
     property bool monitorJobs: false
+    property var libraryService: null
     property bool foreground: true
     property string monitorKind: ""
     property var jobs: []
@@ -19,6 +20,7 @@ Worker {
     property int pendingDownloads: 0
     property int pendingChanges: 0
     readonly property bool activeWork: pendingDownloads > 0 || pendingChanges > 0 || jobs.some(job => job.active)
+    readonly property bool canReadLibrary: !!libraryService && !processReady && !pendingCount && !activeWork
     signal libraryChanged
 
     function change(op, args, callback) {
@@ -36,26 +38,38 @@ Worker {
         if (jobsLoading)
             return;
         jobsLoading = true;
-        request("jobs", monitorKind ? {
+        const args = monitorKind ? {
             kind: monitorKind
-        } : {}, (result, failure) => {
-            jobsLoading = false;
-            jobsError = failure || "";
-            if (failure)
-                return;
-            if (jobsLoaded) {
-                for (const job of result) {
-                    const before = jobs.find(item => item.id === job.id);
-                    if (before && before.status !== job.status && ["imported", "review"].includes(job.status))
-                        deliverNotification(job.title || "Download", job.status === "imported" ? "Download complete." : job.message || "Review downloaded files.");
-                }
+        } : {};
+        // A catalogue read can cover an idle queue. A user action may have
+        // started this worker in the meantime, so recheck before publishing.
+        if (canReadLibrary) {
+            libraryService.request("finished_downloads", args, (result, failure) => {
+                if (!failure && Array.isArray(result) && canReadLibrary)
+                    applyJobs(result, "");
+                else
+                    request("jobs", args, applyJobs);
+            });
+        } else
+            request("jobs", args, applyJobs);
+    }
+    function applyJobs(result, failure) {
+        jobsLoading = false;
+        jobsError = failure || "";
+        if (failure)
+            return;
+        if (jobsLoaded) {
+            for (const job of result) {
+                const before = jobs.find(item => item.id === job.id);
+                if (before && before.status !== job.status && ["imported", "review"].includes(job.status))
+                    deliverNotification(job.title || "Download", job.status === "imported" ? "Download complete." : job.message || "Review downloaded files.");
             }
-            jobsLoaded = true;
-            const previous = jobs.filter(job => job.status === "imported").map(job => job.id);
-            jobs = result;
-            if (jobs.some(job => job.status === "imported" && !previous.includes(job.id)))
-                libraryChanged();
-        });
+        }
+        jobsLoaded = true;
+        const previous = jobs.filter(job => job.status === "imported").map(job => job.id);
+        jobs = result;
+        if (jobs.some(job => job.status === "imported" && !previous.includes(job.id)))
+            libraryChanged();
     }
     Timer {
         objectName: "torrentJobPoll"

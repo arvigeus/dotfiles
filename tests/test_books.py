@@ -590,6 +590,10 @@ class BooksBackendTests(unittest.TestCase):
         self.assertTrue((outside / 'keep.epub').is_file())
 
     def test_provider_errors_are_concise_and_do_not_echo_response_body(self):
+        from spaces.movies import provider_http
+
+        self.enterContext(patch.object(provider_http, '_STATE', None))
+        self.enterContext(patch.object(provider_http, '_deadlines', {}))
         with patch.object(
             books.urllib.request,
             'urlopen',
@@ -603,8 +607,12 @@ class BooksBackendTests(unittest.TestCase):
         ):
             with self.assertRaises(books.BooksError) as raised:
                 self.backend.request('/search.json', {'q': 'private'})
+            with self.assertRaisesRegex(books.BooksError, 'asked clients to wait'):
+                self.backend.request('/search.json', {'q': 'another'})
+            self.assertEqual(books.urllib.request.urlopen.call_count, 1)
         self.assertEqual(
-            str(raised.exception), 'Open Library is busy. Wait a moment, then retry.'
+            str(raised.exception),
+            'openlibrary.org returned HTTP 429. Try again in 60 s.',
         )
         self.assertNotIn('private', str(raised.exception))
 

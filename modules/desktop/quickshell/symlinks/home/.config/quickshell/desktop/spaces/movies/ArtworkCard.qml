@@ -1,9 +1,41 @@
 import "../../ui"
 import QtQuick
-import QtQuick.Layouts
 
 MovieButton {
     id: root
+
+    // A recycled delegate must never crossfade from a different record.
+    property bool pooled: false
+    property bool deferArtwork: false
+
+    // A large cacheBuffer keeps delegates ready for reversals. Avoid queuing
+    // their cold downloads ahead of the cards that are actually on screen.
+    function inViewport() {
+        const view = GridView.view || ListView.view;
+        return !view || (x + width > view.contentX && x < view.contentX + view.width && y + height > view.contentY && y < view.contentY + view.height);
+    }
+
+    ListView.onPooled: pooled = true
+    ListView.onReused: reuse()
+    GridView.onPooled: pooled = true
+    GridView.onReused: reuse()
+    readonly property bool showArtwork: visible && !pooled
+
+    // A card passing through the viewport during a burst usually never
+    // needs an image. Leave its buffers untouched until the URL can be used.
+    property bool waitForArtwork: false
+    onImageSourceChanged: if (waitForArtwork && !pooled)
+        waitForArtwork = false
+    onDeferArtworkChanged: if (!deferArtwork)
+        waitForArtwork = false
+    function reuse() {
+        const key = String(imageSource);
+        waitForArtwork = deferArtwork && /^https?:\/\//i.test(key) && !cacheService.isWarm?.(key);
+        pooled = false;
+    }
+
+    onShowArtworkChanged: if (!showArtwork && !waitForArtwork)
+        artwork.item?.clear()
 
     property var cacheService: ImageCache
     property url imageSource: ""
@@ -45,36 +77,52 @@ MovieButton {
     }
 
     background: Rectangle {
+        visible: root.highlighted || root.hovered || root.activeFocus
         radius: MovieStyle.controlRadius
         color: root.highlighted || root.hovered ? MovieStyle.accentSurface : "transparent"
         border.width: root.highlighted || root.activeFocus ? 2 : 0
         border.color: MovieStyle.accent
     }
 
-    contentItem: ColumnLayout {
-        spacing: 8
+    // The image fills the space above fixed-height labels, except for video
+    // cards with a fixed aspect ratio. Recycling a title needs no layout pass.
+    contentItem: Item {
+        id: body
+
+        readonly property int spacing: 8
+        readonly property int labelHeight: spacing + titleLabel.height + (root.subtitle ? spacing + subtitleLabel.height : 0)
+        implicitWidth: Math.ceil(Math.max(titleLabel.implicitWidth, subtitleLabel.implicitWidth))
+        implicitHeight: labelHeight + (root.imageAspectRatio > 0 ? Math.ceil(frame.height) + spacing : 0)
 
         Rectangle {
+            id: frame
             objectName: root.objectName + "ImageFrame"
-            Layout.fillWidth: true
-            Layout.fillHeight: root.imageAspectRatio <= 0
-            Layout.preferredHeight: root.imageAspectRatio > 0 ? width / root.imageAspectRatio : -1
+            width: Math.round(body.width)
+            height: root.imageAspectRatio > 0 ? width / root.imageAspectRatio : Math.max(0, Math.round(body.height) - body.labelHeight)
             color: "#80141117"
             radius: MovieStyle.controlRadius
             clip: true
 
-            CrossfadeImage {
+            // A record without a cover only needs the fallback. Once built,
+            // keep the buffers with their delegate for subsequent reuse.
+            Loader {
                 id: artwork
 
-                cacheService: root.cacheService
                 anchors.fill: parent
-                source: root.imageSource
-                fillMode: root.imageFillMode
-                imageWidth: root.imageWidth
+                active: root.showArtwork && !root.waitForArtwork && !!root.imageSource.toString()
+                onLoaded: active = true
+
+                sourceComponent: CrossfadeImage {
+                    cacheService: root.cacheService
+                    deferLoad: root.deferArtwork || !root.showArtwork || !root.inViewport()
+                    source: root.showArtwork && !root.waitForArtwork ? root.imageSource : ""
+                    fillMode: root.imageFillMode
+                    imageWidth: root.imageWidth
+                }
             }
 
             Column {
-                visible: root.showFallback && !artwork.hasImage
+                visible: root.showFallback && !artwork.item?.hasImage
                 anchors.centerIn: parent
                 width: parent.width - 18
                 spacing: 10
@@ -141,8 +189,10 @@ MovieButton {
         }
 
         MovieText {
-            Layout.fillWidth: true
-            Layout.preferredHeight: root.titleHeight
+            id: titleLabel
+            y: Math.ceil(frame.height) + body.spacing
+            width: frame.width
+            height: root.titleHeight
             text: root.text
             font.family: MovieStyle.fontFamily
             font.pixelSize: root.titlePixelSize
@@ -154,20 +204,16 @@ MovieButton {
         }
 
         MovieText {
+            id: subtitleLabel
             visible: !!root.subtitle
-            Layout.fillWidth: true
-            Layout.preferredHeight: visible ? 18 : 0
+            y: titleLabel.y + titleLabel.height + body.spacing
+            width: frame.width
+            height: 18
             text: root.subtitle
             color: MovieStyle.muted
             font.family: MovieStyle.fontFamily
             font.pixelSize: root.subtitlePixelSize
             elide: Text.ElideRight
-        }
-
-        Item {
-            visible: root.imageAspectRatio > 0
-            Layout.fillHeight: true
-            Layout.preferredHeight: 0
         }
     }
 }

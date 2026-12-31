@@ -11,7 +11,8 @@ from itertools import product
 from typing import Any, TypedDict
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, quote
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from spaces.movies.provider_http import open_provider
 
 PAGE_SIZE = 100
 USER_AGENT = 'QuickshellDesktop/1.0 (Radio)'
@@ -106,7 +107,7 @@ def api_get(path, params=None):
             headers={'User-Agent': USER_AGENT, 'Accept': 'application/json'},
         )
         try:
-            with urlopen(request, timeout=8) as response:
+            with open_provider(request, timeout=8, error_type=RadioError) as response:
                 payload = response.read(8 * 1024 * 1024 + 1)
                 if len(payload) > 8 * 1024 * 1024:
                     raise RadioError('The station directory returned too much data.')
@@ -140,7 +141,9 @@ def station_record(raw):
         'codec': str(raw.get('codec') or '').strip(),
         'bitrate': safe_int(raw.get('bitrate')),
         'clickcount': safe_int(raw.get('clickcount')),
-        'source': 'nextcloud' if raw.get('source') == 'nextcloud' else '',
+        'source': raw.get('source')
+        if raw.get('source') in ('nextcloud', 'library')
+        else '',
     }
 
 
@@ -222,6 +225,23 @@ def genre_key(name):
     return GENRE_SYNONYMS.get(value, value)
 
 
+def unavailable_favorites(ids, items):
+    # A search page alone cannot establish that a favorite disappeared.
+    missing = set(ids) - {item['stationuuid'] for item in items}
+    pending = sorted(missing)
+    for start in range(0, len(pending), 80):
+        batch = pending[start : start + 80]
+        rows = api_get('/json/stations/byuuid', {'uuids': ','.join(batch)})
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not row.get('stationuuid') for row in rows
+        ):
+            raise RadioError('Invalid favorite station lookup.')
+        for row in rows:
+            if row.get('lastcheckok') not in (0, '0'):
+                missing.discard(row['stationuuid'])
+    return sorted(missing)
+
+
 def station_search(query, country, offset, tags):
     params = {
         'order': 'clickcount',
@@ -241,7 +261,13 @@ def station_search(query, country, offset, tags):
     rows = api_get('/json/stations/search', params)
     if not isinstance(rows, list):
         raise RadioError('The station directory returned an invalid station list.')
-    items = [station for row in rows if (station := station_record(row)) is not None]
+    items = [
+        station
+        for row in rows
+        if isinstance(row, dict)
+        and row.get('lastcheckok') not in (0, '0')
+        and (station := station_record(row)) is not None
+    ]
     return {
         'items': items,
         'nextOffset': offset + PAGE_SIZE if len(rows) == PAGE_SIZE else -1,

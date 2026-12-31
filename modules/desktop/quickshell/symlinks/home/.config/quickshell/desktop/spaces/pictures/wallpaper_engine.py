@@ -745,6 +745,8 @@ def visible_fullscreen(monitors, clients):
     for monitor in monitors:
         if monitor.get('disabled') or monitor.get('dpmsStatus') is False:
             continue
+        if clients is None:
+            clients = hypr_query('clients')
         special = monitor.get('specialWorkspace', {}).get('id', 0)
         workspace = special or monitor.get('activeWorkspace', {}).get('id')
         for client in clients:
@@ -1178,19 +1180,16 @@ class Runtime:
             raise
 
     def publish(self, status, **values):
-        atomic_write(
-            state_file(),
-            json.dumps(
-                dict(
-                    pid=os.getpid(),
-                    identity=process_identity(os.getpid()),
-                    selection=self.selection,
-                    status=status,
-                    **values,
-                )
-            )
-            + '\n',
+        state = dict(
+            pid=os.getpid(),
+            identity=process_identity(os.getpid()),
+            selection=self.selection,
+            status=status,
+            **values,
         )
+        # A health check need not replace and fsync unchanged state.
+        if read_state() != state:
+            atomic_write(state_file(), json.dumps(state) + '\n')
 
     def start(self):
         if self.closing.is_set():
@@ -1362,9 +1361,8 @@ class Runtime:
                 # Inside the TransientError scope: a slow compositor reply must
                 # recover here, not fail the request and kill the worker's tree.
                 request = dict(request)
-                for subject in ('monitors', 'clients'):
-                    if subject not in request:
-                        request[subject] = hypr_query(subject)
+                if 'monitors' not in request:
+                    request['monitors'] = hypr_query('monitors')
                 if setting.get('mode') == 'video':
                     return self.video.sync(self, request, setting)
                 self.video.stop()
@@ -1439,7 +1437,6 @@ class Runtime:
 
     def sync_engine(self, request, setting):
         monitors = request.get('monitors', [])
-        clients = request.get('clients', [])
         if not any(
             not monitor.get('disabled') and monitor.get('dpmsStatus') is not False
             for monitor in monitors
@@ -1456,7 +1453,7 @@ class Runtime:
                 self.pause_renderer(True, self.renderers(owned_processes(self.owner)))
             self.started_at = time.monotonic()
             self.publish('waiting')
-            return {'screens': []}
+            return {'screens': [], 'sleeping': True}
         if self.daemon is None:
             self.start()
             self.publish('starting')
@@ -1484,7 +1481,8 @@ class Runtime:
                 )
             return {'screens': []}
         identifier = str(setting.get('workshop_id', ''))
-        surfaces = portal_surfaces(hypr_query('layers'), visible_only=False)
+        layers = hypr_query('layers')
+        surfaces = portal_surfaces(layers, visible_only=False)
         screens = [
             monitor['name']
             for monitor in monitors
@@ -1507,7 +1505,7 @@ class Runtime:
             identifier,
             len([m for m in monitors if not m.get('disabled')]),
         )
-        fullscreen = visible_fullscreen(monitors, clients)
+        fullscreen = visible_fullscreen(monitors, request.get('clients'))
         if token != self.token:
             # Commands and daemon must share the inherited Steam/Proton
             # settings. The private temp directory is used for daemon IPC.
@@ -1541,10 +1539,12 @@ class Runtime:
             self.paused = False
             if preview:
                 publish_still(setting, preview)
+            # Applying a project may have changed surface visibility.
+            layers = hypr_query('layers')
         # A newly created portal is transparent until the renderer supplies
         # frames. Its existence alone must not hide the still-image fallback
         # or report that Apply succeeded.
-        visible = portal_surfaces(hypr_query('layers'))
+        visible = portal_surfaces(layers)
         screens = [screen for screen in screens if screen in visible]
         if not screens:
             if time.monotonic() - self.started_at > STARTUP_TIMEOUT:

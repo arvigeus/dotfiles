@@ -41,17 +41,24 @@ Item {
     property bool detailLoading: false
     property bool favorites: false
     property bool localMode: false
+    property var localBooks: null
+    onLocalModeChanged: if (!localMode)
+        localBooks = null
     property var localFiles: []
     property bool searchOpen: false
     readonly property bool browsing: !localMode && !favorites
     readonly property bool manga: sourceChoice.currentIndex === 2
-    readonly property bool archive: sourceChoice.currentIndex === 1
-    readonly property var searchFields: manga ? ["Title", "Characters", "Staff"] : ["All", "Title", "Author", "Subject", "ISBN"]
+    readonly property bool audioShelf: sourceChoice.currentIndex === 1
+    readonly property bool audioBook: ["audiobooks", "appleaudio"].includes(selected.source)
+    readonly property string shelf: audioShelf ? "audiobooks" : sourceChoice.currentIndex === 3 ? "comics" : sourceChoice.currentIndex === 4 ? "periodicals" : ""
+    readonly property bool serialized: ["anilist", "comics", "periodicals"].includes(selected.source) && !selected.profile
+    readonly property bool archive: (audioShelf || sourceChoice.currentIndex === 0) && !!filters.scans
+    readonly property var searchFields: manga ? ["Title", "Characters", "Staff"] : audioShelf && !archive ? ["All"] : shelf ? ["All", "Title", "Author", "Subject"] : ["All", "Title", "Author", "Subject", "ISBN"]
     property int fieldIndex: 0
     readonly property string fieldLabel: searchFields[fieldIndex] || searchFields[0]
     readonly property string searchBy: browsing && searchOpen && search.text.trim() && fieldIndex ? fieldLabel.toLowerCase() : ""
-    readonly property bool peopleSearch: ["characters", "staff"].includes(searchBy) || (searchBy === "author" && !archive)
-    readonly property var catalogueFilters: archive ? Object.assign({}, filters, {scans: true}) : filters
+    readonly property bool peopleSearch: ["characters", "staff"].includes(searchBy) || (searchBy === "author" && !archive && !shelf)
+    readonly property var catalogueFilters: shelf ? Object.assign({}, filters, {shelf: shelf}) : filters
     property var savedFilters: ({})
     property bool filtersOpen: false
     onSearchOpenChanged: if (!searchOpen)
@@ -74,6 +81,7 @@ Item {
         browse(false, false);
     }
     function syncFilterControls() {
+        archiveOnly.checked = !!filters.scans;
         subjectFilter.text = filters.subject || "";
         languageFilter.text = filters.language || "";
         minYear.text = filters.minYear || "";
@@ -109,11 +117,14 @@ Item {
     readonly property var searchLinks: links.filter(p => !p.needsIsbn)
     readonly property var bookLinks: selected.linkIsbn ? links : searchLinks
     function openLink(provider, book) {
+        const generation = selectionGeneration;
         service.request("link", {
             providerId: provider.id,
             title: book.title,
             isbn: book.linkIsbn || ""
         }, (result, failure) => {
+            if (!root.active || generation !== root.selectionGeneration)
+                return;
             if (failure)
                 root.error = failure;
             else
@@ -137,7 +148,7 @@ Item {
     property bool updatingCatalogue: false
     readonly property bool workSelected: !!selected.id && selected.source !== "provider" && /^OL\d+W$/.test(String(selected.id))
     readonly property bool findLoading: tab === "torrent" && (torrentFind.connectionLoading || torrentFind.searching || torrentFind.extraSearching || torrentFind.reviewLoading || torrentFind.moreLoading)
-    readonly property bool busy: loading || detailLoading || offersLoading || providerResolving || findOffersLoading || (tab === "author" && authorLoading) || (tab === "editions" && editionsLoading) || findLoading || localService.pendingDownloads > 0 || localService.pendingChanges > 0 || service.activeJobCount > 0 || scanPanel.scanning || scanPanel.matching || scanPanel.importing
+    readonly property bool busy: releases.busy || loading || detailLoading || offersLoading || providerResolving || findOffersLoading || (tab === "author" && authorLoading) || (tab === "editions" && editionsLoading) || findLoading || localService.pendingDownloads > 0 || localService.pendingChanges > 0 || service.activeJobCount > 0 || scanPanel.scanning || scanPanel.matching || scanPanel.importing
     readonly property string readingAction: selected.ebookAccess === "public" ? "Read on Open Library" : selected.ebookAccess === "borrowable" ? "Borrow on Open Library" : selected.ebookAccess === "printdisabled" ? "Preview on Open Library" : ""
 
     ListModel {
@@ -175,6 +186,7 @@ Item {
         id: localService
         spaceId: "books"
         monitorJobs: true
+        libraryService: service
         foreground: root.active
         monitorKind: "book"
         onLibraryChanged: root.refreshLocalLibrary()
@@ -313,11 +325,9 @@ Item {
             const next = books.slice();
             next[index] = book;
             books = next;
-            const row = Array.from({
-                length: catalogue.count
-            }, (_, i) => catalogue.get(i)).findIndex(item => item.key === book.id);
-            if (row >= 0)
-                catalogue.setProperty(row, "payload", JSON.stringify(book));
+            catalogue.setProperty(index, "payload", JSON.stringify(book));
+            if (localBooks)
+                localBooks = localBooks.map(item => item.id === book.id ? book : item);
         }
         if (sameBook(selected, book))
             selected = book;
@@ -328,6 +338,7 @@ Item {
         tab = "overview";
         ++selectionGeneration;
         ++detailGeneration;
+        listenButton.currentIndex = 0;
         resetOffers();
         resetFindOffers();
         detailDelay.stop();
@@ -347,13 +358,30 @@ Item {
         else if (selected.profile && (tab !== "author" || (selected.profile.source !== "anilist" && authorFilters !== catalogueFilters)))
             showAuthor(selected.profile);
     }
+    function showLocalBooks(items) {
+        searchDelay.stop();
+        localBooks = active ? items : null;
+        const query = search.text.trim().toLowerCase();
+        updateCatalogue(items.filter(book => !query || [book.title, ...(book.authors || []).map(author => author.name)].join(" ").toLowerCase().includes(query)), false);
+        chooseFirstIfNeeded();
+    }
+    function applySearch() {
+        searchDelay.stop();
+        if (localMode && localBooks)
+            showLocalBooks(localBooks);
+        else if (!localMode || !loading)
+            browse(false, false);
+    }
     function browse(append, force) {
+        if (!append)
+            searchDelay.stop();
         if (!active) {
             needsBrowse = true;
             return;
         }
         needsBrowse = false;
         if (localMode) {
+            localBooks = null;
             const generation = ++browseGeneration;
             loading = true;
             error = "";
@@ -368,9 +396,7 @@ Item {
                     error = failure;
                     return;
                 }
-                const query = search.text.trim().toLowerCase();
-                updateCatalogue(result.filter(book => !query || [book.title, ...(book.authors || []).map(author => author.name)].join(" ").toLowerCase().includes(query)), false);
-                chooseFirstIfNeeded();
+                showLocalBooks(result);
             });
             return;
         }
@@ -438,6 +464,7 @@ Item {
             return;
         }
         const generation = ++selectionGeneration;
+        listenButton.currentIndex = 0;
         ++detailGeneration;
         resetOffers();
         resetFindOffers();
@@ -527,7 +554,7 @@ Item {
         loadDetails(true);
     }
     function saveFavorite(value) {
-        if (!workSelected)
+        if (!workSelected && !serialized && !audioBook)
             return;
         const generation = selectionGeneration;
         const updated = Object.assign({}, selected, {
@@ -660,10 +687,12 @@ Item {
         favorites = false;
         tab = "overview";
         scanDialog.close();
-        if (manga)
+        if (manga || shelf)
             sourceChoice.currentIndex = 0;
         fieldIndex = 0;
-        applyFilters(Object.assign({}, savedFilters[sourceChoice.currentIndex] || {}, {subject: subject}));
+        applyFilters(Object.assign({}, savedFilters[sourceChoice.currentIndex] || {}, {
+            subject: subject
+        }));
     }
     function languageLabel(code) {
         const known = {
@@ -700,6 +729,48 @@ Item {
         };
         return known[code] || String(code).toUpperCase();
     }
+    function showReleases() {
+        releases.requested = true;
+        tab = "releases";
+    }
+    function listen(chapter) {
+        host.openModule("music", {
+            item: {source: "audiobooks", kind: "album", id: selected.id, title: selected.title, cover: selected.coverSmall},
+            play: true,
+            chapter: chapter || ""
+        });
+    }
+    readonly property var readingChoices: {
+        const choices = [];
+        if (workSelected && providerNames.length) {
+            if (!offersChecked)
+                choices.push({label: "Find online offers", action: "offers"});
+            else
+                onlineOffers.forEach((offer, index) => choices.push({label: offerLabel(offer), action: "offers", index: index}));
+        }
+        if (selected.scanId)
+            choices.push({label: "Read scan", url: "https://archive.org/details/" + encodeURIComponent(selected.scanId)});
+        if (workSelected)
+            choices.push({label: readingAction || "Open Library", url: "https://openlibrary.org/works/" + selected.id});
+        if (serialized)
+            choices.push({label: selected.source === "anilist" ? "Volumes & chapters" : "Issues & volumes", action: "releases"});
+        for (const link of bookLinks)
+            choices.push({label: link.name, link: link});
+        return choices;
+    }
+    function chooseReading(index) {
+        const choice = readingChoices[index];
+        if (!choice)
+            return;
+        if (choice.action === "offers")
+            readOnline(choice.index || 0);
+        else if (choice.action === "releases")
+            showReleases();
+        else if (choice.link)
+            openLink(choice.link, selected);
+        else
+            Browser.open(choice.url, "books", "", host);
+    }
     function resetOffers() {
         ++offersGeneration;
         onlineOffers = [];
@@ -708,6 +779,7 @@ Item {
         providerResolving = false;
         offerIndex = 0;
         offersError = "";
+        onlineButton.currentIndex = 0;
         onlineButton.popup.close();
     }
     function offerLabel(offer) {
@@ -735,6 +807,7 @@ Item {
                 return;
             }
             onlineOffers = result.items || [];
+            onlineButton.currentIndex = 0;
             offersChecked = true;
             offerIndex = 0;
             offersError = result.warning || (onlineOffers.length ? "" : "No matching online offers found.");
@@ -815,11 +888,7 @@ Item {
             activity.close();
             return true;
         }
-        if (onlineButton.popup.visible) {
-            onlineButton.popup.close();
-            return true;
-        }
-        for (const popup of [searchMenu, sourceChoice.popup, sortFilter.popup, genreFilter.popup]) {
+        for (const popup of [onlineButton.popup, listenButton.popup, searchMenu, sourceChoice.popup, sortFilter.popup, genreFilter.popup]) {
             if (popup.visible) {
                 popup.close();
                 return true;
@@ -829,6 +898,8 @@ Item {
             scanDialog.close();
             return true;
         }
+        if (tab === "releases" && releases.item?.clearFilter())
+            return true;
         if (torrentFind.dismissTransient())
             return true;
         if (filtersOpen) {
@@ -857,10 +928,12 @@ Item {
             if (detailDelay.running)
                 needsDetails = true;
             pagination.stop();
+            localBooks = null;
             searchDelay.stop();
             detailDelay.stop();
             activity.close();
             onlineButton.popup.close();
+            listenButton.popup.close();
             filtersOpen = false;
             searchMenu.close();
             sourceChoice.popup.close();
@@ -899,7 +972,13 @@ Item {
         }, (result, failure) => {
             localMode = !failure && !!result && result.length > 0;
             initialized = true;
-            browse(false, false);
+            if (localMode && active) {
+                loading = false;
+                needsBrowse = false;
+                showLocalBooks(result);
+            } else {
+                browse(false, false);
+            }
         });
     }
     onGridModeChanged: {
@@ -914,8 +993,8 @@ Item {
     }
     Timer {
         id: searchDelay
-        interval: 350
-        onTriggered: root.browse(false, false)
+        interval: root.localMode ? 80 : 350
+        onTriggered: root.applySearch()
     }
 
     RowLayout {
@@ -1005,12 +1084,25 @@ Item {
                     id: sourceChoice
                     objectName: "bookSource"
                     width: 184
-                    model: ["Books", "Internet Archive", "Manga"]
+                    model: ["Books", "Audiobooks", "Manga", "Comics", "Periodicals"]
                     Accessible.name: "Catalogue"
                     onActivated: index => root.changeSource(index)
                 }
+                MovieButton {
+                    id: archiveOnly
+                    objectName: "bookArchiveOnly"
+                    visible: root.audioShelf || sourceChoice.currentIndex === 0
+                    text: "Internet Archive only"
+                    checkable: true
+                    iconName: checked ? "check" : ""
+                    onClicked: {
+                        root.fieldIndex = 0;
+                        root.applyFilters(Object.assign({}, root.audioShelf && !checked ? {} : root.filters, {scans: checked}));
+                    }
+                }
                 MovieChoice {
                     id: sortFilter
+                    visible: !root.audioShelf || root.archive
                     width: 138
                     readonly property var keys: root.manga ? ["", "popular", "rating", "newest", "oldest"] : ["", "trending", "newest", "oldest"]
                     model: root.manga ? ["Automatic", "Popularity", "Highest rated", "Newest first", "Oldest first"] : ["Automatic", "Trending", "Newest first", "Oldest first"]
@@ -1027,7 +1119,7 @@ Item {
                 MovieInput {
                     id: subjectFilter
                     objectName: "bookSubjectFilter"
-                    visible: !root.manga
+                    visible: !root.manga && (!root.audioShelf || root.archive)
                     width: 170
                     placeholderText: "Subject"
                     Accessible.name: "Filter by subject"
@@ -1035,7 +1127,7 @@ Item {
                 MovieInput {
                     id: languageFilter
                     objectName: "bookLanguage"
-                    visible: !root.manga
+                    visible: !root.manga && (!root.audioShelf || root.archive)
                     width: 105
                     placeholderText: "Language · eng"
                     maximumLength: 3
@@ -1043,28 +1135,39 @@ Item {
                 }
                 MovieInput {
                     id: minYear
+                    visible: !root.audioShelf || root.archive
                     width: 84
                     placeholderText: "From year"
-                    validator: IntValidator { bottom: 1000; top: 2200 }
+                    validator: IntValidator {
+                        bottom: 1000
+                        top: 2200
+                    }
                     Accessible.name: "First published from year"
                 }
                 MovieInput {
                     id: maxYear
+                    visible: !root.audioShelf || root.archive
                     width: 84
                     placeholderText: "To year"
-                    validator: IntValidator { bottom: 1000; top: 2200 }
+                    validator: IntValidator {
+                        bottom: 1000
+                        top: 2200
+                    }
                     Accessible.name: "First published through year"
                 }
                 MovieButton {
                     objectName: "resetBookFilters"
+                    visible: !root.audioShelf || root.archive
                     text: "Reset"
                     onClicked: root.applyFilters({})
                 }
                 MovieButton {
                     objectName: "applyBookFilters"
+                    visible: !root.audioShelf || root.archive
                     text: "Apply"
                     primary: true
                     onClicked: root.applyFilters({
+                        scans: root.archive || undefined,
                         sort: sortFilter.keys[sortFilter.currentIndex],
                         genre: root.manga && genreFilter.currentIndex ? genreFilter.currentText : "",
                         subject: root.manga ? "" : subjectFilter.text.trim(),
@@ -1081,13 +1184,10 @@ Item {
             objectName: "bookSearch"
             visible: root.searchOpen
             Layout.preferredWidth: Math.min(320, root.width * 0.30)
-            placeholderText: !root.browsing ? "Search titles and authors…" : root.fieldIndex ? "Search by " + root.fieldLabel.toLowerCase() + "…" : root.manga ? "Search manga…" : root.archive ? "Search Internet Archive…" : "Search books, authors, ISBNs…"
+            placeholderText: !root.browsing ? "Search titles and authors…" : root.fieldIndex ? "Search by " + root.fieldLabel.toLowerCase() + "…" : root.manga ? "Search manga…" : root.shelf ? "Search " + root.shelf + "…" : root.archive ? "Search Internet Archive…" : "Search books, authors, ISBNs…"
             Accessible.name: placeholderText
             onTextChanged: searchDelay.restart()
-            onAccepted: {
-                searchDelay.stop();
-                root.browse(false, false);
-            }
+            onAccepted: root.applySearch()
         }
         MovieButton {
             id: searchMode
@@ -1110,12 +1210,23 @@ Item {
                     model: {
                         const rows = [];
                         if (root.browsing) {
-                            rows.push({label: "Search by"});
-                            root.searchFields.forEach((label, field) => rows.push({label, field}));
+                            rows.push({
+                                label: "Search by"
+                            });
+                            root.searchFields.forEach((label, field) => rows.push({
+                                    label,
+                                    field
+                                }));
                         }
                         if (root.searchLinks.length) {
-                            rows.push({label: "Search on another site", divider: root.browsing});
-                            root.searchLinks.forEach(link => rows.push({label: link.name, link}));
+                            rows.push({
+                                label: "Search on another site",
+                                divider: root.browsing
+                            });
+                            root.searchLinks.forEach(link => rows.push({
+                                    label: link.name,
+                                    link
+                                }));
                         }
                         return rows;
                     }
@@ -1157,7 +1268,9 @@ Item {
                         }
                         onTriggered: {
                             if (modelData.link) {
-                                root.openLink(modelData.link, {title: search.text.trim()});
+                                root.openLink(modelData.link, {
+                                    title: search.text.trim()
+                                });
                                 return;
                             }
                             root.fieldIndex = modelData.field;
@@ -1187,7 +1300,7 @@ Item {
                 active: root.active
                 spinnerName: "booksLoadingIndicator"
                 jobs: service.jobs.concat(localService.jobs)
-                tasks: [task(root.loading, "browse", "Loading books…"), task(root.detailLoading, "details", "Loading book details…"), task(root.offersLoading || root.findOffersLoading, "offers", "Finding book offers…"), task(root.providerResolving, "provider", "Opening book provider…"), task(root.tab === "author" && root.authorLoading, "author", "Loading author…"), task(root.tab === "editions" && root.editionsLoading, "editions", "Loading editions…"), task(root.findLoading, "find", "Searching downloads…"), task(localService.pendingDownloads > 0, "download", "Downloading book…"), task(localService.pendingChanges > 0, "library", "Updating local library…"), task(service.startingJobs > 0, "queue", "Queuing download…"), task(scanPanel.scanning || scanPanel.matching || scanPanel.importing, "scan", "Scanning local books…")]
+                tasks: [task(root.loading, "browse", "Loading books…"), task(releases.busy, "releases", "Loading releases…"), task(root.detailLoading, "details", "Loading book details…"), task(root.offersLoading || root.findOffersLoading, "offers", "Finding book offers…"), task(root.providerResolving, "provider", "Opening book provider…"), task(root.tab === "author" && root.authorLoading, "author", "Loading author…"), task(root.tab === "editions" && root.editionsLoading, "editions", "Loading editions…"), task(root.findLoading, "find", "Searching downloads…"), task(localService.pendingDownloads > 0, "download", "Downloading book…"), task(localService.pendingChanges > 0, "library", "Updating local library…"), task(service.startingJobs > 0, "queue", "Queuing download…"), task(scanPanel.scanning || scanPanel.matching || scanPanel.importing, "scan", "Scanning local books…")]
             }
         }
         MovieIconButton {
@@ -1207,13 +1320,13 @@ Item {
             }
         }
         MovieIconButton {
+            id: filterButton
             toolbar: true
             objectName: "filtersButton"
             Layout.minimumWidth: 42
             Layout.maximumWidth: 42
             iconName: "sliders-horizontal"
             text: "Book filters"
-            id: filterButton
             visible: root.browsing && !(root.manga && root.peopleSearch)
             highlighted: root.filtersOpen || MovieStyle.filtersActive(root.filters, {})
             onClicked: root.filtersOpen = !root.filtersOpen
@@ -1288,6 +1401,7 @@ Item {
             Layout.fillHeight: true
             GridView {
                 id: grid
+                reuseItems: true
                 objectName: "catalogueGrid"
                 visible: root.gridMode
                 x: 0
@@ -1302,6 +1416,7 @@ Item {
                 keyNavigationEnabled: true
                 keyNavigationWraps: false
                 delegate: BookCard {
+                    deferArtwork: gridWheel.fastScrolling
                     cacheService: bookArt
                     required property string payload
                     readonly property var modelData: JSON.parse(payload)
@@ -1323,8 +1438,10 @@ Item {
                 Keys.onEnterPressed: if (currentItem)
                     root.selectBook(currentItem.book)
                 WheelScroll {
+                    id: gridWheel
                     objectName: "gridWheel"
                     view: grid
+                    smoothSteps: root.active
                     wheelStep: Math.max(360, grid.cellHeight * 1.25)
                 }
                 onContentYChanged: pagination.restart()
@@ -1397,49 +1514,43 @@ Item {
                         SplitButton {
                             id: onlineButton
                             objectName: "readOnlineButton"
-                            visible: root.workSelected && root.providerNames.length > 0
+                            visible: root.workSelected || root.serialized
                             text: "Read online"
                             iconName: "book-open"
                             showLoading: false
                             busy: root.offersLoading || root.providerResolving
-                            enabled: !busy && (!root.offersChecked || root.onlineOffers.length > 0)
-                            options: root.onlineOffers.map(root.offerLabel)
-                            currentIndex: root.offerIndex
-                            onTriggered: index => {
-                                root.offerIndex = index;
-                                root.readOnline(index);
-                            }
+                            enabled: !busy && options.length > 0
+                            options: root.readingChoices.map(choice => choice.label)
+                            onTriggered: index => root.chooseReading(index)
                         }
                         SplitButton {
-                            visible: root.workSelected && root.bookLinks.length > 0
-                            text: "Web links"
-                            iconName: "book-open"
-                            options: root.bookLinks.map(p => p.name)
-                            onTriggered: index => root.openLink(root.bookLinks[index], root.selected)
+                            id: listenButton
+                            objectName: "listenButton"
+                            visible: root.audioBook
+                            text: root.selected.source === "appleaudio" ? "Apple Books" : "Listen"
+                            iconName: "headphones"
+                            options: [text].concat(root.searchLinks.map(link => link.name))
+                            onTriggered: index => {
+                                if (index > 0)
+                                    root.openLink(root.searchLinks[index - 1], root.selected);
+                                else if (root.selected.source === "appleaudio")
+                                    Browser.open(root.selected.storeUrl, "books", "", root.host);
+                                else
+                                    root.listen("");
+                            }
                         }
-                        MovieButton {
-                            visible: root.workSelected && !!root.selected.scanId
-                            text: "Read scan"
-                            onClicked: Browser.open("https://archive.org/details/" + encodeURIComponent(root.selected.scanId), "books", "", root.host)
-                        }
-                        MovieButton {
+                        MovieIconButton {
+                            objectName: "aniListLink"
                             visible: root.selected.source === "anilist"
-                            text: "AniList"
+                            iconName: "globe"
+                            text: "Open on AniList"
                             onClicked: Browser.open("https://anilist.co/manga/" + root.selected.id.split(":")[1], "books", "", root.host)
-                        }
-                        MovieButton {
-                            objectName: "openLibraryButton"
-                            visible: root.workSelected
-                            iconName: "book-open"
-                            text: root.readingAction || "Open Library"
-                            Accessible.name: text
-                            onClicked: Browser.open("https://openlibrary.org/works/" + root.selected.id, "books", "", root.host)
                         }
                         MovieIconButton {
                             objectName: "favoriteButton"
                             favoriteControl: true
                             favorite: !!root.personal.favorite
-                            visible: root.workSelected
+                            visible: root.workSelected || root.serialized || root.audioBook
                             onClicked: root.saveFavorite(!root.personal.favorite)
                         }
                         MovieIconButton {
@@ -1456,6 +1567,13 @@ Item {
                             text: "Overview"
                             highlighted: root.tab === "overview"
                             onClicked: root.tab = "overview"
+                        }
+                        MovieTab {
+                            objectName: "releasesTab"
+                            visible: root.serialized || root.selected.source === "audiobooks"
+                            text: root.selected.source === "audiobooks" ? "Chapters" : root.selected.source === "anilist" ? "Volumes & chapters" : "Issues & volumes"
+                            highlighted: root.tab === "releases"
+                            onClicked: root.showReleases()
                         }
                         MovieTab {
                             objectName: "editionsTab"
@@ -1497,6 +1615,28 @@ Item {
                     color: MovieStyle.muted
                     wrapMode: Text.Wrap
                     maximumLineCount: 2
+                }
+                Loader {
+                    id: releases
+                    property bool requested: false
+                    readonly property bool busy: !!item?.busy
+                    active: requested
+                    visible: root.tab === "releases"
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    sourceComponent: ReleaseList {
+                        worker: service
+                        book: root.selected
+                        active: root.active && root.tab === "releases" && (root.serialized || root.selected.source === "audiobooks")
+                        onListenRequested: chapter => root.listen(chapter)
+                        onOpenRequested: url => Browser.open(url, "books", "", root.host)
+                        onSearchRequested: query => {
+                            if (root.searchLinks.length)
+                                root.openLink(root.searchLinks[0], {title: query});
+                            else
+                                Browser.open("https://archive.org/search?query=" + encodeURIComponent(query), "books", "", root.host);
+                        }
+                    }
                 }
                 ScrollArea {
                     id: overview
@@ -1773,6 +1913,7 @@ Item {
                 }
                 GridView {
                     id: authorGrid
+                    reuseItems: true
                     objectName: "authorWorksGrid"
                     Keys.onReturnPressed: if (currentItem)
                         root.selectBook(currentItem.book)
@@ -1788,6 +1929,7 @@ Item {
                     keyNavigationEnabled: true
                     keyNavigationWraps: false
                     delegate: BookCard {
+                        deferArtwork: authorGridWheel.fastScrolling
                         cacheService: bookArt
                         required property string payload
                         readonly property var modelData: JSON.parse(payload)
@@ -1799,7 +1941,9 @@ Item {
                         onClicked: root.selectBook(modelData)
                     }
                     WheelScroll {
+                        id: authorGridWheel
                         view: authorGrid
+                        smoothSteps: root.active
                         wheelStep: Math.max(360, authorGrid.cellHeight * 1.25)
                     }
                     ScrollBar.vertical: MovieScrollBar {}
@@ -1813,6 +1957,7 @@ Item {
             }
             ListView {
                 id: rail
+                reuseItems: true
                 objectName: "catalogueRail"
                 visible: !root.gridMode && (root.tab !== "author" || !!root.selected.profile)
                 anchors.bottom: parent.bottom
@@ -1826,6 +1971,7 @@ Item {
                 keyNavigationEnabled: true
                 keyNavigationWraps: false
                 delegate: BookCard {
+                    deferArtwork: railWheel.fastScrolling
                     cacheService: bookArt
                     required property string payload
                     readonly property var modelData: JSON.parse(payload)
@@ -1848,7 +1994,9 @@ Item {
                     root.selectBook(currentItem.book)
                 onContentXChanged: pagination.restart()
                 WheelScroll {
+                    id: railWheel
                     view: rail
+                    smoothSteps: root.active
                     orientation: Qt.Horizontal
                     verticalToHorizontal: true
                     wheelStep: 360
@@ -1861,7 +2009,7 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
                 visible: !root.books.length
-                text: root.loading || root.error ? "" : root.localMode ? "No local books yet." : root.favorites ? "No saved favorites yet." : root.peopleSearch ? "No matching profiles." : root.archive ? "No public scans match. Try a different search or switch to Books." : root.manga ? "No manga match this search." : "No books match this search."
+                text: root.loading || root.error ? "" : root.localMode ? "No local books yet." : root.favorites ? "No saved favorites yet." : root.peopleSearch ? "No matching profiles." : root.archive ? "No public scans match. Try a different search or switch to Books." : root.shelf ? "No " + root.shelf + " match this search." : root.manga ? "No manga match this search." : "No books match this search."
                 color: MovieStyle.muted
             }
         }

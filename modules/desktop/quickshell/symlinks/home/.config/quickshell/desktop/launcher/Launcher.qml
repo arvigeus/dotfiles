@@ -27,6 +27,10 @@ InteractionWindow {
     readonly property var candidates: Search.catalogue(DesktopEntries.applications.values)
     readonly property var spaceQuery: SpaceQuery.parse(searchQuery)
     readonly property bool spaceMode: spaceQuery !== null
+    property int suggestionIndex: 0
+    readonly property var suggestions: spaceMode && !spaceQuery.error && (!spaceQuery.kind || !spaceQuery.hasCriteria) ? spaceQuery.suggestions : []
+    readonly property var suggestion: suggestions[suggestionIndex]
+    onSearchQueryChanged: suggestionIndex = 0
     readonly property var matches: spaceMode ? spaceSearch.items : Search.matches(candidates, searchQuery, favoriteIds)
 
     SpaceSearch {
@@ -95,8 +99,20 @@ InteractionWindow {
         onPressed: root.toggle()
     }
 
+    function completeCategory(command: var): void {
+        // Preserve the original spelling and quotes of any criteria.
+        search.text = "/" + command.name + " " + spaceQuery.tail;
+        search.cursorPosition = search.length;
+        search.submit();
+        search.forceActiveFocus();
+    }
+
     function moveSelection(delta: int): void {
         applyQuery();
+        if (suggestions.length) {
+            suggestionIndex = (suggestionIndex + delta + suggestions.length) % suggestions.length;
+            return;
+        }
         if (!matches.length)
             return;
         select(Math.max(0, Math.min(matches.length - 1, results.currentIndex + delta)));
@@ -234,7 +250,7 @@ InteractionWindow {
                     placeholderText: qsTr("Search applications, or / for Spaces…")
                     leftPadding: Theme.spacingMedium
                     rightPadding: Theme.controlHeight + 4
-                    debounceInterval: 32
+                    debounceInterval: 16
                     background: Rectangle {
                         radius: Theme.controlRadius
                         color: Theme.background
@@ -244,7 +260,10 @@ InteractionWindow {
                     onTextChanged: root.errorMessage = ""
                     onAccepted: {
                         root.applyQuery();
-                        root.activate(results.currentIndex);
+                        if (root.suggestion)
+                            root.completeCategory(root.suggestion);
+                        else
+                            root.activate(results.currentIndex);
                     }
                     Keys.onUpPressed: root.moveSelection(-1)
                     Keys.onDownPressed: root.moveSelection(1)
@@ -261,10 +280,8 @@ InteractionWindow {
                             event.accepted = true;
                         } else if (event.key === Qt.Key_Tab) {
                             root.applyQuery();
-                            const command = root.spaceQuery;
-                            if (command && !command.hasCriteria && !command.error && command.suggestions.length) {
-                                search.text = "/" + command.suggestions[0].name + " ";
-                                search.submit();
+                            if (root.suggestion) {
+                                root.completeCategory(root.suggestion);
                                 event.accepted = true;
                             }
                         }
@@ -275,33 +292,33 @@ InteractionWindow {
             Flow {
                 Layout.fillWidth: true
                 Layout.preferredHeight: visible ? implicitHeight : 0
-                visible: root.spaceMode && !root.spaceQuery.hasCriteria && !root.spaceQuery.error
+                visible: root.suggestions.length > 0
                 spacing: Theme.spacingSmall
                 Repeater {
-                    model: root.spaceMode ? root.spaceQuery.suggestions : []
+                    model: root.suggestions
                     ShellButton {
                         required property var modelData
+                        required property int index
+                        objectName: "category-" + modelData.name
                         text: "/" + modelData.name
-                        onClicked: {
-                            search.text = "/" + modelData.name + " ";
-                            search.submit();
-                            search.forceActiveFocus();
-                        }
+                        checked: index === root.suggestionIndex
+                        Accessible.description: modelData.label
+                        onClicked: root.completeCategory(modelData)
                     }
                 }
             }
 
             ShellText {
                 Layout.fillWidth: true
-                visible: root.spaceMode && !!root.spaceQuery.example && !root.spaceQuery.hasCriteria && !root.spaceQuery.error
-                text: root.spaceQuery?.example || ""
+                visible: !!root.suggestion
+                text: root.suggestion ? SpaceQuery.examples[root.suggestion.name] : ""
                 font.pixelSize: Theme.smallFontSize
                 color: Theme.muted
                 wrapMode: Text.WordWrap
             }
 
             RowLayout {
-                visible: root.spaceMode && root.spaceQuery.hasCriteria && !root.spaceQuery.error
+                visible: root.spaceMode && !!root.spaceQuery.kind && root.spaceQuery.hasCriteria && !root.spaceQuery.error
                 Layout.fillWidth: true
                 BusySpinner {
                     Layout.preferredWidth: 14
@@ -420,8 +437,16 @@ InteractionWindow {
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                     color: Theme.muted
-                    visible: !root.matches.length
-                    text: root.spaceMode ? (!root.spaceQuery.kind ? qsTr("Choose a search above. Type / to see all categories.") : !root.spaceQuery.hasCriteria ? qsTr("Type a search or add filters after /%1.").arg(root.spaceQuery.kind) : spaceSearch.busy ? qsTr("Searching…") : qsTr("No matching Space results.")) : search.text.trim() ? qsTr("No matching applications.") : qsTr("No applications available.")
+                    visible: !root.matches.length && !root.spaceQuery?.error
+                    text: {
+                        if (!root.spaceMode)
+                            return search.text.trim() ? qsTr("No matching applications.") : qsTr("No applications available.");
+                        if (root.suggestion)
+                            return root.spaceQuery.kind ? qsTr("Type a search or add filters after /%1.").arg(root.spaceQuery.kind) : qsTr("↑↓ to choose · Tab or Enter to complete");
+                        if (!root.spaceQuery.kind)
+                            return qsTr("Unknown category. Type / to see all categories.");
+                        return spaceSearch.busy ? qsTr("Searching…") : qsTr("No matching Space results.");
+                    }
                 }
             }
 

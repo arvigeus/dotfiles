@@ -16,6 +16,12 @@ Escape priority, fullscreen geometry, focus and explicit close use the same host
 contract as Movies. Related anime can navigate between the two retained instances.
 There is no independent Series lifecycle manager.
 
+Series stores a single season/episode pair in the canonical personal record.
+A successful episode resolution for the current selection saves it at handoff,
+before hiding the Space. Season browsing, failed requests and series-page links
+leave it alone. Explicit episode links take precedence over the saved season.
+Continue requires the local file or an episode-capable online provider.
+
 Series retains discovery/search/filters, anime, favorites, related titles,
 cast/filmography, trailers, provider links, local scanning/playback, subtitles,
 season/episode torrent search and import monitoring. Episodes use the Movies

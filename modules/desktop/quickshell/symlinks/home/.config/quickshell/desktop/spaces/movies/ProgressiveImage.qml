@@ -50,6 +50,8 @@ Item {
         cacheService: root.cacheService
         source: root.visible ? root.source : ""
         ownerKey: root.ownerKey
+        // Blend opaque backdrops over a solid previous frame in either buffer order.
+        fadeInOnTop: root.retainPreviousFor > 0
         staleAfter: root.retainPreviousFor
         resetOnSourceChange: root.retainPreviousFor === 0
         imageWidth: root.imageWidth

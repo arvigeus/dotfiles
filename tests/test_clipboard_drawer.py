@@ -351,8 +351,17 @@ ShellRoot {
   }else if(stage===6){
    if(closedAfter<0){check(!ClipboardService.error,ClipboardService.error);return;}
    check(closedAfter<2500,"copy took "+closedAfter+" ms");
-   ClipboardService.clear();next();
+   ClipboardService.idleTimeout=100;next();
   }else if(stage===7){
+   if(ClipboardService.started)return;
+   check(!ClipboardService.error&&!ClipboardService.entries.length&&!ClipboardService.query,"idle history retained");
+   check(!Object.keys(ClipboardService.thumbnails).length,"idle history kept previews");
+   lists=0;drawer.active=true;next();
+  }else if(stage===8){
+   if(!settled()||!ClipboardService.started||wait<5)return;
+   check(lists===1&&ClipboardService.entries.map(entry=>entry.id).join()==="9","cold reopen lost search");
+   drawer.active=false;ClipboardService.clear();next();
+  }else if(stage===9){
    if(!settled()||ClipboardService.entries.length)return;
    check(!Object.keys(ClipboardService.thumbnails).length,"cleared history kept previews");
    console.log("DISPLAY_PASS");Qt.quit();

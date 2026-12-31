@@ -5,6 +5,10 @@ trailers, seasons and episodes. It shares Movies’ cinematic appearance and
 supports provider playback, local episodes, subtitles and qBittorrent imports.
 My Library filters use saved title metadata.
 
+**Continue** reopens the last episode launched for that series, including anime.
+Use **Episodes** to choose another or the reset arrow to clear the bookmark.
+Playback time stays with the player.
+
 Configure `~/.config/quickshell/desktop/spaces/video/providers.json` (mode 0600)
 for TMDB discovery, optional OMDb search, playback and subtitles.
 Movies and Series share this file. Give a playback provider `movie_url`,

@@ -18,6 +18,11 @@ def setup(root, data=None):
     def fetch(name):
         time.sleep(.1)
         return fixture_data[name]
+    global availability, schedule
+    availability = lambda cache: {'Fixture0.us@HD': time.time() + 300}
+    def schedule(cache, channel, feed):
+        assert channel == 'Fixture0.us' and feed == 'HD'
+        return [dict(start=time.time()-300, stop=time.time()+300, title='News', subtitle='', description='Today')]
     backend = TelevisionBackend(fetch=fetch)
 """.replace('PLAYER', repr(str(player))).replace(
         'FIXTURE', repr(datasets() if data is None else data)
@@ -65,7 +70,19 @@ ShellRoot {
    check(Math.abs(first.mapToItem(page,0,0).x-second.mapToItem(page,0,0).x)<1,"missing website shifts stream selector");
    check(!find(host.contentItem,"televisionDiscover")&&!find(host.contentItem,"televisionFavorites"),"browse tabs still visible");
    Theme.setMode("light");input.wait(30);check(list.currentItem.children.length>0,"light theme broke channel list");
-   page.browse(true);root.step++;return;
+   const calendar=find(page,"televisionSchedule:0"),blank=find(page,"televisionSchedule:1");
+   if(!calendar.visible)return;
+   check(!blank.visible&&blank.parent.width===calendar.parent.width,"unavailable schedule did not reserve its slot");
+   click(calendar);root.step=20;return;
+  }
+  if(root.step===20){
+   const popup=Array.from(page.data).find(item=>item.objectName==="televisionGuide");
+   const guide=find(popup.contentItem,"televisionProgrammes");
+   check(popup.visible&&(!popup.status||popup.status==="Loading schedule…"),"schedule failed "+popup.status);
+   if(!guide?.currentItem)return;
+   check(guide.currentItem.current&&guide.currentItem.modelData.title==="News","guide missing current show");
+   host.escapeHandler();check(host.opened,"schedule Escape hid Television");
+   page.browse(true);root.step=2;return;
   }
   if(root.step===2){
    check(page.channels.length===110&&page.nextOffset<0,"paging failed");

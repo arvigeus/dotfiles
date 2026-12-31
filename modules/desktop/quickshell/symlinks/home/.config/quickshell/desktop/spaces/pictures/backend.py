@@ -649,7 +649,9 @@ def item_search_text(item):
 def browse_favorites(args):
     query = str(args.get('query', '')).strip().casefold()
     items = load_favorites()
-    if query:
+    if args.get('keysOnly'):
+        items = [dict(id=item['id'], provider=item['provider']) for item in items]
+    elif query:
         items = [item for item in items if query in item_search_text(item).casefold()]
     return {'items': items, 'next': 0, 'total': len(items)}
 
@@ -1227,7 +1229,11 @@ def worker():
                 'openWorkshop',
                 'savePreferences',
             ),
-            scope=lambda r: (r['op'], bool(r.get('favorites'))),
+            scope=lambda r: (
+                r['op'],
+                bool(r.get('favorites')),
+                bool(r.get('keysOnly')),
+            ),
         )
     finally:
         command_providers.runner.close()

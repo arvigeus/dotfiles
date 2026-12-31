@@ -9,7 +9,8 @@ InteractionWindow {
     id: root
     objectName: "spaceHost"
     readonly property var currentEntry: SpaceState.entries.find(entry => entry.id === SpaceState.currentId)
-    readonly property var currentPage: instanceFor(SpaceState.currentId)?.item ?? null
+    readonly property var currentInstance: instanceFor(SpaceState.currentId)
+    readonly property var currentPage: currentInstance?.item ?? null
     property var pendingCatalogueFocus: null
     property var navigateDesktop: direction => Hyprland.dispatch('function() hl.dispatch(hl.dsp.layout("focus ' + (direction < 0 ? 'l' : 'r') + '")) hl.dispatch(hl.dsp.layout("center")) hl.dispatch(hl.dsp.event("desktop-layout-changed")) end')
     initialFocus: currentPage?.initialFocus ?? hideButton
@@ -215,30 +216,30 @@ InteractionWindow {
                         };
                         item.active = Qt.binding(() => instance.visible);
                         instance.deliverPending();
-                        root.focusInitial();
+                        if (instance.visible)
+                            root.focusInitial();
                     }
-                    // The Spaces' red loading ring, without depending on a Space.
-                    BusySpinner {
-                        anchors.centerIn: parent
-                        width: 28
-                        height: 28
-                        foreground: "#e50914"
-                        track: "#49313e"
-                        visible: instance.status === Loader.Loading
-                        running: visible && root.opened
-                    }
-                    ColumnLayout {
-                        anchors.centerIn: parent
-                        visible: instance.status === Loader.Error
-                        ShellText {
-                            text: qsTr("%1 could not be opened.").arg(instance.modelData.name)
-                        }
-                        ShellButton {
-                            objectName: "closeFailedSpace:" + instance.modelData.id
-                            text: qsTr("Close %1").arg(instance.modelData.name)
-                            onClicked: SpaceState.close(instance.modelData.id)
-                        }
-                    }
+                }
+            }
+            BusySpinner {
+                anchors.centerIn: parent
+                width: 28
+                height: 28
+                foreground: "#e50914"
+                track: "#49313e"
+                visible: root.opened && root.currentInstance?.status === Loader.Loading
+                running: visible
+            }
+            ColumnLayout {
+                anchors.centerIn: parent
+                visible: root.currentInstance?.status === Loader.Error
+                ShellText {
+                    text: qsTr("%1 could not be opened.").arg(root.currentEntry?.name ?? "")
+                }
+                ShellButton {
+                    objectName: "closeFailedSpace:" + SpaceState.currentId
+                    text: qsTr("Close %1").arg(root.currentEntry?.name ?? "")
+                    onClicked: SpaceState.close(SpaceState.currentId)
                 }
             }
         }

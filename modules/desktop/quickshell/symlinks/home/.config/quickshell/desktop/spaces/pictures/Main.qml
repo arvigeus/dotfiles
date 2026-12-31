@@ -247,7 +247,8 @@ Item {
 
     function focusCatalogue() {
         const view = gridMode ? grid : rail;
-        const index = wallpapers.findIndex(item => wallpaperKey(item) === wallpaperKey(selected));
+        const key = wallpaperKey(selected);
+        const index = wallpapers.findIndex(item => wallpaperKey(item) === key);
         if (index >= 0) {
             view.currentIndex = index;
             if (gridMode)
@@ -266,11 +267,14 @@ Item {
     function wallpaperKey(item) {
         return item && item.id ? String(item.provider || "wallhaven") + ":" + String(item.id) : "";
     }
+    property bool updatingCatalogue: false
     function updateCatalogue(items, append) {
+        updatingCatalogue = true;
         wallpapers = Catalogue.update(catalogue, wallpapers, items, append, wallpaperKey);
+        updatingCatalogue = false;
     }
 
-    function selectWallpaper(item) {
+    function selectWallpaper(item, position) {
         if (!item || !item.id)
             return;
         selected = item;
@@ -279,7 +283,8 @@ Item {
         engineSetupMessage = "";
         engineReady = false;
         installationGeneration++;
-        const index = wallpapers.findIndex(value => wallpaperKey(value) === wallpaperKey(item));
+        const key = wallpaperKey(item);
+        const index = position ?? wallpapers.findIndex(value => wallpaperKey(value) === key);
         if (index >= 0) {
             if (gridMode) {
                 grid.currentIndex = index;
@@ -291,7 +296,8 @@ Item {
                     rail.positionViewAtIndex(index, ListView.Contain);
             }
         }
-        Qt.callLater(root.refreshEngineInstallation);
+        if (engineSelected)
+            Qt.callLater(root.refreshEngineInstallation);
     }
 
     function browse(append) {
@@ -303,8 +309,10 @@ Item {
             return;
         }
         needsBrowse = false;
-        if (append && (loading || !page || favoritesView))
+        if (append && (loading || searchDelay.running || !page || favoritesView))
             return;
+        if (!append)
+            searchDelay.stop();
         const generation = ++browseGeneration;
         const requestedPage = append ? page : 1;
         loading = true;
@@ -328,7 +336,9 @@ Item {
             page = favoritesView ? 0 : (result.next || 0);
             if (!append) {
                 if (wallpapers.length) {
-                    selectWallpaper(wallpapers.find(item => wallpaperKey(item) === wallpaperKey(selected)) || wallpapers[0]);
+                    const key = wallpaperKey(selected);
+                    const index = Math.max(0, wallpapers.findIndex(item => wallpaperKey(item) === key));
+                    selectWallpaper(wallpapers[index], index);
                 } else {
                     selected = ({});
                     actionMessage = "";
@@ -472,8 +482,14 @@ Item {
             engineReady = !failure && !!result && !!result.ready;
             if (!failure && result && result.wallpaper && result.wallpaper.installed !== selected.installed) {
                 const updated = result.wallpaper;
-                updateCatalogue(wallpapers.map(item => wallpaperKey(item) === key ? updated : item), false);
-                selectWallpaper(updated);
+                const index = wallpapers.findIndex(item => wallpaperKey(item) === key);
+                if (index >= 0) {
+                    const next = wallpapers.slice();
+                    next[index] = updated;
+                    wallpapers = next;
+                    catalogue.setProperty(index, "payload", JSON.stringify(updated));
+                }
+                selected = updated;
                 engineSetupMessage = result.message || "";
                 engineReady = !!result.ready;
             }
@@ -499,13 +515,19 @@ Item {
     }
 
     function loadFavoriteIds() {
+        const generation = favoriteGeneration;
         service.request("browse", {
             favorites: true,
+            keysOnly: true,
             query: "",
             page: 1
         }, (result, failure) => {
             if (failure) {
                 error = failure;
+                return;
+            }
+            if (generation !== favoriteGeneration) {
+                loadFavoriteIds();
                 return;
             }
             favoriteIds = new Set((result.items || []).map(item => wallpaperKey(item)));
@@ -517,8 +539,8 @@ Item {
             activity.close();
             return true;
         }
-        if (gallery.visible) {
-            gallery.close();
+        if (root.gallery?.visible) {
+            gallery?.close();
             return true;
         }
         if (providerChoice.popup.visible) {
@@ -560,8 +582,10 @@ Item {
         if (!active) {
             activity.close();
             pagination.stop();
+            if (searchDelay.running)
+                needsBrowse = true;
             searchDelay.stop();
-            gallery.close();
+            gallery?.close();
             providerChoice.popup.close();
             for (let i = 0; i < filterControls.count; i++) {
                 const control = filterControls.itemAt(i)?.item;
@@ -578,6 +602,7 @@ Item {
         }
     }
     Component.onCompleted: {
+        loadFavoriteIds();
         service.request("preferences", {}, (result, failure) => {
             if (result) {
                 gridMode = !!result.grid;
@@ -586,7 +611,6 @@ Item {
                 providerFilters = Object.assign({}, providerFilters, result.filters || {});
             }
             preferencesReady = true;
-            loadFavoriteIds();
             loadProviders(true);
             initialized = true;
         });
@@ -608,7 +632,7 @@ Item {
 
     Timer {
         id: searchDelay
-        interval: 350
+        interval: root.favoritesView ? 130 : 350
         onTriggered: root.browse(false)
     }
     Timer {
@@ -631,10 +655,18 @@ Item {
         }
     }
 
-    ImageGallery {
-        id: gallery
-        parent: root
-        cacheService: picturesCache
+    function showGallery(items, index, title) {
+        galleryLoader.active = true;
+        galleryLoader.item.show(items, index, title);
+    }
+    readonly property var gallery: galleryLoader.item
+    Loader {
+        id: galleryLoader
+        active: false
+        sourceComponent: ImageGallery {
+            parent: root
+            cacheService: picturesCache
+        }
     }
 
     MovieBackdrop {
@@ -735,7 +767,8 @@ Item {
                     model: root.providerDescriptor(root.providerId)?.filters || []
                     Loader {
                         required property var modelData
-                        visible: root.filterVisible(modelData)
+                        active: root.filtersOpen && !root.favoritesView
+                        visible: active && root.filterVisible(modelData)
                         sourceComponent: modelData.type === "tags" ? tagsFilter : choiceFilter
                         onLoaded: item.definition = modelData
                     }
@@ -788,7 +821,7 @@ Item {
             Layout.preferredHeight: 28
             ActivityIndicator {
                 anchors.fill: parent
-                active: root.active && !gallery.visible
+                active: root.active && !root.gallery?.visible
                 tasks: [task(root.loading, "browse", "Loading wallpapers…"), task(root.randomLoading, "random", "Finding a random wallpaper…"), task(root.settingWallpaper, "wallpaper", root.actionMessage || "Setting wallpaper…"), task(root.openingWorkshop, "workshop", "Opening Workshop…"), task(root.favoriteSaving, "favorites", "Saving favorites…"), task(root.searchingTagSuggestions, "tags", "Finding tags…"), task(wallpaperPreview.loading || backdrop.loading, "artwork", "Loading wallpaper preview…")]
             }
         }
@@ -885,6 +918,7 @@ Item {
             Layout.fillHeight: true
             GridView {
                 id: grid
+                reuseItems: true
                 objectName: "wallpaperGrid"
                 visible: root.gridMode
                 width: parent.width * 0.51
@@ -897,6 +931,7 @@ Item {
                 keyNavigationEnabled: true
                 keyNavigationWraps: false
                 delegate: WallpaperTile {
+                    deferArtwork: gridWheel.fastScrolling
                     cacheService: picturesCache
                     width: grid.cellWidth - 8
                     height: grid.cellHeight - 8
@@ -905,15 +940,15 @@ Item {
                     onClicked: {
                         grid.forceActiveFocus();
                         grid.currentIndex = index;
-                        root.selectWallpaper(wallpaper);
+                        root.selectWallpaper(wallpaper, index);
                     }
                 }
-                onCurrentIndexChanged: if (activeFocus && currentIndex >= 0 && currentIndex < root.wallpapers.length)
-                    root.selectWallpaper(root.wallpapers[currentIndex])
+                onCurrentIndexChanged: if (!root.updatingCatalogue && activeFocus && currentIndex >= 0 && currentIndex < root.wallpapers.length)
+                    root.selectWallpaper(root.wallpapers[currentIndex], currentIndex)
                 Keys.onReturnPressed: if (currentItem)
-                    root.selectWallpaper(currentItem.wallpaper)
+                    root.selectWallpaper(currentItem.wallpaper, currentIndex)
                 Keys.onEnterPressed: if (currentItem)
-                    root.selectWallpaper(currentItem.wallpaper)
+                    root.selectWallpaper(currentItem.wallpaper, currentIndex)
                 onContentYChanged: if (root.active)
                     pagination.restart()
                 onContentHeightChanged: if (root.active)
@@ -921,7 +956,9 @@ Item {
                 onHeightChanged: if (root.active)
                     pagination.restart()
                 WheelScroll {
+                    id: gridWheel
                     view: grid
+                    smoothSteps: root.active
                     wheelStep: Math.max(360, grid.cellHeight * 1.25)
                 }
                 ScrollBar.vertical: MovieScrollBar {}
@@ -969,7 +1006,7 @@ Item {
                         iconName: "image"
                         text: qsTr("View full image")
                         enabled: !!root.selected.path
-                        onClicked: gallery.show([
+                        onClicked: root.showGallery([
                             {
                                 url: root.selected.path
                             }
@@ -1070,7 +1107,7 @@ Item {
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: gallery.show([
+                                onClicked: root.showGallery([
                                     {
                                         url: root.selected.path
                                     }
@@ -1082,6 +1119,7 @@ Item {
             }
             ListView {
                 id: rail
+                reuseItems: true
                 objectName: "wallpaperRail"
                 visible: !root.gridMode
                 anchors.bottom: parent.bottom
@@ -1095,6 +1133,7 @@ Item {
                 keyNavigationEnabled: true
                 keyNavigationWraps: false
                 delegate: WallpaperTile {
+                    deferArtwork: railWheel.fastScrolling
                     cacheService: picturesCache
                     width: Math.max(180, Math.min(360, (rail.height - 70) * 1.78))
                     height: rail.height
@@ -1103,19 +1142,21 @@ Item {
                     onClicked: {
                         rail.forceActiveFocus();
                         rail.currentIndex = index;
-                        root.selectWallpaper(wallpaper);
+                        root.selectWallpaper(wallpaper, index);
                     }
                 }
-                onCurrentIndexChanged: if (activeFocus && currentIndex >= 0 && currentIndex < root.wallpapers.length)
-                    root.selectWallpaper(root.wallpapers[currentIndex])
+                onCurrentIndexChanged: if (!root.updatingCatalogue && activeFocus && currentIndex >= 0 && currentIndex < root.wallpapers.length)
+                    root.selectWallpaper(root.wallpapers[currentIndex], currentIndex)
                 Keys.onReturnPressed: if (currentItem)
-                    root.selectWallpaper(currentItem.wallpaper)
+                    root.selectWallpaper(currentItem.wallpaper, currentIndex)
                 Keys.onEnterPressed: if (currentItem)
-                    root.selectWallpaper(currentItem.wallpaper)
+                    root.selectWallpaper(currentItem.wallpaper, currentIndex)
                 onContentXChanged: if (root.active)
                     pagination.restart()
                 WheelScroll {
+                    id: railWheel
                     view: rail
+                    smoothSteps: root.active
                     orientation: Qt.Horizontal
                     verticalToHorizontal: true
                     wheelStep: 360

@@ -14,10 +14,17 @@ DrawerPage {
         }
     }
     onActiveChanged: {
-        if (active)
+        if (active) {
+            ClipboardService.owner = root;
             searchField.submit();
-        else
+        } else if (ClipboardService.owner === root) {
+            ClipboardService.owner = null;
             ClipboardService.cancelPreviews();
+        }
+    }
+    Component.onDestruction: if (ClipboardService.owner === root) {
+        ClipboardService.owner = null;
+        ClipboardService.cancelPreviews();
     }
 
     headerActions: RowLayout {

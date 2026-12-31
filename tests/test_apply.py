@@ -69,6 +69,33 @@ class HomeTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(list(outside.iterdir()), [])
 
+    def test_invalid_staging_tree_is_never_treated_as_an_empty_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home, stage = root / 'home', root / 'stage'
+            home.mkdir()
+            stage.mkdir()
+            (stage / 'config').write_text('managed')
+            self.publish(stage, home)
+            manifest = home / '.local/state/dotfiles/state.json'
+            original = manifest.read_bytes()
+            stage.rename(root / 'original')
+            empty = root / 'empty'
+            empty.mkdir()
+            linked = root / 'linked'
+            linked.symlink_to(empty)
+            special = root / 'special'
+            special.mkdir()
+            os.mkfifo(special / 'config')
+            for invalid in (stage, linked, special, root / 'original/config'):
+                with self.subTest(staging=invalid):
+                    result = self.publish(invalid, home, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual((home / 'config').read_text(), 'managed')
+                    self.assertEqual(manifest.read_bytes(), original)
+            self.publish(empty, home)
+            self.assertFalse((home / 'config').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

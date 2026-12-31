@@ -11,6 +11,9 @@ MouseArea {
     property bool verticalToHorizontal: false
     // Shared default in logical pixels. A horizontal strip can use its column width.
     property real wheelStep: 120
+    property bool smoothSteps: false
+    readonly property bool stepping: motion.running
+    readonly property bool fastScrolling: view.flicking || (motion.running && motion.burst)
     // Scroll keyboard and programmatic focus inside the view into sight. Pointer
     // focus never scrolls, so a click cannot move its target away.
     property bool revealFocus: false
@@ -81,26 +84,91 @@ MouseArea {
             scrollTo(Math.min(start, end - size));
     }
 
-    // Returns whether the view moved; positions clamp to the scrollable range.
-    function scrollTo(position: real): bool {
-        if (!view.interactive)
-            return false;
+    function position(): real {
+        return orientation === Qt.Horizontal ? view.contentX : view.contentY;
+    }
+
+    function bounded(value: real): real {
         const horizontal = orientation === Qt.Horizontal;
         const origin = horizontal ? view.originX : view.originY;
         const minimum = origin - (horizontal ? view.leftMargin : view.topMargin);
         const maximum = Math.max(minimum, origin + (horizontal ? view.contentWidth - view.width + view.rightMargin : view.contentHeight - view.height + view.bottomMargin));
-        const current = horizontal ? view.contentX : view.contentY;
-        const next = Math.max(minimum, Math.min(maximum, position));
+        return Math.max(minimum, Math.min(maximum, value));
+    }
+
+    function scrollTo(value: real): bool {
+        motion.stop();
+        return moveTo(value);
+    }
+
+    function moveTo(value: real): bool {
+        if (!view.interactive)
+            return false;
+        const next = bounded(value);
         // Edge-spring note (Qt 6.12): ListView snaps programmatic overscroll back
         // immediately; revisit its fixup/Immediate behavior when trying rebound.
-        if (next === current)
+        if (next === position())
             return false;
 
         view.cancelFlick();
-        if (horizontal)
+        if (orientation === Qt.Horizontal)
             view.contentX = next;
         else
             view.contentY = next;
+        return true;
+    }
+
+    // Move immediately, then ease only discrete catalogue steps. Never fight
+    // a scrollbar, native flick, model reset or keyboard-driven reposition.
+    FrameAnimation {
+        id: motion
+
+        property bool burst
+        property real startedAt
+        property real startPosition
+        property real lastPosition
+        property real destination
+
+        onTriggered: {
+            if (!root.smoothSteps || !root.visible || !root.view.interactive || root.view.moving || root.position() !== lastPosition) {
+                stop();
+                return;
+            }
+            const remaining = Math.max(0, 1 - (elapsedTime - startedAt) / 0.1);
+            const next = root.bounded(destination + (startPosition - destination) * remaining * remaining);
+            if (root.orientation === Qt.Horizontal)
+                root.view.contentX = next;
+            else
+                root.view.contentY = next;
+            lastPosition = next;
+            if (!remaining || next === destination)
+                stop();
+        }
+    }
+
+    function step(distance: real): bool {
+        const current = position();
+        // Accumulate notches in one direction. On reversal discard the tail.
+        const continuing = motion.running && current === motion.lastPosition && (current - motion.destination) * distance > 0;
+        const target = bounded((continuing ? motion.destination : current) - distance);
+        if (target === current) {
+            motion.stop();
+            return false;
+        }
+        // Retarget the next frame instead of laying out a grid or rail twice.
+        // Vertical lists keep the immediate step on each notch.
+        motion.burst = continuing;
+        const start = current + (target - current) * 0.16;
+        if (continuing && (orientation === Qt.Horizontal || view instanceof GridView)) {
+            motion.startPosition = start;
+        } else {
+            moveTo(start);
+            motion.lastPosition = motion.startPosition = position();
+        }
+        motion.destination = target;
+        if (!motion.running)
+            motion.start();
+        motion.startedAt = motion.elapsedTime;
         return true;
     }
 
@@ -123,9 +191,8 @@ MouseArea {
             return;
         }
 
-        const current = horizontal ? view.contentX : view.contentY;
         const distance = gesture ? amount : amount / 120 * wheelStep;
         // An exhausted inner view lets its parent scroll.
-        event.accepted = scrollTo(current - distance);
+        event.accepted = smoothSteps && !gesture && amount % 120 === 0 ? step(distance) : scrollTo(position() - distance);
     }
 }

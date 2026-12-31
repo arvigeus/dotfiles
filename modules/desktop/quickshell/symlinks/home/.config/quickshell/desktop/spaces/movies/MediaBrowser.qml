@@ -44,6 +44,10 @@ FocusScope {
     property var providerSeasons: []
     // The chosen season; the season picker follows it rather than owning it.
     property string season: ""
+    readonly property var bookmark: kind === "tv" ? personal.bookmark : null
+    readonly property bool canContinue: !!bookmark && (localFiles.length && watchIndex === 0
+        ? localFiles.some(file => Number(file.season) === bookmark.season && Number(file.episode) === bookmark.number)
+        : !!episodeProviders[providerIndex])
     property string linkedSeason: ""
     property var episodes: []
     property var providerEpisodes: []
@@ -63,6 +67,8 @@ FocusScope {
     property bool playLoading: false
     property bool favorites: false
     property bool localMode: false
+    property var localTitles: null
+    property bool searchPending: false
     readonly property bool scanOpen: scanDialog.opened
     property alias localScan: scanPanel
     property alias scanPopup: scanDialog
@@ -447,8 +453,23 @@ FocusScope {
         return values;
     }
 
+    function applySearch() {
+        searchDelay.stop();
+        searchPending = false;
+        if (!localMode || !localTitles) {
+            // An outstanding library read applies the latest text on completion.
+            if (!localMode || !loading)
+                browse(false);
+            return;
+        }
+        linkedTitleId = "";
+        showLocalTitles(localTitles);
+    }
+
     function showLocalTitles(items) {
-        posterAttempts = new Set();
+        searchDelay.stop();
+        searchPending = false;
+        localTitles = active ? items : null;
         updateCatalogue(filteredLocalTitles(items), false);
         if (titles.length) {
             if (!keepLinkedSelection() && !titles.some(t => sameTitle(t, selected)))
@@ -460,6 +481,28 @@ FocusScope {
             pagination.restart();
     }
 
+    // A search can hide a poster while its request is in flight. Patch the
+    // full snapshot first, then notify only affected rows in the current view.
+    function updateLocalArtwork(transform) {
+        const changes = new Map();
+        for (const item of localTitles ?? titles) {
+            const updated = transform(item);
+            if (updated !== item)
+                changes.set(item.id, updated);
+        }
+        if (!changes.size)
+            return;
+        if (localTitles)
+            localTitles = localTitles.map(item => changes.get(item.id) ?? item);
+        titles = titles.map((item, index) => {
+            const updated = changes.get(item.id);
+            if (!updated)
+                return item;
+            catalogue.setProperty(index, "payload", JSON.stringify(updated));
+            return updated;
+        });
+    }
+
     // Inspect only instantiated posters intersecting the active viewport.
     // One bounded batch at a time, even across searches and view changes.
     function loadLocalPosters() {
@@ -468,7 +511,7 @@ FocusScope {
         const view = catalogueFocus;
         const batch = [];
         for (const tile of view.contentItem.children) {
-            if (!(tile instanceof Poster) || !tile.visible || tile.x + tile.width <= view.contentX || tile.x >= view.contentX + view.width || tile.y + tile.height <= view.contentY || tile.y >= view.contentY + view.height)
+            if (!(tile instanceof Poster) || tile.pooled || !tile.visible || tile.x + tile.width <= view.contentX || tile.x >= view.contentX + view.width || tile.y + tile.height <= view.contentY || tile.y >= view.contentY + view.height)
                 continue;
             const title = tile.title;
             if (!title.id || title.poster || posterAttempts.has(title.id) || sameTitle(title, selected))
@@ -488,9 +531,9 @@ FocusScope {
             fetchingPosters = false;
             if (generation === browseGeneration && localMode && !failure && posters?.length) {
                 const byId = new Map(posters.map(item => [item.id, item.poster]));
-                updateCatalogue(titles.map(item => !item.poster && byId.has(item.id) ? Object.assign({}, item, {
+                updateLocalArtwork(item => !item.poster && byId.has(item.id) ? Object.assign({}, item, {
                         poster: byId.get(item.id)
-                    }) : item), false);
+                    }) : item);
             }
             if (active && localMode)
                 pagination.restart();
@@ -498,10 +541,16 @@ FocusScope {
     }
 
     function browse(append, keepSelection, refresh) {
-        if (!append && !keepSelection)
-            linkedTitleId = "";
+        if (!append) {
+            searchDelay.stop();
+            searchPending = false;
+            if (!keepSelection)
+                linkedTitleId = "";
+        }
 
         if (localMode) {
+            localTitles = null;
+            posterAttempts = new Set();
             const generation = ++browseGeneration;
             loading = true;
             error = "";
@@ -785,8 +834,13 @@ FocusScope {
                 return;
 
             personalLoading = false;
-            if (!failure)
+            if (!failure) {
                 personal = result;
+                if (!refresh && bookmark && !linkedSeason && tab !== "episodes") {
+                    linkedSeason = String(bookmark.season);
+                    updateSeasons();
+                }
+            }
         });
         if (!animeMode) {
             service.fetch("local_files", {
@@ -875,12 +929,15 @@ FocusScope {
 
         selected = Object.assign({}, selected, patch);
         if (localMode && selected.id && selected.poster)
-            updateCatalogue(titles.map(item => {
-                return sameTitle(item, selected) ? Object.assign({}, item, {
-                    "poster": selected.poster,
-                    "backdrop": selected.backdrop || item.backdrop
-                }) : item;
-            }), false);
+            updateLocalArtwork(item => {
+                const backdrop = selected.backdrop || item.backdrop;
+                if (!sameTitle(item, selected) || (item.poster === selected.poster && item.backdrop === backdrop))
+                    return item;
+                return Object.assign({}, item, {
+                    poster: selected.poster,
+                    backdrop
+                });
+            });
     }
 
     function save(values) {
@@ -901,7 +958,7 @@ FocusScope {
 
     function play(episode, online) {
         // Choose an episode first unless the chosen online provider has no episode URLs.
-        if (!episode && kind === "tv" && !animeMode && (online ? episodeProviders[providerIndex] : localFiles.length)) {
+        if (!episode && kind === "tv" && (online ? episodeProviders[providerIndex] : localFiles.length)) {
             tab = "episodes";
             if (!episodes.length && !episodeLoading)
                 loadEpisodes(false);
@@ -924,10 +981,14 @@ FocusScope {
             playLoading = false;
             if (failure)
                 detailError = failure;
-            else if (result.type === "direct")
-                External.launch(result.command, root.host);
-            else
-                openUrl(result.url);
+            else {
+                if (episode && kind === "tv")
+                    save({bookmark: {season: Number(episode.season), number: Number(episode.number)}});
+                if (result.type === "direct")
+                    External.launch(result.command, root.host);
+                else
+                    openUrl(result.url);
+            }
         });
     }
 
@@ -959,6 +1020,13 @@ FocusScope {
                 providerEpisodes = (append ? providerEpisodes : []).concat(result.items);
                 updateEpisodes();
                 episodeNext = result.next || "";
+                if (bookmark && Number(season) === bookmark.season) {
+                    const index = episodes.findIndex(item => Number(item.number) === bookmark.number);
+                    if (index >= 0 && (!append || index >= episodes.length - result.items.length)) {
+                        episodeView.currentIndex = index;
+                        episodeView.positionViewAtIndex(index, ListView.Center);
+                    }
+                }
             }
         });
     }
@@ -1091,6 +1159,8 @@ FocusScope {
             loadEpisodes(false);
     }
     onLocalModeChanged: {
+        if (!localMode)
+            localTitles = null;
         const previousSeason = season;
         updateSeasons();
         if (tab === "episodes" && season === previousSeason)
@@ -1107,6 +1177,8 @@ FocusScope {
             scanDialog.close();
             selectionDelay.stop();
             pagination.stop();
+            localTitles = null;
+            searchPending = searchDelay.running;
             searchDelay.stop();
         } else {
             releaseToday = Qt.formatDate(new Date(), "yyyy-MM-dd");
@@ -1118,7 +1190,7 @@ FocusScope {
             if (selected.id && hydratedSelection !== selectionGeneration)
                 selectionDelay.restart();
 
-            if (search.text)
+            if (searchPending)
                 searchDelay.restart();
 
             pagination.restart();
@@ -1209,6 +1281,7 @@ FocusScope {
         spaceId: root.spaceId
         objectName: "torrentService"
         monitorJobs: true
+        libraryService: service
         foreground: root.active
         monitorKind: root.kind
         onFailed: message => {
@@ -1329,8 +1402,8 @@ FocusScope {
     Timer {
         id: searchDelay
 
-        interval: 350
-        onTriggered: root.browse(false)
+        interval: root.localMode ? 80 : 350
+        onTriggered: root.applySearch()
     }
 
     RowLayout {
@@ -1527,7 +1600,7 @@ FocusScope {
                             "rating": rating.text,
                             "votes": root.editingAnime ? "" : votes.text
                         };
-                        root.browse(false);
+                        root.applySearch();
                     }
                 }
 
@@ -1544,7 +1617,7 @@ FocusScope {
                         rating.clear();
                         votes.clear();
                         root.filters = ({});
-                        root.browse(false);
+                        root.applySearch();
                     }
                 }
             }
@@ -1574,10 +1647,7 @@ FocusScope {
             objectName: "mediaSearch"
             placeholderText: searchMode.visible && searchMode.currentIndex > 0 ? "Search " + searchMode.currentText.toLowerCase() + "…" : root.animeMode ? "Search anime…" : root.kind === "tv" ? "Search TV series…" : "Search movies…"
             onTextChanged: searchDelay.restart()
-            onAccepted: {
-                searchDelay.stop();
-                root.browse(false);
-            }
+            onAccepted: root.applySearch()
         }
 
         Item {
@@ -1697,6 +1767,7 @@ FocusScope {
 
             GridView {
                 id: grid
+                reuseItems: true
 
                 cacheBuffer: height * 1.5
                 objectName: "catalogueGrid"
@@ -1731,12 +1802,15 @@ FocusScope {
                     pagination.restart()
 
                 WheelScroll {
+                    id: gridWheel
                     objectName: "gridWheel"
                     view: grid
+                    smoothSteps: root.active
                     wheelStep: Math.max(360, grid.cellHeight * 1.25)
                 }
 
                 delegate: Poster {
+                    deferArtwork: gridWheel.fastScrolling
                     required property string payload
                     readonly property var modelData: JSON.parse(payload)
                     required property int index
@@ -1839,12 +1913,12 @@ FocusScope {
                         showLoading: false
                         busy: root.playLoading
                         enabled: !root.playLoading && (root.localFiles.length > 0 || root.providers.length > 0)
-                        text: root.localFiles.length && root.watchIndex === 0 ? "Watch locally" : "Watch online"
+                        text: root.canContinue ? "Continue S" + String(root.bookmark.season).padStart(2, "0") + "E" + String(root.bookmark.number).padStart(2, "0") : root.localFiles.length && root.watchIndex === 0 ? "Watch locally" : "Watch online"
                         options: (root.localFiles.length ? ["Local"] : []).concat(root.providers)
                         currentIndex: root.watchIndex
                         onTriggered: index => {
                             root.watchIndex = index;
-                            root.play(null, !(root.localFiles.length && index === 0));
+                            root.play(root.canContinue ? root.bookmark : null, !(root.localFiles.length && index === 0));
                         }
                     }
 
@@ -1860,6 +1934,13 @@ FocusScope {
                             if (root.trailers[index])
                                 root.openUrl(root.trailers[index].url);
                         }
+                    }
+
+                    MovieIconButton {
+                        visible: !!root.bookmark
+                        iconName: "rotate-ccw"
+                        text: "Clear episode bookmark"
+                        onClicked: root.save({bookmark: null})
                     }
 
                     MovieIconButton {
@@ -2205,6 +2286,7 @@ FocusScope {
 
                 GridView {
                     id: filmography
+                    reuseItems: true
                     function activate(t) {
                         if (t.malId)
                             root.openRelated(t);
@@ -2243,7 +2325,9 @@ FocusScope {
                     }) : []
 
                     WheelScroll {
+                        id: filmographyWheel
                         view: filmography
+                        smoothSteps: root.active
                         wheelStep: Math.max(360, filmography.cellHeight * 1.25)
                     }
 
@@ -2304,6 +2388,7 @@ FocusScope {
                     }
 
                     delegate: Poster {
+                        deferArtwork: filmographyWheel.fastScrolling
                         required property var modelData
 
                         width: filmography.cellWidth - 8
@@ -2383,6 +2468,7 @@ FocusScope {
 
                             width: episodeView.width
                             episode: JSON.parse(payload)
+                            bookmarked: !!root.bookmark && Number(episode.season) === root.bookmark.season && Number(episode.number) === root.bookmark.number
                             findAvailable: !root.localMode || !localFile.path
                             localFile: root.localFiles.find(file => {
                                 return Number(file.season) === Number(episode.season) && Number(file.episode) === Number(episode.number);
@@ -2428,6 +2514,7 @@ FocusScope {
 
             ListView {
                 id: rail
+                reuseItems: true
 
                 cacheBuffer: width * 2
                 objectName: "catalogueRail"
@@ -2461,13 +2548,16 @@ FocusScope {
                     pagination.restart()
 
                 WheelScroll {
+                    id: railWheel
                     view: rail
+                    smoothSteps: root.active
                     orientation: Qt.Horizontal
                     verticalToHorizontal: true
                     wheelStep: 360
                 }
 
                 delegate: Poster {
+                    deferArtwork: railWheel.fastScrolling
                     required property string payload
                     readonly property var modelData: JSON.parse(payload)
                     required property int index

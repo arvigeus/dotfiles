@@ -687,9 +687,6 @@ class CatalogueIndex:
             selection = ' FROM records r' + joins + ' WHERE ' + where
             # A batch may commit while searching. Keep the count and page on one snapshot.
             db.execute('BEGIN')
-            total = db.execute(
-                'SELECT count(*)' + selection, [*join_params, *params]
-            ).fetchone()[0]
             values = db.execute(
                 'SELECT r.payload'
                 + selection
@@ -698,6 +695,14 @@ class CatalogueIndex:
                 + ' LIMIT ? OFFSET ?',
                 [*join_params, *params, page_size, offset],
             ).fetchall()
+            # A short page already gives the exact total, unless its offset
+            # overshot the end. Avoid evaluating the same lyric search twice.
+            if len(values) < page_size and (values or not offset):
+                total = offset + len(values)
+            else:
+                total = db.execute(
+                    'SELECT count(*)' + selection, [*join_params, *params]
+                ).fetchone()[0]
         return dict(
             items=[json.loads(payload) for (payload,) in values],
             total=total,

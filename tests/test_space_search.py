@@ -801,7 +801,7 @@ ShellRoot {
                         'title': 'Saved song',
                     }
                 },
-                'Array.from(page.data).some(item=>item.objectName==="musicInformation" && item.song?.id==="cloud1" && item.opened)',
+                'page.info?.song?.id==="cloud1" && page.info.opened',
             ),
             (
                 'music',

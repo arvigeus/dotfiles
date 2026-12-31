@@ -36,26 +36,34 @@ BarButton {
                 width: Theme.iconSize
                 height: Theme.iconSize
             }
-            StatusBadge {
+            Loader {
                 id: badge
-                objectName: root.entry.key + "Badge"
-                visible: root.hasBadge
+                active: root.hasBadge
                 x: Theme.iconSize - width / 2
                 y: parent.height - height
-                text: root.entry.badge
-                reserveText: root.entry.badgeReserveText || "99+"
-                highlighted: root.entry.attention
+                sourceComponent: StatusBadge {
+                    objectName: root.entry.key + "Badge"
+                    text: root.entry.badge
+                    reserveText: root.entry.badgeReserveText || "99+"
+                    highlighted: root.entry.attention
+                }
             }
         }
-        ShellText {
-            visible: root.entry.label !== ""
-            text: root.entry.label
+        Loader {
+            active: root.entry.label !== ""
+            visible: active
+            sourceComponent: ShellText {
+                text: root.entry.label
+            }
             Layout.alignment: Qt.AlignVCenter
         }
-        Icon {
-            visible: root.entry.secondaryIconName !== ""
-            name: root.entry.secondaryIconName
-            color: root.entry.attention ? Theme.accent : Theme.text
+        Loader {
+            active: root.entry.secondaryIconName !== ""
+            visible: active
+            sourceComponent: Icon {
+                name: root.entry.secondaryIconName
+                color: root.entry.attention ? Theme.accent : Theme.text
+            }
             Layout.preferredWidth: Theme.iconSize
             Layout.preferredHeight: Theme.iconSize
             Layout.alignment: Qt.AlignVCenter

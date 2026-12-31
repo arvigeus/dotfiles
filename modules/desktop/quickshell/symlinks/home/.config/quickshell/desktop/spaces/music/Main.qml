@@ -56,11 +56,79 @@ Item {
                 }));
     }
     property string catalogueFilter: ""
-    readonly property string catalogueName: selectedCatalogue?.name || "YouTube Music"
+    readonly property var audioSources: ["", "podcasts", "concerts", "audiobooks"]
+    readonly property var sourceNames: [selectedCatalogue?.name || "YouTube Music", "Podcasts", "Live concerts", "Audiobooks"]
+    property string audioSource: ""
+    property bool audioFavorites: false
+    readonly property bool listening: externalCatalogue && !!audioSource
+    readonly property string catalogueName: sourceNames[audioSources.indexOf(audioSource)]
+    property var progress: ({})
+    property var stars: ({})
+
+    function marked(item) {
+        return stars[item.id] ?? !!item.favorite;
+    }
+    function toggleStar(item) {
+        const enabled = !marked(item);
+        service.request("audio-favorite", {item: item, enabled: enabled}, (_, failure) => {
+            if (failure) {
+                error = failure;
+                return;
+            }
+            stars[item.id] = enabled;
+            starsChanged();
+            if (audioFavorites && !entity && listening)
+                browse(false);
+        });
+    }
+    function progressFor(item) {
+        const latest = progress[item.collection];
+        if (item.source !== "podcasts" && latest && latest.track !== item.id)
+            return {seconds: 0, updated: 0};
+        return progress[item.id];
+    }
+    function resumeAt(item) {
+        return progressFor(item)?.seconds ?? item.resume ?? 0;
+    }
+    function resumeIndex(items) {
+        let best = 0, latest = 0;
+        for (let i = 0; i < items.length; ++i) {
+            const stamp = progressFor(items[i])?.updated ?? items[i].updated ?? 0;
+            if (stamp > latest) {
+                best = i;
+                latest = stamp;
+            }
+        }
+        return best;
+    }
+    function changeAudioSource(value, incoming, chapter, play) {
+        ++generation;
+        audioSource = value;
+        audioFavorites = false;
+        entity = null;
+        history = [];
+        catalogueFilter = "";
+        restoringView = true;
+        search.clear();
+        restoringView = false;
+        searchOpen = true;
+        searchDelay.stop();
+        total = 0;
+        hasMore = false;
+        loading = false;
+        updateRows([], false);
+        if (incoming) {
+            entity = incoming;
+            entityReady = false;
+            category = "songs";
+            loadEntity(incoming, false, play, chapter);
+        } else
+            browse(false);
+    }
     readonly property var catalogueFilters: selectedCatalogue?.filters || []
     readonly property bool externalCatalogue: section === "discover"
     readonly property bool catalogueRoot: externalCatalogue && !entity
-    readonly property bool newReleases: catalogueRoot && !search.text.trim()
+    readonly property bool newReleases: catalogueRoot && !listening && !search.text.trim()
     property var savedViews: ({})
     // Actionable degraded states stay inline (shared header contract): the view's
     // saved-results warning, and local library problems shown in My Library.
@@ -150,8 +218,8 @@ Item {
         id: cloudService
         objectName: "musicCloudService"
         backendDirectory: "spaces/music"
+        // The first library page always needs this worker. Start alongside init.
         backend: "cloud.py"
-        startOnDemand: true
         spaceId: "music"
         serviceName: "My Library"
         onFailed: message => root.error = message
@@ -167,8 +235,8 @@ Item {
         onJobStartFailed: message => root.reportJobStartFailure(message)
         onJobFinished: job => {
             const notified = root.notifyJob(job, cacheService);
-            if (info.busy && String(job.job_id) === info.jobId)
-                info.complete(job.result || {}, job.error || (job.state === "cancelled" ? "Operation cancelled." : ""));
+            if (root.info?.busy && String(job.job_id) === root.info.jobId)
+                root.info.complete(job.result || {}, job.error || (job.state === "cancelled" ? "Operation cancelled." : ""));
             else if (job.error && !notified && job.state !== "cancelled")
                 root.error = job.error;
             root.observeFiles(true);
@@ -179,6 +247,12 @@ Item {
         service: service
         controller: root
         active: root.active
+        onCheckpointed: (trackId, collection, seconds, finished) => {
+            const mark = {track: trackId, seconds: seconds, updated: finished ? 0 : Date.now() / 1000};
+            root.progress[trackId] = mark;
+            root.progress[collection] = mark;
+            root.progressChanged();
+        }
         onVideoReady: if (root.active)
             root.host?.hide()
     }
@@ -332,7 +406,7 @@ Item {
             return;
         const targets = [], positions = ({});
         for (const child of list.contentItem.children)
-            if (child.record && child.y + child.height >= list.contentY && child.y <= list.contentY + list.height && ["nextcloud", "music-local"].includes(child.record.source)) {
+            if (child.record && !child.pooled && child.y + child.height >= list.contentY && child.y <= list.contentY + list.height && ["nextcloud", "music-local"].includes(child.record.source)) {
                 targets.push(child.record);
                 positions[recordKey(child.record)] = child.index;
             }
@@ -428,14 +502,21 @@ Item {
                 genres = result;
         });
     }
-    function updateRows(items, append) {
+    function updateRows(items, append, preservePosition) {
+        const current = preservePosition && rows[list.currentIndex];
+        const scroll = list.contentY;
         rows = Models.update(catalogue, rows, items || [], append, recordKey);
-        if (!append) {
+        if (!append && current) {
+            const key = recordKey(current);
+            const index = rows.findIndex(row => recordKey(row) === key);
+            list.currentIndex = rows.length ? Math.max(0, index) : -1;
+            list.contentY = scroll;
+        } else if (!append) {
             list.currentIndex = rows.length ? 0 : -1;
             list.positionViewAtBeginning();
         }
         pagination.restart();
-        if (externalCatalogue)
+        if (externalCatalogue && !listening)
             checkOwned();
     }
     function markOwned(songs) {
@@ -521,7 +602,7 @@ Item {
             needsBrowse = true;
             return;
         }
-        if (append && (loading || !hasMore))
+        if (append && (loading || searchDelay.running || !hasMore))
             return;
         needsBrowse = false;
         searchDelay.stop();
@@ -529,7 +610,6 @@ Item {
         warning = "";
         const token = ++generation;
         appending = !!append;
-        const previousScroll = preserveScroll ? list.contentY : 0;
         if (!append)
             loading = false;
         if (!append) {
@@ -544,9 +624,31 @@ Item {
                 renderEntity(false);
             return;
         }
+        if (catalogueRoot && listening) {
+            loading = true;
+            catalogueQueryPending = false;
+            service.request("listening", {
+                source: audioSource, query: search.text.trim(), favorites: audioFavorites,
+                offset: offset, refresh: !!refresh
+            }, (result, failure) => {
+                if (token !== generation)
+                    return;
+                loading = false;
+                if (failure) {
+                    error = failure;
+                    return;
+                }
+                updateRows(result.items, append);
+                total = result.total ?? rows.length;
+                offset = Number(result.next || 0);
+                hasMore = !!offset;
+                pagination.restart();
+            });
+            return;
+        }
         if (catalogueRoot) {
             if (!catalogueId) {
-                error = catalogueError || "Enable a music catalogue in providers.json.";
+                error = catalogueError || "Enable YouTube Music in providers.json or choose another source.";
                 return;
             }
             // onTextChanged can run before the newReleases binding updates.
@@ -629,9 +731,7 @@ Item {
                         error = failure;
                         return;
                     }
-                    updateRows(result.items, append);
-                    if (preserveScroll)
-                        list.contentY = previousScroll;
+                    updateRows(result.items, append, preserveScroll);
                     total = result.total || 0;
                     offset = result.limit || 0;
                     hasMore = !!result.hasMore;
@@ -705,9 +805,7 @@ Item {
                 return;
             }
             applyIndex(result.index, false);
-            updateRows(result.items, append);
-            if (preserveScroll)
-                list.contentY = previousScroll;
+            updateRows(result.items, append, preserveScroll);
             total = result.total === undefined ? rows.length : result.total;
             offset = result.limit || 0;
             cursor = result.cursor || "";
@@ -741,20 +839,20 @@ Item {
             offset: offset,
             cursor: cursor,
             hasMore: hasMore,
+            currentIndex: list.currentIndex,
             scroll: list.contentY,
             total: total,
             genres: genres,
-            needsBrowse: (loading && !appending) || needsBrowse
+            needsBrowse: searchDelay.running || (loading && !appending) || needsBrowse
         };
     }
-    function changeSection(value) {
+    function changeSection(value, deferBrowse) {
         if (value === section)
             return;
+        viewStates = Object.assign({}, viewStates, {
+            [section]: snapshot()
+        });
         searchDelay.stop();
-        if (value !== section)
-            viewStates = Object.assign({}, viewStates, {
-                [section]: snapshot()
-            });
         ++generation;
         loading = false;
         genresLoading = false;
@@ -796,13 +894,12 @@ Item {
         error = "";
         warning = view.warning || "";
         persist();
+        if (deferBrowse)
+            return;
         if (!view.rows || view.needsBrowse || (newReleases && !view.rows.length))
             browse(false);
         else
-            Qt.callLater(() => {
-                list.contentY = view.scroll || 0;
-                pagination.restart();
-            });
+            restorePosition(view);
         if (entity?.kind === "artist")
             loadArtistInfo(entity);
         else {
@@ -841,10 +938,7 @@ Item {
     }
     function renderEntity(append) {
         const query = search.text.trim().toLocaleLowerCase();
-        const scroll = list.contentY;
-        updateRows((entityRows[category] || []).filter(item => !query || [item.title, item.name, item.artist, item.album].filter(Boolean).join(" ").toLocaleLowerCase().includes(query)), false);
-        if (append)
-            list.contentY = scroll;
+        updateRows((entityRows[category] || []).filter(item => !query || [item.title, item.name, item.artist, item.album].filter(Boolean).join(" ").toLocaleLowerCase().includes(query)), false, append);
         total = rows.length;
         hasMore = !!entityPaging[category]?.hasMore;
         pagination.restart();
@@ -869,7 +963,7 @@ Item {
         }
         if (entity && recordKey(item) === recordKey(entity))
             return;
-        if (externalCatalogue && item.source !== "catalogue:" + catalogueId)
+        if (externalCatalogue && item.source !== (listening ? audioSource : "catalogue:" + catalogueId))
             return;
         if (item.kind === "song") {
             if (playback.currentTrackKey === recordKey(item) && playback.playerProcess)
@@ -891,9 +985,10 @@ Item {
                 offset: offset,
                 cursor: cursor,
                 hasMore: hasMore,
+                currentIndex: list.currentIndex,
                 scroll: list.contentY,
                 total: total,
-                needsBrowse: loading && !appending
+                needsBrowse: searchDelay.running || (loading && !appending)
             }
         ]);
         entity = item;
@@ -929,6 +1024,18 @@ Item {
             const item = payload?.item;
             if (!item?.id)
                 return;
+            if (item.source === "audiobooks" && item.kind === "album") {
+                root.changeSection("discover", true);
+                root.changeAudioSource("audiobooks", item, payload.chapter, payload.play);
+                return;
+            }
+            if (root.audioSource && ["apple", "catalogue:youtube"].includes(item.source)) {
+                root.audioSource = "";
+                root.audioFavorites = false;
+                root.viewStates.discover = null;
+                if (root.externalCatalogue)
+                    root.changeAudioSource("");
+            }
             if (item.source === "apple") {
                 root.changeSection("discover");
                 root.entity = null;
@@ -956,17 +1063,45 @@ Item {
                 if (payload.play)
                     playback.playSongs([item], 0);
                 else
-                    info.showSong(item);
+                    root.songInfo().showSong(item);
             } else
                 root.select(item);
         }
     }
-    function loadEntity(item, refresh) {
+    function loadEntity(item, refresh, autoplay, chapter) {
         const token = ++generation;
         appending = false;
         loading = true;
         error = "";
         updateRows([], false);
+        if (listening) {
+            const playToken = playback.playGeneration;
+            service.request("listening", {source: audioSource, item: item, refresh: !!refresh}, (result, failure) => {
+                if (token !== generation)
+                    return;
+                loading = false;
+                if (failure) {
+                    error = failure;
+                    return;
+                }
+                entityReady = true;
+                entityRows = {songs: result.songs};
+                entityPaging = ({});
+                renderEntity(false);
+                if (!rows.length) {
+                    warning = "No playable recordings available.";
+                    return;
+                }
+                if (autoplay && active && playToken === playback.playGeneration) {
+                    const index = chapter ? rows.findIndex(row => row.id === chapter) : resumeIndex(rows);
+                    if (index < 0)
+                        error = "This chapter is no longer available.";
+                    else
+                        playback.playSongs(rows, index);
+                }
+            });
+            return;
+        }
         const remote = item.source === "catalogue:youtube";
         const worker = remote ? service : cloudService;
         worker.request(remote ? "catalogue-entity" : item.kind, remote ? {
@@ -1049,14 +1184,24 @@ Item {
         cursor = previous.cursor;
         hasMore = previous.hasMore;
         updateRows(previous.rows, false);
+        restorePosition(previous);
+    }
+    function restorePosition(view) {
+        const token = generation;
+        list.currentIndex = Math.min(view.currentIndex ?? 0, rows.length - 1);
         Qt.callLater(() => {
-            list.contentY = previous.scroll || 0;
+            if (token !== generation || !active)
+                return;
+            list.contentY = view.scroll || 0;
             pagination.restart();
         });
     }
     function playVisible(item) {
         const songs = rows.filter(row => row.kind === "song");
-        playback.playSongs(songs, Math.max(0, songs.findIndex(row => recordKey(row) === recordKey(item))));
+        if (listening && item && audioSource === "podcasts")
+            playback.playSongs([item], 0);
+        else
+            playback.playSongs(songs, !item && listening ? resumeIndex(songs) : Math.max(0, songs.findIndex(row => recordKey(row) === recordKey(item))));
     }
     // Queues hold the complete collection the list shows: the same entity,
     // search and (outside entities) genre and upload filters as browse().
@@ -1214,10 +1359,11 @@ Item {
         ++formatRequest;
         loadingFormats = false;
         catalogueFilterChoice.popup.close();
+        audioChoice.popup.close();
         picker.close();
     }
     function dismissTransient() {
-        if (info.visible) {
+        if (info?.visible) {
             info.dismissTransient();
             return true;
         }
@@ -1225,7 +1371,7 @@ Item {
             activity.close();
             return true;
         }
-        if (downloadMenu.visible || genreMenu.visible || catalogueFilterChoice.popup.visible || picker.visible) {
+        if (downloadMenu.visible || genreMenu.visible || audioChoice.popup.visible || catalogueFilterChoice.popup.visible || picker.visible) {
             closeMenus();
             return true;
         }
@@ -1255,7 +1401,7 @@ Item {
             searchDelay.stop();
             pagination.stop();
             closeMenus();
-            info.close();
+            info?.close();
             activity.close();
         } else if (initialized) {
             if (needsBrowse)
@@ -1271,7 +1417,8 @@ Item {
     Component.onCompleted: initialize()
     Timer {
         id: searchDelay
-        interval: 300
+        // Only local index reads and already loaded entity rows get a short delay.
+        interval: root.entity ? (root.entityReady ? 110 : 300) : root.section === "library" && root.libraryIndexed && root.category !== "playlists" ? 130 : 300
         onTriggered: root.browse(false)
     }
 
@@ -1409,9 +1556,30 @@ Item {
             }
         }
         MovieChoice {
+            id: audioChoice
+            objectName: "musicBrowseSource"
+            visible: root.externalCatalogue
+            Layout.preferredWidth: 175
+            model: root.sourceNames
+            currentIndex: root.audioSources.indexOf(root.audioSource)
+            Accessible.name: "Browse source"
+            onActivated: index => root.changeAudioSource(root.audioSources[index])
+        }
+        MovieIconButton {
+            objectName: "listeningFavorites"
+            visible: root.listening && !root.entity
+            favoriteControl: true
+            favorite: root.audioFavorites
+            text: root.audioFavorites ? "Show all recordings" : "Show favorites"
+            onClicked: {
+                root.audioFavorites = !root.audioFavorites;
+                root.browse(false);
+            }
+        }
+        MovieChoice {
             id: catalogueFilterChoice
             objectName: "musicCatalogueFilter"
-            visible: root.catalogueRoot && root.searchOpen && root.catalogueFilters.length > 0
+            visible: root.catalogueRoot && !root.listening && root.searchOpen && root.catalogueFilters.length > 0
             Layout.preferredWidth: 140
             model: ["All"].concat(root.catalogueFilters)
             currentIndex: root.catalogueFilters.indexOf(root.catalogueFilter) + 1
@@ -1475,7 +1643,7 @@ Item {
                 active: root.active
                 spinnerName: "musicLoadingIndicator"
                 jobs: service.jobs.concat(cacheService.jobs)
-                tasks: [task(root.loadingFormats, "formats", "Loading audio formats…"), task(root.startingRadio, "radio", "Starting radio…"), task(root.loading, "browse", root.newReleases ? "Loading music…" : root.catalogueRoot ? "Searching " + root.catalogueName + "…" : "Loading music…"), task(root.section === "library" && !!root.libraryIndexMessage, "index", root.libraryIndexMessage), task(root.genresLoading, "genres", "Loading genres…"), task(service.startingJobs + cacheService.startingJobs > 0, "queue", "Queuing operation…"), task(info.lookingUp, "lyrics", "Finding lyrics…"), task(info.reading, "song", "Loading song details…"), task(playback.preparing, "player", playback.playMessage || "Opening player…")]
+                tasks: [task(root.loadingFormats, "formats", "Loading audio formats…"), task(root.startingRadio, "radio", "Starting radio…"), task(root.loading, "browse", root.newReleases ? "Loading music…" : root.catalogueRoot ? "Searching " + root.catalogueName + "…" : "Loading music…"), task(root.section === "library" && !!root.libraryIndexMessage, "index", root.libraryIndexMessage), task(root.genresLoading, "genres", "Loading genres…"), task(service.startingJobs + cacheService.startingJobs > 0, "queue", "Queuing operation…"), task(!!root.info?.lookingUp, "lyrics", "Finding lyrics…"), task(!!root.info?.reading, "song", "Loading song details…"), task(playback.preparing, "player", playback.playMessage || "Opening player…")]
             }
         }
         MovieIconButton {
@@ -1570,8 +1738,8 @@ Item {
         }
         MovieText {
             objectName: "musicNewReleases"
-            visible: root.newReleases && !!root.catalogueId
-            text: root.catalogueId === "youtube" && discovery.playlistId ? discovery.playlistTitle : "New releases"
+            visible: root.newReleases && !!root.catalogueId || root.listening && root.catalogueRoot
+            text: root.listening ? (root.audioFavorites ? "Favorites" : root.catalogueName) : root.catalogueId === "youtube" && discovery.playlistId ? discovery.playlistTitle : "New releases"
             font.bold: true
             font.pixelSize: MovieStyle.fontSize * 1.4
         }
@@ -1622,7 +1790,7 @@ Item {
                 onClicked: root.changeCategory("albums")
             }
             MovieButton {
-                text: "Play all"
+                text: root.listening && root.rows.some(row => root.resumeAt(row) > 0) ? "Resume" : "Play all"
                 iconName: "play"
                 enabled: root.entityReady
                 onClicked: {
@@ -1679,6 +1847,7 @@ Item {
             Layout.fillHeight: true
             ListView {
                 id: list
+                reuseItems: true
                 objectName: "musicList"
                 anchors.fill: parent
                 clip: true
@@ -1687,9 +1856,13 @@ Item {
                 activeFocusOnTab: true
                 keyNavigationEnabled: true
                 keyNavigationWraps: false
-                onContentYChanged: if (root.active) {
-                    // WheelScroll moves contentY directly, without setting moving.
+                // WheelScroll writes contentY every frame. Debounce ordinary
+                // jumps here and schedule wheel work once when the glide ends.
+                onContentYChanged: if (root.active && !listWheel.stepping)
+                    settleViewport(150)
+                function settleViewport(delay) {
                     coverScrollDelay.waiting = true;
+                    coverScrollDelay.interval = delay;
                     coverScrollDelay.restart();
                     pagination.restart();
                 }
@@ -1702,17 +1875,20 @@ Item {
                 Keys.onSpacePressed: playback.togglePause()
                 delegate: Rectangle {
                     id: row
+                    property bool pooled: false
+                    ListView.onPooled: pooled = true
+                    ListView.onReused: pooled = false
                     required property string payload
                     required property int index
                     readonly property var record: JSON.parse(payload)
-                    readonly property bool linkArtist: !!record.artist && (!fromCatalogue || !!record.artistId)
+                    readonly property bool linkArtist: !root.listening && !!record.artist && (!fromCatalogue || !!record.artistId)
                     readonly property bool linkAlbum: !!record.album && (!fromCatalogue || !!record.albumId) && (!root.entity || record.albumId !== root.entity.id)
                     readonly property bool fromCatalogue: record.source?.startsWith("catalogue:") ?? false
                     readonly property bool catalogueSong: fromCatalogue && record.kind === "song"
                     readonly property string officialVideo: catalogueSong ? (record.officialVideo || root.videoResults[record.id] || "") : ""
                     Timer {
                         interval: 180
-                        running: row.catalogueSong && root.active && !list.moving && !coverScrollDelay.waiting && !row.officialVideo && root.videoResults[row.record.id] === undefined && (hover.containsMouse || (list.activeFocus && list.currentIndex === row.index))
+                        running: !row.pooled && row.catalogueSong && root.active && !list.moving && !coverScrollDelay.waiting && !row.officialVideo && root.videoResults[row.record.id] === undefined && (hover.containsMouse || (list.activeFocus && list.currentIndex === row.index))
                         onTriggered: root.checkVideo(row.record)
                     }
                     readonly property bool playing: playback.currentTrackKey === root.recordKey(record)
@@ -1757,7 +1933,7 @@ Item {
                             Layout.preferredHeight: 56
                             record: row.record
                             service: covers
-                            fetchEnabled: visible && root.active && !list.moving && !coverScrollDelay.waiting && row.y + row.height >= list.contentY && row.y <= list.contentY + list.height
+                            fetchEnabled: !row.pooled && visible && root.active && !list.moving && !coverScrollDelay.waiting && row.y + row.height >= list.contentY && row.y <= list.contentY + list.height
                         }
                         GridLayout {
                             id: details
@@ -1810,7 +1986,7 @@ Item {
                                 MovieText {
                                     visible: !row.linkAlbum && !!text
                                     Layout.fillWidth: true
-                                    text: row.fromCatalogue && row.linkArtist ? String(row.record.year || (!row.record.albumId && row.record.album) || "") : row.record.subtitle || row.record.releaseDate || (row.record.genres || []).join(" · ")
+                                    text: root.listening ? [root.resumeAt(row.record) ? "Resume at " + root.timeLabel(root.resumeAt(row.record)) : "", row.record.subtitle].filter(Boolean).join("   ·   ") : row.fromCatalogue && row.linkArtist ? String(row.record.year || (!row.record.albumId && row.record.album) || "") : row.record.subtitle || row.record.releaseDate || (row.record.genres || []).join(" · ")
                                     color: MovieStyle.muted
                                     elide: Text.ElideRight
                                 }
@@ -1840,11 +2016,19 @@ Item {
                             Layout.preferredWidth: 50
                         }
                         MovieIconButton {
+                            objectName: "listeningFavorite:" + row.index
+                            visible: root.listening && (row.record.kind !== "song" || row.record.source === "podcasts")
+                            favoriteControl: true
+                            favorite: root.marked(row.record)
+                            favoriteSubject: row.record.title
+                            onClicked: root.toggleStar(row.record)
+                        }
+                        MovieIconButton {
                             objectName: "musicInfo:" + row.index
-                            visible: row.record.kind === "song"
+                            visible: !root.listening && row.record.kind === "song"
                             iconName: "info"
                             text: "Song information"
-                            onClicked: info.showSong(row.record)
+                            onClicked: root.songInfo().showSong(row.record)
                         }
                         Item {
                             objectName: "musicUploadSlot:" + row.index
@@ -1890,7 +2074,20 @@ Item {
                     }
                 }
                 WheelScroll {
+                    id: listWheel
+                    onSteppingChanged: {
+                        if (stepping) {
+                            coverScrollDelay.waiting = true;
+                            coverScrollDelay.stop();
+                            pagination.stop();
+                        } else if (root.active) {
+                            list.settleViewport(50);
+                        } else {
+                            coverScrollDelay.waiting = false;
+                        }
+                    }
                     view: list
+                    smoothSteps: root.active
                     wheelStep: 330
                 }
                 ScrollBar.vertical: MovieScrollBar {}
@@ -1907,6 +2104,8 @@ Item {
                 wrapMode: Text.Wrap
                 color: MovieStyle.muted
                 text: {
+                    if (root.listening)
+                        return root.audioFavorites && !root.entity ? "No matching favorites." : "No matching recordings.";
                     if (root.newReleases)
                         return "No new releases available.";
                     if (root.catalogueRoot) {
@@ -1984,6 +2183,7 @@ Item {
             }
             MovieIconButton {
                 objectName: "musicRadio"
+                visible: !playback.longForm
                 iconName: "antenna"
                 text: "Continue with similar songs"
                 enabled: !!root.catalogueId && !!playback.currentTrack?.artist && !root.startingRadio
@@ -1991,10 +2191,11 @@ Item {
             }
             MovieIconButton {
                 objectName: "musicCurrentInfo"
+                visible: !playback.longForm
                 iconName: "info"
                 text: "Song information"
                 enabled: !!playback.currentTrack && playback.currentTrack.source !== "mpris-uri"
-                onClicked: info.showSong(playback.currentTrack)
+                onClicked: root.songInfo().showSong(playback.currentTrack)
             }
             MovieText {
                 text: root.timeLabel(playback.position) + " / " + root.timeLabel(playback.duration)
@@ -2033,6 +2234,7 @@ Item {
             }
             MovieIconButton {
                 objectName: "musicShuffle"
+                visible: !playback.longForm
                 iconName: "shuffle"
                 text: "Shuffle"
                 highlighted: playback.shuffleEnabled
@@ -2040,6 +2242,7 @@ Item {
             }
             MovieIconButton {
                 objectName: "musicRepeat"
+                visible: !playback.longForm
                 iconName: "repeat"
                 text: "Repeat queue"
                 highlighted: playback.repeatAllEnabled
@@ -2068,22 +2271,30 @@ Item {
         coverService: covers
         onChosen: item => root.select(item)
     }
-    MusicInfo {
-        id: info
-        parent: root
-        files: cacheService
-        catalogue: service
-        coverService: covers
-        radioAvailable: !!root.catalogueId
-        onRadioRequested: song => root.startRadio(song)
-        onCatalogueRequested: song => root.openCatalogue(song)
-        onSaved: (song, result) => {
-            root.observeFiles(true);
-            if (result.synced)
-                cloudService.request("refresh-item", {
-                    item: song,
-                    action: result.action
-                }, () => root.observeFiles());
+    function songInfo() {
+        infoLoader.active = true;
+        return infoLoader.item;
+    }
+    readonly property var info: infoLoader.item
+    Loader {
+        id: infoLoader
+        active: false
+        sourceComponent: MusicInfo {
+            parent: root
+            files: cacheService
+            catalogue: service
+            coverService: covers
+            radioAvailable: !!root.catalogueId
+            onRadioRequested: song => root.startRadio(song)
+            onCatalogueRequested: song => root.openCatalogue(song)
+            onSaved: (song, result) => {
+                root.observeFiles(true);
+                if (result.synced)
+                    cloudService.request("refresh-item", {
+                        item: song,
+                        action: result.action
+                    }, () => root.observeFiles());
+            }
         }
     }
 }

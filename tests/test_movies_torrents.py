@@ -17,7 +17,7 @@ import support
 sys.path.insert(0, str(support.DESKTOP))
 from unittest.mock import patch
 
-from spaces.movies.local import destination
+from spaces.movies.local import LocalLibrary, destination
 from spaces.movies.torrent_backend import (
     QBitClient,
     QBitConnectionError,
@@ -173,6 +173,82 @@ class TorrentTests(unittest.TestCase):
             self.root / 'config/torrents.json',
             self.root / 'data/quickshell/desktop/spaces/movies',
             self.fake,
+        )
+
+    def test_library_reports_terminal_jobs_only_and_preserves_the_live_format(self):
+        self.assertEqual(
+            LocalLibrary(self.root / 'empty').finished_downloads('movie'), []
+        )
+        library = self.backend.library
+        with library.db() as db:
+            for status in ('imported', 'review', 'queued'):
+                title = (
+                    self.movie if status != 'queued' else {'kind': 'tv', 'id': 'serie'}
+                )
+                db.execute(
+                    'INSERT INTO torrent_downloads '
+                    '(id,search_url,save_path,title_json,status,message,created_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (status, '', '/fixture', json.dumps(title), status, 'details', 1),
+                )
+        self.assertEqual(
+            library.finished_downloads('movie'), self.backend.jobs({'kind': 'movie'})
+        )
+        self.assertIsNone(library.finished_downloads('tv'))
+        self.assertIsNone(library.finished_downloads(None))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_monitor_starts_on_demand_and_ignores_stale_library_results(self):
+        def setup(root):
+            (root / 'spaces/movies/torrent_backend.py').write_text(
+                """import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    jobs = [dict(id='live', status='queued', active=True)] if r['op'] == 'jobs' else []
+    print(json.dumps(dict(id=r['id'], result=jobs)))
+"""
+            )
+
+        support.run_qml(
+            self,
+            """import QtQuick
+import Quickshell
+import "spaces/movies"
+ShellRoot {
+ QtObject {
+  id: library
+  property var reply
+  function request(op, args, callback) {
+   if (op !== "finished_downloads" || args.kind !== "movie") console.error("DISPLAY_FAIL op");
+   reply = callback;
+  }
+ }
+ TorrentService { id: monitor; libraryService: library; monitorKind: "movie" }
+ TorrentService { id: active; libraryService: library; monitorKind: "movie" }
+ Component.onCompleted: {
+  monitor.refreshJobs();
+  library.reply([{id:"old", status:"review", active:false}], "");
+  if (monitor.serial || !monitor.jobsLoaded || monitor.jobs[0]?.id !== "old")
+   console.error("DISPLAY_FAIL helper started for review");
+  monitor.refreshJobs();
+  monitor.request("probe", {});
+  library.reply([], "");
+  active.refreshJobs();
+  library.reply(null, "");
+ }
+ Timer {
+  interval: 30; running: true; repeat: true
+  onTriggered: {
+   if (monitor.jobsLoading || active.jobsLoading) return;
+   if (monitor.jobs[0]?.id === "live" && active.jobs[0]?.id === "live")
+    console.log("DISPLAY_PASS");
+   else console.error("DISPLAY_FAIL stale jobs");
+   Qt.quit();
+  }
+ }
+ Timer {interval:5000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout");Qt.quit();}}
+}""",
+            setup=setup,
         )
 
     def test_probe_only_offers_start_for_missing_local_process(self):
@@ -747,7 +823,8 @@ class TorrentTests(unittest.TestCase):
         self.assertEqual(result['review'], [])
         self.assertTrue(all(path.exists() for path in bonus + hidden))
 
-    def test_folder_nfo_names_no_movie_when_several_features_share_it(self):
+    @patch('spaces.movies.backend.Backend.browse', return_value={'items': []})
+    def test_folder_nfo_names_no_movie_when_several_features_share_it(self, browse):
         folder = self.root / 'Incoming'
         folder.mkdir()
         (folder / 'movie.nfo').write_text(

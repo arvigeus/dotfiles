@@ -176,6 +176,10 @@ Singleton {
     }
     function tick(at = clock()): void {
         now = at;
+        // Keep countdowns live without rebuilding and serializing the entire
+        // reminder list every second. A timezone change can make an alarm due.
+        if (!entries.some(entry => entry.deadline <= at || (entry.kind === "alarm" && zoneOffset(entry.deadline) !== entry.zone)))
+            return;
         const next = [];
         for (let entry of entries) {
             if (entry.kind === "alarm" && zoneOffset(entry.deadline) !== entry.zone) {
@@ -208,8 +212,7 @@ Singleton {
             } else
                 deliver(qsTr("Break finished"), qsTr("Your focus session is complete."), "normal");
         }
-        if (JSON.stringify(next) !== JSON.stringify(entries))
-            entries = next;
+        entries = next;
     }
     onEntriesChanged: if (restored)
         store.setText(JSON.stringify({

@@ -116,6 +116,12 @@ page requests have separate cancellation scopes. Escape dismisses popups, filter
 search and entity history before hiding. Hide stops visual polling and folder
 observation. Close destroys the page and its workers/player.
 
+Opening Music starts the library worker alongside settings initialization.
+Song information loads on first use. Pooled list rows suspend artwork and video
+lookups. History and tab snapshots restore the keyboard index with the scroll
+position. A pending query takes priority over pagination, and indexed searches
+use a shorter delay than remote searches.
+
 ## Catalogue snapshots and local observation
 
 `cloud.py` uses the shared `integrations/subsonic.py` authenticated POST transport.
@@ -130,6 +136,9 @@ list plays instead. Playlists use cached `getPlaylists` and `getPlaylist` reads;
 entry order is retained.
 Provider caches are account-scoped, bounded and usable offline after a successful
 read. Authentication errors never select another account's cache.
+
+A short result page gives an exact total from its offset and length. Full pages
+and empty pages at nonzero offsets need a count in the same SQLite transaction.
 
 Song searches and their playback queues always match folded catalogue metadata.
 The toggle beside the library search field saves `includeLyrics` in
@@ -381,6 +390,33 @@ cancellations; transfer-start errors appear in Notifications, while task-specifi
 errors stay with their recovery controls.
 Generations discard stale play resolutions after Stop. Close cancels owned jobs
 and keeps completed media files.
+
+## Public audio
+
+The Browse selector routes podcasts, live concerts and audiobooks through
+`listening.py` independently of the YouTube package. Apple charts and searches
+use the locale region with US fallback on empty results. Podcast lookup keeps
+up to 200 audio episodes. The Internet Archive sources use the etree and
+librivoxaudio collections. Public MP3s are grouped by original, preferring the
+original MP3 over derivatives. Disc and track tags or natural filename order
+determine the queue. Music caches public catalogue pages for 30 minutes and
+shares six-hour Archive track lists with Books. Progress is applied after cache
+lookup. Podcast enclosures come from a fresh lookup or a saved episode.
+
+The retained Music player handles these tracks through its existing stream
+gateway, mpv IPC and MPRIS controls. Normal shuffle and repeat preferences are
+temporarily ignored. A single podcast selection plays just that episode.
+Activating an audiobook in Books transfers its identity to Music. Generation
+and visibility checks guard late autoplay responses.
+
+`listening.sqlite` in Music’s private data directory holds recording favorites
+and playback positions. Episode IDs are independent. Books and concerts keep
+one position per collection using the Archive identifier and filename. Music
+checkpoints every ten seconds of movement and on pause, seek, replacement or
+stop. Successful completion clears the position. An abrupt close can lose
+the last interval. A serialized connection per worker uses WAL with NORMAL
+synchronization for progress and FULL for favorites. Power loss can discard
+a recent checkpoint. Ordinary songs never write this history.
 
 ## Persistent state
 

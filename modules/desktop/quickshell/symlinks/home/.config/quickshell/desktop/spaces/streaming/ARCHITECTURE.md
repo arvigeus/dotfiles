@@ -20,6 +20,11 @@ Following uses the image gallery's `MovieStyle.background`, border and corner
 radius. Followed channel names align to the left of their actions. The bell uses
 the shared `OperationCenter` for progress, cancellation and analysis results.
 
+Selection changes immediately. A page-owned, zero-interval timer combines
+changes from one event loop turn into one details request. A successful reply
+updates only the matching video payload. Pending searches resume when the user
+returns to the tab or Space.
+
 The video rail/grid and Posts list request the next page near their visible end
 through one debounced page-owned timer. Short or membership-filtered pages fill
 the viewport automatically. One accepted browse owns loading state; hiding,

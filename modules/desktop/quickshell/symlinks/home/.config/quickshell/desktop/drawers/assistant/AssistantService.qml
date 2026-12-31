@@ -7,6 +7,10 @@ import "../../ui"
 Singleton {
     id: root
     property bool observed: false
+    property bool drawerOpen: false
+    // The shell can request status before the page is ready. Standalone
+    // drawers still refresh when activated. Both paths share one request.
+    readonly property bool statusRequested: drawerOpen || observed
     property bool online: false
     property bool installed: true
     property bool checked: false
@@ -627,7 +631,7 @@ Singleton {
         }
     }
 
-    onObservedChanged: if (observed)
+    onStatusRequestedChanged: if (statusRequested)
         refresh()
     Timer {
         interval: root.downloading || (root.generating && !root.modelAvailable) ? 1000 : 5000

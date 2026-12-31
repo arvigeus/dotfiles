@@ -98,6 +98,52 @@ def setup_invalid_providers(root):
 class BooksSpaceTests(unittest.TestCase):
     run_qml = support.run_qml
 
+    def test_local_search_reuses_initial_list_until_refresh(self):
+        def local_setup(root):
+            movies_setup(root)
+            (root / 'spaces/books/backend.py').write_text("""import json,sys
+reads=0
+for line in sys.stdin:
+ r=json.loads(line);op=r['op'];result={}
+ if op=='local_list':
+  reads+=1
+  result=[dict(id=str(i),title='Book '+str(i),authors=[dict(name=name)],reads=reads) for i,name in enumerate(['Austen','Hugo'])]
+ elif op=='details':result=r['book']
+ elif op=='local_files':result=[]
+ print(json.dumps(dict(id=r['id'],result=result)),flush=True)
+""")
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "spaces/books" as Books
+FloatingWindow {
+ implicitWidth:1440;implicitHeight:900
+ Books.Main {id:page;active:true;anchors.fill:parent}
+ property int stage:0
+ function find(item){if(item.objectName==="bookSearch")return item;for(const child of item.children??[]){const found=find(child);if(found)return found;}return null;}
+ Timer {interval:50;running:true;repeat:true;onTriggered:{try{
+  if(page.loading||page.books.length!==(stage===1?1:2))return;
+  if(page.books[0].reads!==(stage===3?2:1))throw Error("unexpected library read count");
+  if(stage===0){page.searchOpen=true;find(page).text="hugo";stage++;}
+  else if(stage===1){
+   if(page.selected.id!=="1")throw Error("wrong author selected");
+   page.updateBook(Object.assign({},page.selected,{description:"Fresh detail"}));
+   find(page).clear();stage++;
+  }else if(stage===2){
+   if(page.selected.id!=="1")throw Error("lost selection");
+   if(page.books[1].description!=="Fresh detail")throw Error("stale detail after clearing search");
+   page.refreshLocalLibrary();stage++;
+  }else{
+   page.active=false;if(page.localBooks)throw Error("hidden snapshot retained");
+   console.log("DISPLAY_PASS");Qt.quit();
+  }
+ }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
+ Timer {interval:5000;running:true;onTriggered:{console.error("DISPLAY_FAIL",stage,page.error);Qt.quit();}}
+}""",
+            setup=local_setup,
+        )
+
     def test_layout_details_escape_retention_jobs_and_independent_close(self):
         self.run_qml(
             """import QtQuick
@@ -252,6 +298,63 @@ ShellRoot {
             setup=setup,
         )
 
+    def test_serial_release_list_and_filter(self):
+        def serial_setup(root):
+            setup(root)
+            path = root / 'spaces/books/backend.py'
+            fixture = """    def lookup(url, params):
+        if '/metadata/' in url:
+            return dict(files=[dict(name='Test 1_jp2.zip'),dict(name='Test 3_jp2.zip')])
+        return dict(response=dict(numFound=0,docs=[]))
+    releases.request = lookup
+    BooksBackend.browse = lambda self,request:dict(items=[dict(title='Test',id='comics:test',source='comics',scanId='test')],next='')
+"""
+            path.write_text(
+                path.read_text().replace(
+                    '    backend = BooksBackend()\n',
+                    fixture + '    backend = BooksBackend()\n',
+                )
+            )
+
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ id:root
+ InteractionState {id:interactions}
+ SpaceHost {id:host;interactionState:interactions}
+ property int step:0
+ function check(value,message){if(!value)throw new Error(message);}
+ function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
+ Timer {interval:80;running:true;repeat:true;onTriggered:{try{
+  if(!host.currentPage){SpaceState.open("books",Quickshell.screens[0]);return;}
+  const page=host.currentPage;if(page.busy||!page.active||!page.selected.id)return;
+  if(step===0){
+    const source=find(page.toolbarTarget,"bookSource");
+    source.activated(4);check(page.catalogueFilters.shelf==="periodicals","periodicals");
+    source.activated(3);check(page.catalogueFilters.shelf==="comics","comics");step++;return;
+  }
+  if(step===1){
+    check(!find(page,"openLibraryButton")&&find(page,"readOnlineButton").options[0]==="Read scan"&&find(page,"favoriteButton").visible,"serial actions");
+    const tab=find(page,"releasesTab");check(tab.visible,"missing releases");tab.clicked();step++;return;
+  }
+  const list=find(page,"releaseList");
+  if(step===2){
+    if(!list?.count)return;
+    check(list.visible&&list.count===3&&!list.model[1].url&&list.model[2].label==="Issue 3","release rows");
+    find(page,"releaseFilter").text="Issue 3";step++;return;
+  }
+  check(list.count===1,"filter failed");
+  host.escapeHandler();check(page.tab==="releases"&&list.count===3,"filter escape");
+  host.escapeHandler();check(page.tab==="overview","release escape");
+  SpaceState.close("books");console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",error.message+" "+error.stack);Qt.quit();}}}
+ Timer {interval:9000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout",root.step);Qt.quit();}}
+}""",
+            setup=serial_setup,
+        )
+
     def test_catalogue_search_fields_and_filters(self):
         self.run_qml(
             """import QtQuick
@@ -268,7 +371,7 @@ ShellRoot {
   const page=host.currentPage;if(page.loading||!page.active)return;
   const toolbar=page.toolbarTarget;
   const source=find(toolbar,"bookSource"),fields=find(toolbar,"bookSearchBy"),filters=find(toolbar,"filtersButton");
-  check(source.currentText==="Books"&&source.count===3,"missing catalogues");
+  check(source.currentText==="Books"&&source.count===5,"missing catalogues");
   page.searchOpen=true;page.links=[{name:"Fixture"}];
   const search=find(toolbar,"bookSearch");search.text="fixture";
   filters.clicked();
@@ -286,7 +389,10 @@ ShellRoot {
   host.escapeHandler();fields.popup.itemAt(2).triggered();
   check(page.searchBy==="characters"&&!filters.visible,"character search leaked title controls");
   source.activated(1);
-  check(page.catalogueFilters.scans&&fields.text==="All"&&filters.visible,"archive filters");
+  check(page.shelf==="audiobooks"&&!page.archive&&fields.text==="All"&&filters.visible,"audiobook filters");
+  const archive=find(toolbar,"bookArchiveOnly");
+  archive.checked=true;archive.clicked();
+  check(page.catalogueFilters.scans&&page.shelf==="audiobooks","archive filters");
   source.activated(0);
   check(!page.catalogueFilters.scans&&page.filters.language==="eng","lost Books filters");
   SpaceState.close("books");console.log("DISPLAY_PASS");Qt.quit();
@@ -321,7 +427,7 @@ ShellRoot {
    check(page.error===""&&page.setupError.includes("unique"),"provider setup error lost: "+page.setupError);
    const message=find(page,"booksError");
    check(message.visible&&message.text===page.setupError,"provider setup error not shown");
-   check(!page.providerNames.length&&!find(page,"readOnlineButton").visible,"invalid providers still offered");
+   check(!page.providerNames.length&&find(page,"readOnlineButton").options.length===1,"invalid providers still offered");
    const book=page.selected;
    page.clearSelection();page.selectBook(Object.assign({},book,{favorite:false}));
    check(!page.personal.favorite,"fixture selection already favorite");

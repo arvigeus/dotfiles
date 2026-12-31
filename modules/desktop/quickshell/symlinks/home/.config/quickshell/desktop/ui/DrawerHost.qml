@@ -89,6 +89,8 @@ InteractionWindow {
         if (opened && page.status !== Loader.Ready && page.status !== Loader.Error)
             return;
         slide.to = opened ? 1 : 0;
+        // Reversing an unfinished slide only travels the remaining distance.
+        slide.duration = Math.round((opened ? 150 : 120) * Math.abs(slide.to - slideProgress));
         slide.restart();
     }
 
@@ -107,7 +109,6 @@ InteractionWindow {
         id: slide
         target: root
         property: "slideProgress"
-        duration: 200
         easing.type: Easing.OutCubic
         onFinished: if (!root.opened)
             root.presentationScreen = null

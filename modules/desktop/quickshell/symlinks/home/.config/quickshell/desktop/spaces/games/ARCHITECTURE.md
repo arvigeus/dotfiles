@@ -9,6 +9,17 @@ Library is the default so installed games work without IGDB credentials. Local
 imports are files, not launcher installations, and never execute automatically.
 Torrent/local-library helpers use the Games namespace and `game` kind.
 
+Both catalogue layouts stay ready. Only the visible one follows keyboard
+selection. Global settings load on first use. Hiding cancels outstanding search
+timers and restores only unfinished searches.
+
+Library groups launcher entries before filtering and paging. Store membership
+suffices for the All filter. Installed and Owned resolve store state with the
+same indexes used for the displayed page. Persist generated library records
+only on their requested page, keeping unchanged records and their IDs intact.
+Break title ties by provider identity so assigning a database ID on first
+display cannot shift page boundaries.
+
 Store actions must distinguish ownership, installation and launch availability.
 A native ProtonDB badge follows Steam's platform data, with cached `oslist` as
 fallback (it may include discontinued ports). HLTB estimates link to their match;

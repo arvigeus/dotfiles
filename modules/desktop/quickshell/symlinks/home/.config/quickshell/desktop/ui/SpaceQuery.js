@@ -105,7 +105,7 @@ function parse(text) {
     let parsed = {query:"", filters:{}, online:true}, error = "";
     try { parsed = criteria((match?.[2] || "").trim()); }
     catch (failure) { error = failure.message; }
-    return {kind: command ? kind : "", query: parsed.query, filters:parsed.filters,
+    return {kind: command ? kind : "", tail: match[2], query: parsed.query, filters:parsed.filters,
         online:parsed.online, error:error,
         hasCriteria: !!parsed.query || Object.keys(parsed.filters).length > 0 || !parsed.online,
         example: examples[kind] || "",

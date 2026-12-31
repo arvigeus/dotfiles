@@ -719,6 +719,9 @@ class HelperProcessTests(unittest.TestCase):
             text=True,
             env=env,
         )
+        # Cleanups run in reverse order. Stop a stuck helper before Popen
+        # closes all three pipes and waits for the child.
+        self.enterContext(process)
         self.addCleanup(lambda: process.poll() is None and process.kill())
         self.send(process, request)
         return process

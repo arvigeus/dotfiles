@@ -50,12 +50,24 @@ done < <(jq -r '.extra.cargo_packages[]?' "$config")
 
 # Manage uv tools declared by selected modules. Keep a small ownership list so
 # removing a module uninstalls only tools that this executor previously added.
-mapfile -t uv_tools < <(jq -r '.extra.uv_tools[]? | [.name, .source] | @tsv' "$config")
+# A failed inventory must never be interpreted as a request to uninstall tools.
+uv_specs=$(jq -er '
+    .extra | if has("uv_tools") then .uv_tools else [] end
+    | if type != "array" then error("Expected extra.uv_tools to be a list") else . end
+    | map([.name, .source] | @tsv) | join("\n")
+' "$config")
+uv_tools=()
+if [[ -n $uv_specs ]]; then
+    mapfile -t uv_tools <<< "$uv_specs"
+fi
 uv_state_dir="$user_home/.local/state/dotfiles"
 uv_state="$uv_state_dir/uv-tools"
 if ((${#uv_tools[@]})) || [[ -f $uv_state ]]; then
     install -d -o "$user" -g "$(id -gn "$user")" -m 0700 "$uv_state_dir"
-    mapfile -t previous_uv_tools < <(cat "$uv_state" 2> /dev/null || true)
+    previous_uv_tools=()
+    if [[ -f $uv_state ]]; then
+        mapfile -t previous_uv_tools < "$uv_state"
+    fi
     declared_uv_names=()
     managed_uv_names=()
     uv_failures=()

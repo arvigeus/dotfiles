@@ -4,36 +4,10 @@
 import argparse
 import json
 from pathlib import Path
-import shutil
 import tempfile
 
 from reconcile import Files, State, publish_tree
-
-
-def system_assets(config, repo, staging):
-    entries = []
-    for kind in ('files', 'symlinks'):
-        for entry in config['extra'][kind]:
-            if entry['target'].startswith('home/'):
-                continue
-            source = repo / entry['source']
-            target = Path(entry['target'])
-            if (
-                not target.is_absolute()
-                or '..' in target.parts
-                or target == Path('/')
-                or not source.is_file()
-                or not source.resolve().is_relative_to(repo.resolve())
-            ):
-                raise ValueError(f'Invalid asset: {entry}')
-            prepared = staging / str(len(entries))
-            if kind == 'files':
-                shutil.copy2(source, prepared)
-                prepared.chmod(int(entry['mode'], 8))
-            else:
-                prepared.symlink_to(source)
-            entries.append((prepared, target, 0, 0))
-    return entries
+from reconcile_assets import stage_home_assets, system_assets
 
 
 def main():
@@ -42,6 +16,7 @@ def main():
     assets = sub.add_parser('assets')
     assets.add_argument('config', type=Path)
     assets.add_argument('repo', type=Path)
+    assets.add_argument('--home-stage', type=Path)
     tree = sub.add_parser('tree')
     tree.add_argument('staging', type=Path)
     tree.add_argument('destination', type=Path)
@@ -70,8 +45,11 @@ def main():
         )
     else:
         config = json.loads(args.config.read_text())
+        repo = args.repo.resolve()
+        if args.home_stage is not None:
+            stage_home_assets(config, repo, args.home_stage)
         with tempfile.TemporaryDirectory() as directory:
-            entries = system_assets(config, args.repo.resolve(), Path(directory))
+            entries = system_assets(config, repo, Path(directory))
             complete = Files(state, force=args.force).sync('assets', entries)
     if not complete and not args.dry_run:
         parser.exit(

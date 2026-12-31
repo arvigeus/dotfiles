@@ -80,9 +80,11 @@ def open_provider(request, *, timeout, error_type, name=None):
     try:
         return urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as error:
-        if error.code in (429, 503) and error.headers:
+        if error.code in (429, 503):
             now = time.time()
-            deadline = _retry_until(error.headers.get('Retry-After'), now)
+            deadline = _retry_until((error.headers or {}).get('Retry-After'), now)
+            if error.code == 429 and (not math.isfinite(deadline) or deadline <= now):
+                deadline = now + 60
             if math.isfinite(deadline) and deadline > now:
                 remaining = _deadline(host, now, deadline) - now
                 error.close()

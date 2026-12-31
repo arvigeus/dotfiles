@@ -1886,6 +1886,30 @@ class GamesBackendTests(unittest.TestCase):
         self.assertEqual(len(records), 2)
         self.assertTrue(all(len(game['libraryStores']) == 1 for game in records))
 
+    def test_library_saves_only_the_visible_page_and_keeps_tied_editions_stable(self):
+        items = [
+            dict(externalId=str(1000 + i), title='Same title', installed=True)
+            for i in range(games.PAGE_SIZE + 3)
+        ]
+        self.set_library_state(items, [])
+        first = self.backend.library_games({})
+        with self.backend._db() as db:
+            count = db.execute('SELECT count(*) FROM games').fetchone()[0]
+            self.assertEqual(count, games.PAGE_SIZE)
+            db.execute('UPDATE games SET updated=1')
+        second = self.backend.library_games({'offset': first['next']})
+        page_ids = [game['id'] for game in first['items']]
+        self.assertEqual(
+            len(set(page_ids + [game['id'] for game in second['items']])), len(items)
+        )
+        again = self.backend.library_games({})
+        self.assertEqual([game['id'] for game in again['items']], page_ids)
+        with self.backend._db() as db:
+            unchanged = db.execute(
+                'SELECT count(*) FROM games WHERE updated=1'
+            ).fetchone()[0]
+        self.assertEqual(unchanged, games.PAGE_SIZE)
+
     def test_library_pages_search_and_saved_personal_state_without_network(self):
         items = [
             {'externalId': str(index + 1), 'title': f'Game {index:03}', 'owned': True}

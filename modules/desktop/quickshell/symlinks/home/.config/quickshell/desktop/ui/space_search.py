@@ -1,9 +1,10 @@
 """Shared, bounded Space discovery for the launcher and assistant. No playback."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
-from itertools import zip_longest
+from heapq import nsmallest
+from itertools import islice, zip_longest
 import json
 import math
 import os
@@ -63,11 +64,16 @@ def normalize(args):
     if type(online) is not bool or type(limit) is not int or not 1 <= limit <= 12:
         raise ValueError('online must be boolean and limit must be between 1 and 12.')
     filters = Filters.normalize(kind, args.get('filters', {}))
-    if online and kind in ('episode', 'youtube') and not query.strip():
-        raise ValueError('Online episode and YouTube searches require query text.')
-    return dict(
+    request = dict(
         kind=kind, query=query.strip(), online=online, limit=limit, filters=filters
     )
+    if (
+        kind in ('episode', 'youtube')
+        and not request['query']
+        and eligible_online(request)
+    ):
+        raise ValueError('Online episode and YouTube searches require query text.')
+    return request
 
 
 def root(variable, fallback):
@@ -85,7 +91,9 @@ def fold(value):
     )
 
 
-def matches(item, query):
+def matches(item, terms):
+    if not terms:
+        return True
     text = fold(
         ' '.join(
             str(item.get(k) or '')
@@ -100,7 +108,7 @@ def matches(item, query):
             )
         )
     )
-    return all(term in text for term in fold(query).split())
+    return all(term in text for term in terms)
 
 
 def read_json(path, default):
@@ -112,17 +120,20 @@ def read_json(path, default):
         return default
 
 
-def rows(path, sql, args=()):
-    return list(iter_rows(path, sql, args))
-
-
-def iter_rows(path, sql, args=()):
-    if not path.is_file():
-        return
+@contextmanager
+def snapshot(path):
     with closing(
         sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)
     ) as db:
-        yield from db.execute(sql, args)
+        db.execute('BEGIN')
+        yield db
+
+
+def rows(path, sql, args=()):
+    if not path.is_file():
+        return []
+    with snapshot(path) as db:
+        return list(db.execute(sql, args))
 
 
 def card(kind, item, *, local=False, saved=False, episode=None):
@@ -222,6 +233,7 @@ def card(kind, item, *, local=False, saved=False, episode=None):
                     'playCount',
                     'releaseDate',
                     'year',
+                    'popularity',
                     'votes',
                     'ratingCount',
                     'summary',
@@ -277,132 +289,108 @@ def bounded(value, depth=0):
     return value
 
 
-def media_local(args):
+def media_results(args):
     kind = args['kind']
+    path = (
+        root('XDG_DATA_HOME', '.local/share')
+        / ('movies' if kind == 'movie' else 'series')
+        / 'library.sqlite'
+    )
+    if not path.is_file():
+        return
     media_kind = 'movie' if kind == 'movie' else 'tv'
-    path = (
-        root('XDG_DATA_HOME', '.local/share')
-        / ('movies' if kind == 'movie' else 'series')
-        / 'library.sqlite'
-    )
-    query = (
-        EPISODE.sub('', args['query']).strip() if kind == 'episode' else args['query']
-    )
-    wanted = EPISODE.search(args['query']) if kind == 'episode' else None
+    query = args['query']
     numbers = None
-    if wanted:
-        numbers = (int(wanted[1] or wanted[3]), int(wanted[2] or wanted[4]))
-    titles, aliases, personal = media_snapshot(path)
-    result = []
-    for season, episode, filename, payload in rows(
-        path,
-        'SELECT season,episode,path,title_json FROM local_files WHERE kind=? ORDER BY title_id,season,episode',
-        (media_kind,),
-    ):
-        item = json.loads(payload)
-        item = item | titles.get(aliases.get(item.get('id'), item.get('id')), {})
-        item['favorite'] = bool(personal.get(item.get('id'), {}).get('favorite'))
-        if not Path(filename).is_file() or not matches(item, query):
-            continue
-        if numbers and numbers != (season, episode):
-            continue
-        episode_title = item.get('episodeTitle', '')
-        item = {
-            k: v
-            for k, v in item.items()
-            if k not in ('season', 'episode', 'episodeTitle')
-        }
-        item['local'] = True
-        result.append(
-            card(
-                kind,
-                item,
-                local=True,
-                episode=dict(
-                    season=season,
-                    number=episode,
-                    **({'title': episode_title} if episode_title else {}),
-                )
-                if kind == 'episode'
-                else None,
+    if kind == 'episode':
+        wanted = EPISODE.search(query)
+        if wanted:
+            numbers = (int(wanted[1] or wanted[3]), int(wanted[2] or wanted[4]))
+            query = EPISODE.sub('', query).strip()
+    terms = fold(query).split()
+    with snapshot(path) as db:
+        tables = {
+            name
+            for (name,) in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
             )
-        )
-    return result
-
-
-def media_snapshot(path):
-    tables = {
-        name
-        for (name,) in rows(path, "SELECT name FROM sqlite_master WHERE type='table'")
-    }
-    titles = (
-        {
-            item['id']: item
-            for (payload,) in rows(
-                path, "SELECT value FROM cache WHERE key LIKE 'title:%'"
-            )
-            for item in [json.loads(payload)]
-            if isinstance(item, dict) and item.get('id')
         }
-        if 'cache' in tables
-        else {}
-    )
-    aliases = (
-        dict(rows(path, 'SELECT alias,id FROM aliases')) if 'aliases' in tables else {}
-    )
-    personal = (
-        {
-            identity: json.loads(payload)
-            for identity, payload in rows(path, 'SELECT id,value FROM personal')
-        }
-        if 'personal' in tables
-        else {}
-    )
-    return titles, aliases, personal
-
-
-def media_saved(args):
-    kind = args['kind']
-    path = (
-        root('XDG_DATA_HOME', '.local/share')
-        / ('movies' if kind == 'movie' else 'series')
-        / 'library.sqlite'
-    )
-    if not rows(
-        path, "SELECT name FROM sqlite_master WHERE type='table' AND name='cache'"
-    ):
-        return []
-    titles, _aliases, personal = media_snapshot(path)
-    titles = {
-        identity: item | dict(favorite=bool(personal.get(identity, {}).get('favorite')))
-        for identity, item in titles.items()
-        if item.get('kind') == ('movie' if kind == 'movie' else 'tv')
-    }
-    if kind != 'episode':
-        return [
-            card(kind, item, saved=True)
-            for item in titles.values()
-            if matches(item, args['query'])
-        ]
-    wanted = EPISODE.search(args['query'])
-    query = EPISODE.sub('', args['query']).strip()
-    result = []
-    for key, payload in rows(
-        path, "SELECT key,value FROM cache WHERE key LIKE 'episodes:%'"
-    ):
-        identity, season, _page = json.loads(key.partition(':')[2])
-        item = titles.get(identity)
-        if not item or season is None:
-            continue
-        for episode in json.loads(payload).get('items', []):
-            if wanted and (int(episode['season']), int(episode['number'])) != (
-                int(wanted[1] or wanted[3]),
-                int(wanted[2] or wanted[4]),
+        personal = {}
+        if 'personal' in tables:
+            personal = {
+                identity: bool(json.loads(payload).get('favorite'))
+                for identity, payload in db.execute('SELECT id,value FROM personal')
+            }
+        titles = {}
+        if 'cache' in tables:
+            for (payload,) in db.execute(
+                "SELECT value FROM cache WHERE key LIKE 'title:%'"
             ):
+                item = json.loads(payload)
+                if (
+                    isinstance(item, dict)
+                    and item.get('id')
+                    and item.get('kind') == media_kind
+                ):
+                    item['favorite'] = personal.get(item['id'], False)
+                    titles[item['id']] = item
+
+        if 'local_files' in tables:
+            aliases = (
+                dict(db.execute('SELECT alias,id FROM aliases'))
+                if 'aliases' in tables
+                else {}
+            )
+            for season, episode, filename, payload in db.execute(
+                'SELECT season,episode,path,title_json FROM local_files WHERE kind=? ORDER BY title_id,season,episode',
+                (media_kind,),
+            ):
+                if numbers and numbers != (season, episode):
+                    continue
+                item = json.loads(payload)
+                identity = aliases.get(item.get('id'), item.get('id'))
+                item.update(titles.get(identity, {}))
+                item['favorite'] = personal.get(identity, False)
+                if not matches(item, terms) or not Path(filename).is_file():
+                    continue
+                episode_title = item.pop('episodeTitle', '')
+                item.pop('episode', None)
+                item.pop('season', None)
+                item['local'] = True
+                yield card(
+                    kind,
+                    item,
+                    local=True,
+                    episode=dict(
+                        season=season,
+                        number=episode,
+                        **({'title': episode_title} if episode_title else {}),
+                    )
+                    if kind == 'episode'
+                    else None,
+                )
+
+        if 'cache' not in tables or args['filters'].get('availability') == 'local':
+            return
+        if kind != 'episode':
+            for item in titles.values():
+                if matches(item, terms):
+                    yield card(kind, item, saved=True)
+            return
+        for key, payload in db.execute(
+            "SELECT key,value FROM cache WHERE key LIKE 'episodes:%'"
+        ):
+            identity, season, _page = json.loads(key.partition(':')[2])
+            item = titles.get(identity)
+            if not item or season is None:
                 continue
-            if matches({**item, 'episodeTitle': episode.get('title', '')}, query):
-                result.append(card(kind, item, saved=True, episode=episode))
-    return result
+            for episode in json.loads(payload).get('items', []):
+                if numbers and numbers != (
+                    int(episode['season']),
+                    int(episode['number']),
+                ):
+                    continue
+                if matches({**item, 'episodeTitle': episode.get('title', '')}, terms):
+                    yield card(kind, item, saved=True, episode=episode)
 
 
 def music_path():
@@ -423,73 +411,98 @@ def music_path():
 
 def music_local(args):
     path = music_path()
-    if path is None:
+    if path is None or not path.is_file():
         return []
     kinds = ('song', 'album', 'artist') if args['kind'] == 'music' else (args['kind'],)
-    result = []
-    for kind in kinds:
-        # Bound the SQLite result before materializing records in Python.
-        clauses, params = ['kind=?'], [kind]
-        for term in fold(args['query']).split():
-            clauses.append('instr(search,?)>0')
-            params.append(term)
-        sort = args['filters'].get('sort')
-        ordering = {
-            'newest': "json_extract(payload,'$.releaseDate') DESC",
-            'oldest': "json_extract(payload,'$.releaseDate') ASC",
-            'shortest': "json_extract(payload,'$.duration') ASC",
-            'longest': "json_extract(payload,'$.duration') DESC",
-        }.get(sort, 'sort,id')
-        accepted = 0
-        for (payload,) in iter_rows(
-            path,
-            'SELECT payload FROM records WHERE '
-            + ' AND '.join(clauses)
-            + " ORDER BY COALESCE(json_extract(payload,'$.local'),0) DESC,"
-            + ordering,
-            params,
+    with snapshot(path) as db:
+        # Filter-only /music visits all three categories. Share one scan of
+        # song metadata in a connection-private table, never in the catalogue.
+        shared = len(kinds) > 1 and not args['query']
+        if shared:
+            db.execute("""CREATE TEMP TABLE local_songs AS
+                SELECT id,album FROM records WHERE kind='song' AND json_extract(payload,'$.local')=1""")
+        return [
+            item for kind in kinds for item in music_candidates(db, kind, args, shared)
+        ]
+
+
+def music_candidates(db, kind, args, shared):
+    clauses, params = ['kind=?'], [kind]
+    for term in fold(args['query']).split():
+        clauses.append('instr(search,?)>0')
+        params.append(term)
+    ordering = {
+        'newest': "json_extract(payload,'$.releaseDate') DESC",
+        'oldest': "NULLIF(json_extract(payload,'$.releaseDate'),'') ASC NULLS LAST",
+        'shortest': "json_extract(payload,'$.duration') ASC NULLS LAST",
+        'longest': "json_extract(payload,'$.duration') DESC",
+    }.get(args['filters'].get('sort'), 'sort,id')
+    # An album/artist may only be local through a related song. Visit those
+    # candidates first, then verify the file before counting it as local.
+    marked = "COALESCE(json_extract(payload,'$.local'),0)"
+    related = {
+        'album': 'album=?',
+        'artist': 'id IN (SELECT song FROM artist_songs WHERE artist=?)',
+    }.get(kind)
+    if shared:
+        marked = {
+            'song': 'id IN (SELECT id FROM local_songs)',
+            'album': 'id IN (SELECT album FROM local_songs)',
+            'artist': """id IN (SELECT artist FROM artist_songs
+                                WHERE song IN (SELECT id FROM local_songs))""",
+        }[kind]
+    elif related:
+        # Use the same relation for the outer candidate and bound lookups below.
+        link = related.replace('?', 'candidate.id')
+        marked += f""" OR EXISTS (
+            SELECT 1 FROM records WHERE kind='song' AND {link}
+            AND json_extract(payload,'$.local')=1)"""
+    sql = f"""SELECT payload, ({marked}) AS marked FROM records AS candidate
+              WHERE {' AND '.join(clauses)} ORDER BY marked DESC, {ordering}"""
+    limit = args['limit']
+    local, saved = [], []
+    for payload, potential in db.execute(sql, params):
+        if not potential and (
+            len(saved) >= limit or args['filters'].get('availability') == 'local'
         ):
-            item = json.loads(payload)
-            local = bool(
-                item.get('local')
-                and Path(item.get('localPath') or '/nonexistent').is_file()
-            )
-            if kind in ('album', 'artist'):
-                related_sql = (
-                    'album=?'
-                    if kind == 'album'
-                    else 'id IN (SELECT song FROM artist_songs WHERE artist=?)'
+            break
+        item = json.loads(payload)
+        available = bool(
+            item.get('localPath')
+            and item.get('local')
+            and Path(item['localPath']).is_file()
+        )
+        if related:
+            if args['filters'].get('genre') and not (
+                item.get('genreNames') or item.get('genres')
+            ):
+                item['genreNames'] = [
+                    name
+                    for (name,) in db.execute(
+                        "SELECT DISTINCT name FROM genres WHERE kind='song' AND id IN (SELECT id FROM records WHERE kind='song' AND "
+                        + related
+                        + ')',
+                        (item['id'],),
+                    )
+                ]
+            if potential and not available:
+                available = any(
+                    filename and Path(filename).is_file()
+                    for (filename,) in db.execute(
+                        "SELECT json_extract(payload,'$.localPath') FROM records WHERE kind='song' AND json_extract(payload,'$.local')=1 AND "
+                        + related,
+                        (item['id'],),
+                    )
                 )
-                if args['filters'].get('genre') and not (
-                    item.get('genreNames') or item.get('genres')
-                ):
-                    item['genreNames'] = [
-                        name
-                        for (name,) in rows(
-                            path,
-                            "SELECT DISTINCT name FROM genres WHERE kind='song' AND id IN (SELECT id FROM records WHERE kind='song' AND "
-                            + related_sql
-                            + ')',
-                            (item['id'],),
-                        )
-                    ]
-                for (song_payload,) in iter_rows(
-                    path,
-                    "SELECT payload FROM records WHERE kind='song' AND COALESCE(json_extract(payload,'$.local'),0)=1 AND "
-                    + related_sql,
-                    (item['id'],),
-                ):
-                    song = json.loads(song_payload)
-                    if Path(song.get('localPath') or '/nonexistent').is_file():
-                        local = True
-                        break
-            candidate = card(kind, item, local=local, saved=True)
-            if candidate and Filters.accepts(candidate, args['filters']):
-                result.append(candidate)
-                accepted += 1
-                if accepted >= 36:
+        candidate = card(kind, item, local=available, saved=True)
+        if candidate and Filters.accepts(candidate, args['filters']):
+            if available:
+                local.append(candidate)
+                if len(local) >= limit:
                     break
-    return result
+            elif len(saved) < limit:
+                saved.append(candidate)
+    return local + saved[: limit - len(local)]
 
 
 def local_results(args):
@@ -499,9 +512,10 @@ def local_results(args):
         root('XDG_CACHE_HOME', '.cache'),
     )
     if kind in ('movie', 'series', 'episode'):
-        return media_local(args) + media_saved(args)
+        return media_results(args)
     if kind in ('music', 'song', 'album', 'artist'):
         return music_local(args)
+    terms = fold(args['query']).split()
     if kind in ('radio', 'tv'):
         space = 'radio' if kind == 'radio' else 'television'
         items = read_json(data / space / 'favorites.json', [])
@@ -510,7 +524,7 @@ def local_results(args):
         }
         if kind == 'tv':
             items += read_json(cache / space / 'catalogue.json', {}).get('channels', [])
-        return [
+        return (
             card(
                 kind,
                 item
@@ -521,19 +535,19 @@ def local_results(args):
                 saved=True,
             )
             for item in items
-            if isinstance(item, dict) and matches(item, args['query'])
-        ]
+            if isinstance(item, dict) and matches(item, terms)
+        )
     if kind == 'youtube':
         downloads = (
             read_json(data / 'streaming/library.json', {}).get('downloads', {}).values()
         )
-        return [
+        return (
             card(kind, saved['video'], local=True)
             for saved in downloads
             if isinstance(saved.get('video'), dict)
-            and matches(saved['video'], args['query'])
+            and matches(saved['video'], terms)
             and Path(saved.get('path') or '/nonexistent').is_file()
-        ]
+        )
     if kind == 'game':
         from spaces.games import itch
         from spaces.games.backend import GamesBackend, STORE_LABELS
@@ -541,12 +555,12 @@ def local_results(args):
         backend = GamesBackend()
         # Legendary's ordinary library refresh can log in to Epic. Local search
         # uses saved ownership, current Steam manifests and itch installations.
-        snapshot, _fresh = backend._cache_get('libraries:v1', 0, allow_stale=True)
+        libraries, _fresh = backend._cache_get('libraries:v1', 0, allow_stale=True)
         empty = dict(
             items=[], ownedIds=[], ownershipKnown=False, installationKnown=False
         )
         backend._library_snapshot = {
-            store: (snapshot or {}).get(store, dict(empty)) for store in STORE_LABELS
+            store: (libraries or {}).get(store, dict(empty)) for store in STORE_LABELS
         }
         backend._library_snapshot['steam'] = backend._steam_state(offline=True)
         backend._library_snapshot['itch'] = itch.read(backend.env, backend._which)
@@ -615,6 +629,7 @@ def eligible_online(args):
     filters = args['filters']
     return (
         args['online']
+        and args['kind'] != 'tv'
         and filters.get('availability', 'any') == 'any'
         and not any(filters.get(name) for name in ('favorites', 'installed', 'owned'))
     )
@@ -938,45 +953,68 @@ def filter_options(args):
     return result
 
 
-def merge(items, limit, diverse=False, sort='relevance'):
-    unique = {}
+def distinct(items):
+    seen = set()
     for item in items:
-        if item:
-            unique.setdefault(item['id'], item)
-    ordered = sorted(
-        unique.values(),
-        key=lambda item: (
+        if item and item['id'] not in seen:
+            seen.add(item['id'])
+            yield item
+
+
+def merge(items, limit, diverse=False, sort='relevance'):
+    def rank(item):
+        return (
             {'Local': 0, 'Saved': 1, 'Online': 2}[item['availability']],
             Filters.sort_key(item, sort) if sort != 'relevance' else 0,
-        ),
-    )
-    if diverse:
-        balanced = []
-        for availability in ('Local', 'Saved', 'Online'):
-            groups = (
-                [
-                    item
-                    for item in ordered
-                    if item['availability'] == availability and item['kind'] == category
-                ]
-                for category in ('song', 'album', 'artist')
-            )
-            for group in zip_longest(*groups):
-                balanced.extend(item for item in group if item)
-        ordered = balanced
-    return ordered[:limit]
+        )
+
+    if not diverse:
+        return nsmallest(limit, distinct(items), key=rank)
+    ordered = sorted(distinct(items), key=rank)
+    balanced = []
+    for availability in ('Local', 'Saved', 'Online'):
+        groups = (
+            [
+                item
+                for item in ordered
+                if item['availability'] == availability and item['kind'] == category
+            ]
+            for category in ('song', 'album', 'artist')
+        )
+        for group in zip_longest(*groups):
+            balanced.extend(item for item in group if item)
+    return balanced[:limit]
+
+
+def local_shortlist(args):
+    candidates = local_results(args)
+    sort = args['filters'].get('sort', 'relevance')
+    if args['kind'] in (
+        'movie',
+        'series',
+        'episode',
+        'radio',
+        'tv',
+        'youtube',
+    ):
+        # These sources already yield local before saved. Stop only after
+        # filtering and deduplication, so repeats cannot displace later matches.
+        candidates = (
+            item
+            for item in candidates
+            if item and Filters.accepts(item, args['filters'])
+        )
+        if sort == 'relevance':
+            return list(islice(distinct(candidates), args['limit']))
+    # Games and music filter while paging their own libraries.
+    return merge(candidates, args['limit'], args['kind'] == 'music', sort)
 
 
 def search(args, publish=None):
     args = normalize(args)
     items, warnings = [], []
     try:
-        items = merge(
-            filtered(local_results(args), args),
-            args['limit'],
-            args['kind'] == 'music',
-            args['filters'].get('sort', 'relevance'),
-        )
+        items = local_shortlist(args)
     except SearchDeadline:
         result = dict(items=[], warning=DEADLINE_MESSAGE, complete=True)
         if publish:
@@ -984,16 +1022,17 @@ def search(args, publish=None):
         return result
     except SEARCH_ERRORS as error:
         warnings.append('Saved results: ' + str(error))
-    if publish:
-        publish(
-            dict(
-                items=items,
-                warning=' '.join(warnings),
-                complete=not eligible_online(args),
-                filters=args['filters'],
+    # Online cards cannot displace local or saved results.
+    if eligible_online(args) and len(items) < args['limit']:
+        if publish:
+            publish(
+                dict(
+                    items=items,
+                    warning=' '.join(warnings),
+                    complete=False,
+                    filters=args['filters'],
+                )
             )
-        )
-    if eligible_online(args):
         try:
             remote, warning = online_results(args)
             items = merge(

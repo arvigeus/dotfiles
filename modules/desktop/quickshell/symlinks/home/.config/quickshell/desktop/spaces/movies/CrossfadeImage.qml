@@ -6,6 +6,7 @@ Item {
     id: root
 
     property var cacheService: ImageCache
+    property bool deferLoad: false
     property url source
     property int fillMode: Image.PreserveAspectCrop
     property int horizontalAlignment: Image.AlignHCenter
@@ -95,11 +96,9 @@ Item {
                 retryCount++;
                 retry.restart();
             }
-            if (displayedSource.toString()) {
-                incoming = null;
-                return;
-            }
-            fade.start();
+            // There are no incoming pixels to animate. Keep the current
+            // buffer (or fallback) and let the retry own the next attempt.
+            incoming = null;
             return;
         }
         if (item.loadStatus !== Image.Ready)
@@ -141,11 +140,11 @@ Item {
         retry.stop();
         if (resetOnSourceChange) {
             clear();
-        } else if (fade.running && incoming && incoming.remoteSource.toString() !== source.toString()) {
-            // A newer request supersedes the image currently fading in.
+        } else if (incoming && incoming.remoteSource.toString() !== source.toString() && (fade.running || source.toString() === displayedSource.toString())) {
+            // Returning to the displayed image must cancel a pending fetch too.
             fade.stop();
             const outgoing = frontIsA ? a : b;
-            outgoing.opacity = 1;
+            outgoing.opacity = hasImage ? 1 : 0;
             incoming.opacity = 0;
             incoming.remoteSource = "";
             incoming = null;
@@ -186,27 +185,26 @@ Item {
             root.prepare();
         }
     }
-    // Error handling can clear a buffer. Defer it until loadStatus has finished
-
-    // evaluating. Owned timers also cancel pending handlers when Movies closes.
-    Timer {
-        id: readyA
-
-        interval: 0
-        onTriggered: root.ready(a)
+    // Only terminal states of the current incoming buffer need attention.
+    // Defer until loadStatus has finished evaluating, since ready() can clear it.
+    function scheduleReady(item) {
+        if (item === incoming && (item.loadStatus === Image.Ready || item.loadStatus === Image.Error))
+            readyTimer.start();
     }
 
     Timer {
-        id: readyB
+        id: readyTimer
 
         interval: 0
-        onTriggered: root.ready(b)
+        onTriggered: if (root.incoming)
+            root.ready(root.incoming)
     }
 
     CachedImage {
         id: a
 
         cacheService: root.cacheService
+        deferLoad: root.deferLoad
         objectName: "imageA"
         anchors.fill: parent
         asynchronous: true
@@ -214,13 +212,15 @@ Item {
         fillMode: root.fillMode
         horizontalAlignment: root.horizontalAlignment
         sourceSize.width: Math.min(root.imageWidth, Math.max(1, Math.ceil(root.width * Screen.devicePixelRatio)))
-        onLoadStatusChanged: readyA.restart()
+        z: root.fadeInOnTop && root.incoming === a ? 1 : 0
+        onLoadStatusChanged: root.scheduleReady(a)
     }
 
     CachedImage {
         id: b
 
         cacheService: root.cacheService
+        deferLoad: root.deferLoad
         objectName: "imageB"
         anchors.fill: parent
         asynchronous: true
@@ -228,7 +228,8 @@ Item {
         fillMode: root.fillMode
         horizontalAlignment: root.horizontalAlignment
         sourceSize.width: Math.min(root.imageWidth, Math.max(1, Math.ceil(root.width * Screen.devicePixelRatio)))
-        onLoadStatusChanged: readyB.restart()
+        z: root.fadeInOnTop && root.incoming === b ? 1 : 0
+        onLoadStatusChanged: root.scheduleReady(b)
     }
 
     ParallelAnimation {
@@ -256,7 +257,7 @@ Item {
         NumberAnimation {
             target: root.frontIsA ? a : b
             property: "opacity"
-            to: root.fadeInOnTop ? 1 : 0
+            to: root.fadeInOnTop && root.incoming?.remoteSource.toString() ? 1 : 0
             duration: root.duration
             easing.type: Easing.InOutQuad
         }

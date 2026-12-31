@@ -8,6 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
+from spaces.movies.provider_http import open_provider
 
 BASE = 'https://howlongtobeat.com'
 HEADERS = {
@@ -105,7 +106,7 @@ class Client:
             url, data=body, headers={**HEADERS, **(headers or {})}
         )
         try:
-            with urllib.request.urlopen(request, timeout=8) as response:
+            with open_provider(request, timeout=8, error_type=HltbError) as response:
                 data = response.read(2 * 1024 * 1024 + 1)
             if len(data) > 2 * 1024 * 1024:
                 raise HltbError('HowLongToBeat returned too much data.')

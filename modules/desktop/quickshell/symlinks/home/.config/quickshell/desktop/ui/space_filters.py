@@ -263,6 +263,8 @@ def year(item):
 
 def accepts(card, filters, trusted=()):
     """Missing metadata never satisfies a constraint unless its provider applied it."""
+    if not filters or filters.keys() == {'sort'}:
+        return True
     item = item_for(card)
     availability = filters.get('availability', 'any')
     if availability == 'local' and card['availability'] != 'Local':

@@ -31,6 +31,21 @@ class SeriesEpisodeTests(unittest.TestCase):
             json.dumps(dict(providers=[dict(id='tmdb', env=dict(API_KEY='fixture'))]))
         )
 
+    def test_episode_bookmark_survives_reopen_and_clears_independently(self):
+        title = dict(id='tt101', kind='tv', title='Show')
+        mark = dict(season=0, number=4)
+        self.backend.save(dict(title=title, values=dict(bookmark=mark)))
+        other = Backend(
+            self.backend.config_path, self.root / 'data', self.root / 'cache'
+        )
+        self.assertEqual(other.personal('tt101')['bookmark'], mark)
+        self.assertNotIn('bookmark', other.personal('tt102'))
+        saved = other.save(dict(title=title, values=dict(favorite=True)))
+        self.assertEqual(saved['bookmark'], mark)
+        cleared = other.save(dict(title=title, values=dict(bookmark=None)))
+        self.assertTrue(cleared['favorite'])
+        self.assertNotIn('bookmark', cleared)
+
     def test_refresh_bypasses_cached_seasons_and_episodes(self):
         show = dict(id='tt101', imdbId='tt101', kind='tv', title='Show', tmdbId=7)
         aired = []

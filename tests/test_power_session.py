@@ -449,7 +449,11 @@ for line in sys.stdin:
  request=json.loads(line)
  if request['op']=='power': state['power']=request['onBattery']
  else: time.sleep(.1); state['lastOperation']=request['op']
+ if request['op']=='charge-once': state['once']={'key':'test'}
+ if request['op']=='record': state.update(once=None,recording={'running':True})
+ if request['op']=='stop-recording': state['recording']['running']=False
  print(json.dumps(dict(state=state,reply=request['op']!='power')),flush=True)
+time.sleep(.2)
 """)
 
         self.run_qml(
@@ -458,9 +462,10 @@ import Quickshell
 import "drawers/power"
 ShellRoot {
  QtObject {id:owner}
- Component.onCompleted: {PowerSession.start();PowerService.observe(owner,true,false);}
+ Component.onCompleted: {PowerSession.idleTimeout=80;PowerSession.start();PowerService.observe(owner,true,false);}
  function check(v,m){if(!v)throw new Error(m);}
  property int stage:0
+ property int ticks:0
  Timer {interval:50;repeat:true;running:true;onTriggered:{try{
   if(stage===0&&PowerSession.ready&&PowerService.loaded&&!PowerService.reading&&PowerSession.state.power!=="unset"){
    check(PowerSession.state.power===PowerSession.batteryPower,"battery state not reported");
@@ -470,6 +475,18 @@ ShellRoot {
   }else if(stage===1&&!PowerSession.busy&&!PowerService.running){
    check(PowerSession.state.lastOperation==="charge-limit","dismissal lost charge mutation");
    check(PowerSession.pending===0,"battery report counted as an action");
+   PowerSession.send({op:"charge-once"});stage++;
+  }else if(stage===2&&!PowerSession.busy&&++ticks>5){
+   check(PowerSession.ready&&PowerSession.state.once,"idle timeout lost charge restoration");
+   PowerSession.send({op:"record"});ticks=0;stage++;
+  }else if(stage===3&&!PowerSession.busy&&++ticks>5){
+   check(PowerSession.ready&&PowerSession.state.recording.running,"idle timeout lost recording");
+   PowerSession.send({op:"stop-recording"});stage++;
+  }else if(stage===4&&!PowerSession.ready){
+   check(!PowerSession.error&&!PowerSession.pending&&!PowerSession.busy,"unclean session stop");
+   PowerService.observe(owner,true,false);stage++;
+  }else if(stage===5&&PowerSession.ready&&PowerSession.state.power!=="unset"){
+   check(!PowerSession.error&&!PowerSession.state.lastOperation,"session did not restart");
    console.log("DISPLAY_PASS");Qt.quit();
   }
  }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}

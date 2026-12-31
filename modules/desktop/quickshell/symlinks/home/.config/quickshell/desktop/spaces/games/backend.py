@@ -41,6 +41,7 @@ from spaces.games.igdb import normalize as normalize_igdb_game
 from spaces.games import content, gog, hltb, itch, launch, launcher_setup, presentation
 from spaces.movies.worker import serve, own_process_group
 from spaces.movies.local import LocalLibrary
+from spaces.movies.provider_http import open_provider
 
 CONFIG = (
     Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config'))
@@ -956,12 +957,15 @@ class GamesBackend:
                         merged[key] = value
                 game = merged
             game['id'] = game_id
+            payload = json.dumps(game, ensure_ascii=False)
+            if provider == 'library' and row and row['payload'] == payload:
+                return game
             db.execute(
                 'INSERT OR REPLACE INTO games(id,catalog_id,payload,updated) VALUES(?,?,?,?)',
                 (
                     game_id,
                     db_catalog_id,
-                    json.dumps(game, ensure_ascii=False),
+                    payload,
                     self._clock(),
                 ),
             )
@@ -1021,7 +1025,9 @@ class GamesBackend:
             url, data=body, method=method, headers=headers or {}
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with open_provider(
+                request, timeout=timeout, error_type=GamesError
+            ) as response:
                 payload = response.read(max_bytes + 1)
                 if len(payload) > max_bytes:
                     raise GamesError(
@@ -1063,7 +1069,7 @@ class GamesBackend:
 
         return {k: v for k, v in state.items() if k in self._providers}
 
-    def _with_library_indicators(self, items, labels=True):
+    def _with_library_indicators(self, items, *, state=None, indexes=None):
         ids = [str(game.get('id', '')) for game in items if game.get('id')]
         favorite_ids = set()
         overrides = {}
@@ -1071,8 +1077,10 @@ class GamesBackend:
         store_rows = []
         # One connection serves every snapshot read; listings never touch the network.
         with self._db() as db:
-            state = self._library_state(db)
-            indexes = _library_indexes(state)
+            if state is None:
+                state = self._library_state(db)
+            if indexes is None:
+                indexes = _library_indexes(state)
             if ids:
                 placeholders = ','.join('?' for _ in ids)
                 rows = db.execute(
@@ -1093,8 +1101,7 @@ class GamesBackend:
                 if game.get('catalogProvider') in ('web', 'retro'):
                     displayed['favorite'] = game['id'] in favorite_ids
                     output.append(displayed)
-                    if labels:
-                        store_rows.append([])
+                    store_rows.append([])
                     continue
                 rows = self._available_stores(
                     game, state, overrides.get(game.get('id', ''), {}), indexes
@@ -1106,13 +1113,11 @@ class GamesBackend:
                     row['store'] for row in rows if row['ownership'] == 'owned'
                 ]
                 displayed['favorite'] = str(game.get('id', '')) in favorite_ids
-                if labels:
-                    store_rows.append(rows)
+                store_rows.append(rows)
                 output.append(displayed)
-            if labels:
-                local = self._steam_labels(store_rows)
-                for displayed, rows in zip(output, store_rows):
-                    displayed['content'] = self._content_labels(rows, local, db)
+            local = self._steam_labels(store_rows)
+            for displayed, rows in zip(output, store_rows):
+                displayed['content'] = self._content_labels(rows, local, db)
         return output
 
     def _steam_caches(self):
@@ -1458,6 +1463,7 @@ class GamesBackend:
         for row in match_rows:
             overrides.setdefault(row['game_id'], {})[row['store']] = row['external_id']
         candidates = {}
+        library_ids = {}
         for row in saved_rows:
             try:
                 game = json.loads(row['payload'])
@@ -1469,6 +1475,10 @@ class GamesBackend:
                 and mode == 'all'
             ):
                 local.append(game)
+            if game.get('catalogProvider') == 'library':
+                if game.get('catalogProviderId') and game.get('id'):
+                    library_ids[game['catalogProviderId']] = game['id']
+                continue
             if game.get('catalogProvider') != 'igdb':
                 continue
             for store in STORE_LABELS:
@@ -1513,75 +1523,72 @@ class GamesBackend:
                 groups.setdefault(key, []).append((store, item, catalogue_game))
 
         records = []
-        with self._db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            for key, members in groups.items():
-                # Multiple editions with the same launcher title remain separate.
-                stores = [store for store, _, _ in members]
-                partitions = (
-                    [[member] for member in members]
-                    if len(stores) != len(set(stores))
-                    else [members]
-                )
-                for group in partitions:
-                    catalogue_game = group[0][2]
-                    if catalogue_game:
-                        game = dict(catalogue_game)
-                    else:
-                        references = [
-                            {
-                                'store': store,
-                                'externalId': item['externalId'],
-                                **(
-                                    {'url': item['storeUrl']}
-                                    if item.get('storeUrl')
-                                    else {}
-                                ),
-                            }
-                            for store, item, _ in group
-                        ]
-                        identity = (
-                            key
-                            if len(partitions) == 1
-                            else group[0][0] + ':' + group[0][1]['externalId']
-                        )
-                        game = self._save_game(
-                            identity,
-                            {
-                                'catalogProvider': 'library',
-                                'catalogProviderId': identity,
-                                'title': group[0][1]['title'],
-                                'storeReferences': references,
-                            },
-                            merge=False,
-                            connection=db,
-                        )
-                    game['libraryEntry'] = True
-                    game['libraryStores'] = (
-                        stores if len(partitions) == 1 else [group[0][0]]
+        for key, members in groups.items():
+            # Multiple editions with the same launcher title remain separate.
+            stores = [store for store, _, _ in members]
+            partitions = (
+                [[member] for member in members]
+                if len(stores) != len(set(stores))
+                else [members]
+            )
+            for group in partitions:
+                catalogue_game = group[0][2]
+                if catalogue_game:
+                    game = dict(catalogue_game)
+                else:
+                    references = [
+                        {
+                            'store': store,
+                            'externalId': item['externalId'],
+                            **(
+                                {'url': item['storeUrl']}
+                                if item.get('storeUrl')
+                                else {}
+                            ),
+                        }
+                        for store, item, _ in group
+                    ]
+                    identity = (
+                        key
+                        if len(partitions) == 1
+                        else group[0][0] + ':' + group[0][1]['externalId']
                     )
-                    if not query or query in _title_key(game.get('title', '')):
-                        records.append(game)
+                    game = {
+                        'catalogProvider': 'library',
+                        'catalogProviderId': identity,
+                        'title': group[0][1]['title'],
+                        'storeReferences': references,
+                    }
+                    if identity in library_ids:
+                        game['id'] = library_ids[identity]
+                game['libraryEntry'] = True
+                game['libraryStores'] = (
+                    stores if len(partitions) == 1 else [group[0][0]]
+                )
+                if not query or query in _title_key(game.get('title', '')):
+                    records.append(game)
 
-        # Store state filters the whole library; content labels are only
-        # needed for the returned page.
+        # Group membership already answers the default All view. Only installed
+        # and owned filters need per-store matching before slicing the page.
         def matches(game):
-            stores = game[
-                {
-                    'all': 'libraryStores',
-                    'installed': 'installedBy',
-                    'owned': 'ownedBy',
-                }[mode]
-            ]
-            if selected_store == 'all':
-                return bool(stores)
-            return selected_store in game['libraryStores'] and selected_store in stores
+            if selected_store != 'all' and selected_store not in game['libraryStores']:
+                return False
+            if mode == 'all':
+                return True
+            stores = self._available_stores(
+                game, state, overrides.get(game.get('id'), {}), indexes
+            )
+            return any(
+                (selected_store == 'all' or row['store'] == selected_store)
+                and (
+                    row['installed']
+                    if mode == 'installed'
+                    else row['ownership'] == 'owned'
+                )
+                for row in stores
+            )
 
-        records = [
-            game
-            for game in self._with_library_indicators(records, labels=False)
-            if matches(game)
-        ]
+        records = [game for game in records if matches(game)]
         if selected_store in ('all', 'retro') and mode != 'owned':
             local.extend(retro.installed_games(self))
         records.extend(
@@ -1590,7 +1597,10 @@ class GamesBackend:
         records.sort(
             key=lambda game: (
                 _title_key(game.get('title', '')),
-                game.get('id') or game['catalogProviderId'],
+                # Keep ties stable when visiting a page first assigns local IDs.
+                game['catalogProviderId']
+                if game['catalogProvider'] == 'library'
+                else game.get('id') or game['catalogProviderId'],
             )
         )
         warnings = [
@@ -1601,6 +1611,15 @@ class GamesBackend:
         with self._db() as db:
             page = []
             for game in records[offset : offset + PAGE_SIZE]:
+                if game['catalogProvider'] == 'library':
+                    if not db.in_transaction:
+                        db.execute('BEGIN IMMEDIATE')
+                    stores = game.pop('libraryStores')
+                    del game['libraryEntry']
+                    game = self._save_game(
+                        game['catalogProviderId'], game, merge=False, connection=db
+                    )
+                    game.update(libraryStores=stores, libraryEntry=True)
                 if game['catalogProvider'] == 'retro':
                     game = self._save_game(
                         game['catalogProviderId'], game, merge=False, connection=db
@@ -1611,7 +1630,7 @@ class GamesBackend:
                     )[0]
                 page.append(game)
         return {
-            'items': self._with_library_indicators(page),
+            'items': self._with_library_indicators(page, state=state, indexes=indexes),
             'next': offset + PAGE_SIZE if len(records) > offset + PAGE_SIZE else None,
             'setupRequired': False,
             'warning': '\n'.join(warnings),
@@ -3233,6 +3252,8 @@ class GamesBackend:
             return self.content_rating(request)
         if op == 'local_list':
             return self.local.list('game')
+        if op == 'finished_downloads':
+            return self.local.finished_downloads(request.get('kind'))
         if op == 'local_files':
             return self.local.files(request['title'])
         if op == 'presentation':

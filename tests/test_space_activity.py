@@ -108,7 +108,7 @@ FloatingWindow {
   if(stage===1){
    if(!tip.visible)return;
    check(spinner.running&&tip.text.includes("Loading videos")&&tip.text.includes("Loading details"),"concurrent tasks missing");
-   check(field.activeFocus&&!tip.grabFocus,"activity tooltip took focus");
+   check(field.activeFocus&&!tip.popupLoader.item.grabFocus,"activity tooltip took focus");
    activity.tasks=[activity.task(true,"details","Loading details…")];stage++;return;
   }
   if(stage===2){

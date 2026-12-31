@@ -99,6 +99,7 @@ Item {
         property int clicks: 0
         function wheel(item, dx, dy) { mouseWheel(item, 80, 80, dx, dy, Qt.NoButton, Qt.NoModifier, 0); }
         function init() {
+            verticalWheel.smoothSteps = horizontalWheel.smoothSteps = false;
             vertical.cancelFlick(); horizontal.cancelFlick(); inner.cancelFlick(); outer.cancelFlick();
             vertical.topMargin = 0; vertical.bottomMargin = 0; vertical.contentHeight = 1000;
             vertical.interactive = true; vertical.contentY = 0; horizontal.contentX = 0;
@@ -119,6 +120,56 @@ Item {
             for (let i = 0; i < 3; i++) wheel(vertical, 0, -120);
             compare(vertical.contentY, 480);
             wheel(vertical, 0, 120); compare(vertical.contentY, 360);
+        }
+        function test_catalogue_accumulates_and_yields_to_navigation() {
+            verticalWheel.smoothSteps = true;
+            wheel(vertical, 0, -120);
+            verify(vertical.contentY > 0 && vertical.contentY < 120);
+            verify(!verticalWheel.fastScrolling);
+            wheel(vertical, 0, -120);
+            verify(verticalWheel.fastScrolling);
+            tryCompare(vertical, "contentY", 240);
+            verify(!verticalWheel.stepping && !verticalWheel.fastScrolling);
+            wheel(vertical, 0, -120);
+            const turning = vertical.contentY;
+            wheel(vertical, 0, 120);
+            verify(vertical.contentY < turning);
+            tryCompare(vertical, "contentY", turning - 120);
+            wheel(vertical, 0, -120);
+            vertical.contentY = 500;
+            tryCompare(verticalWheel, "stepping", false);
+            compare(vertical.contentY, 500);
+            wheel(vertical, 0, -30);
+            compare(vertical.contentY, 530);
+            verify(!verticalWheel.stepping);
+        }
+        function test_rail_burst_retargets_without_extra_position_changes() {
+            horizontalWheel.smoothSteps = true;
+            horizontalWheel.scroll(event(Qt.NoScrollPhase, -120, 0));
+            const first = horizontal.contentX;
+            verify(first > 0 && first < 160);
+            horizontalWheel.scroll(event(Qt.NoScrollPhase, -120, 0));
+            horizontalWheel.scroll(event(Qt.NoScrollPhase, -120, 0));
+            compare(horizontal.contentX, first);
+            tryCompare(horizontal, "contentX", 480);
+            verify(!horizontalWheel.stepping);
+        }
+        function test_catalogue_edges_and_precise_horizontal_gestures() {
+            horizontalWheel.smoothSteps = true;
+            horizontal.contentX = 800;
+            wheel(horizontal, 0, -120);
+            tryCompare(horizontal, "contentX", 820);
+            const edge = event(Qt.NoScrollPhase, -120, 0);
+            horizontalWheel.scroll(edge);
+            verify(!edge.accepted && !horizontalWheel.stepping);
+            horizontalWheel.scroll(event(Qt.ScrollUpdate, 120, 7));
+            compare(horizontal.contentX, 813);
+            verify(!horizontalWheel.stepping);
+            wheel(horizontal, 120, 0);
+            const stopped = horizontal.contentX;
+            horizontalWheel.smoothSteps = false;
+            tryCompare(horizontalWheel, "stepping", false);
+            compare(horizontal.contentX, stopped);
         }
         function test_bounds_margins_and_short_content() {
             vertical.topMargin = 20; vertical.bottomMargin = 30; vertical.contentY = -20;

@@ -82,25 +82,12 @@ trap 'rm -rf -- "$staging"' EXIT
 export HOME=$staging/home
 export XDG_CONFIG_HOME=$HOME/.config XDG_DATA_HOME=$HOME/.local/share
 export XDG_STATE_HOME=$HOME/.local/state XDG_CACHE_HOME=$HOME/.local/cache
-mkdir -p -- "$HOME"
 state=${DOTFILES_STATE_DIR:-/var/lib/dotfiles/$user_uid}
 publish_options=()
 [[ $mode != install ]] || publish_options+=(--force)
-python3 "$repo_dir/scripts/reconcile-files.py" assets "$config" "$repo_dir" "$state" "${publish_options[@]}"
+python3 "$repo_dir/scripts/reconcile-files.py" assets "$config" "$repo_dir" "$state" --home-stage "$HOME" "${publish_options[@]}"
 export DOTFILES_SYSTEM_STAGE=$staging/system
 mkdir -p -- "$DOTFILES_SYSTEM_STAGE"
-
-while IFS=$'\t' read -r source target file_mode; do
-    if [[ $target == home/* ]]; then
-        install -Dp -m "$file_mode" -- "$repo_dir/$source" "$HOME/${target#home/}"
-    fi
-done < <(jq -r '.extra.files[] | [.source, .target, .mode] | @tsv' "$config")
-while IFS=$'\t' read -r source target; do
-    [[ $target == home/* ]] || continue
-    target=$HOME/${target#home/}
-    mkdir -p -- "$(dirname -- "$target")"
-    ln -sfnT -- "$repo_dir/$source" "$target"
-done < <(jq -r '.extra.symlinks[] | [.source, .target] | @tsv' "$config")
 
 # Package builds run in the shell environment installed above.
 bash "$repo_dir/scripts/extra-packages.sh" "$config" "$user"

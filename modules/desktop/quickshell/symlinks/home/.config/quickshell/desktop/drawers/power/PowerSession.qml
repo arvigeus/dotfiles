@@ -4,14 +4,16 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Services.UPower
 
-// session.py owns confirmed mode changes, charge-once and recording lifetimes;
-// started once from shell.qml.
+// session.py owns confirmed mode changes, charge-once and recording lifetimes.
+// Start at login to reconcile saved charge limits, then only as needed.
 Singleton {
     id: root
     property bool started: false
+    property bool observing: false
+    property alias idleTimeout: idle.interval
     property bool ready: false
     property int pending: 0
-    readonly property bool busy: pending > 0 || (started && !ready)
+    readonly property bool busy: pending > 0 || (observing && !ready)
     property var state: ({
             once: null,
             recording: null,
@@ -26,7 +28,9 @@ Singleton {
     signal completed
     function start(): void {
         started = true;
-        worker.running = true;
+        retry.stop();
+        if (worker.stdinEnabled)
+            worker.running = true;
     }
     function send(request): void {
         if (!ready || !worker.running)
@@ -43,6 +47,17 @@ Singleton {
     }
     onBatteryPowerChanged: report()
     onReadyChanged: report()
+    onObservingChanged: if (observing && started)
+        start()
+    Timer {
+        id: idle
+        interval: 60000
+        running: root.ready && !root.observing && !root.pending && !root.state.once && !root.state.recording?.running
+        onTriggered: {
+            root.ready = false;
+            worker.stdinEnabled = false;
+        }
+    }
     Process {
         id: worker
         command: ["python3", Quickshell.shellPath("drawers/power/session.py"), "--supervise"]
@@ -52,7 +67,7 @@ Singleton {
                 try {
                     const response = JSON.parse(line);
                     root.state = response.state;
-                    root.ready = true;
+                    root.ready = worker.stdinEnabled;
                     root.transportError = "";
                     if (response.reply) {
                         root.pending = Math.max(0, root.pending - 1);
@@ -66,6 +81,12 @@ Singleton {
         onExited: {
             root.ready = false;
             root.pending = 0;
+            if (!stdinEnabled) {
+                stdinEnabled = true;
+                if (root.observing)
+                    Qt.callLater(root.start);
+                return;
+            }
             root.transportError = qsTr("Power utilities stopped; reconnecting…");
             if (root.started)
                 retry.restart();

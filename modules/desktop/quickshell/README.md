@@ -3,8 +3,8 @@
 A Quickshell bar and drawers for apps, workspaces, devices, capture, calendar,
 notifications and system maintenance. **Win+R** opens application search;
 **Win+1** opens Spaces; **Ctrl+Shift+Tab** opens Performance.
-Search by full initials such as `vsc` for Visual Studio Code. **Ctrl+D** favorites
-the selected app.
+Search by full initials such as `vsc` for Visual Studio Code. Latin accents are
+optional, and exact spelling wins ties. **Ctrl+D** favorites the selected app.
 The [Steam Controller](../../hardware/peripherals/steam-controller/README.md)
 can browse Spaces and their controls without a mouse; hold **Y + stick left/right**
 to move between catalogues, toolbars and detail actions.
@@ -24,8 +24,9 @@ link. See [browser configuration](ARCHITECTURE.md#browser-links) for details.
 
 Use `/movie home`, `/series severance`, `/episode severance S01E02`,
 `/music`, `/song`, `/album`, `/artist`, `/radio`, `/tv`, `/game` or `/youtube`
-followed by search text to search Spaces. Type `/` to discover categories and
-**Tab** to complete one. Local results appear first; cards open the matching Space,
+followed by search text to search Spaces. Type `/`, choose a category with
+**↑/↓** and complete it with **Tab** or **Enter**. Completion keeps any search
+text and filters you've already typed. Local results appear first. Cards open the matching Space,
 and the play button or **Ctrl+Enter** starts playback where available.
 Search uses each Space's providers and saved library; open Music or Television
 first to build or refresh their library/directory snapshots.
@@ -72,6 +73,22 @@ Shutdown timers continue with the drawer closed. Temporary sleep/locking pauses
 survive desktop reloads and clear on session reload, restart or switching to Gaming.
 Manual lock and suspend remain available. Closing the lid can
 still suspend the computer, and the session locks before sleep.
+
+### Exchange a library with Lurkle
+
+From the repository root, preview a Lurkle backup before importing. Close the
+affected Spaces before applying changes. Existing entries win. Radio favorites
+participate in the usual Nextcloud Music sync.
+
+```sh
+python scripts/space-library.py import lurkle.json
+python scripts/space-library.py import lurkle.json --apply
+python scripts/space-library.py export spaces.json
+```
+
+Append `--only books radio` to either command to limit the transfer. Import the
+export as a list in Lurkle. Keep files private because saved links and streams
+can include access tokens. See [supported records](symlinks/home/.config/quickshell/desktop/integrations/ARCHITECTURE.md#library-interchange).
 
 ## Capture
 

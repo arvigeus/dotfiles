@@ -71,6 +71,14 @@ TestCase {
         compare(ids([], "query"), []);
         compare(ids([app("a", "Alpha")], "missing"), []);
     }
+    function test_latin_accents_keep_literal_priority_and_cyrillic_letters() {
+        const entries = [app("plain", "Cafe"), app("accent", "Café"),
+            app("prefix", "Café Tools"), app("other", "Writer", {keywords: ["résumé", "café"]})];
+        compare(ids(entries, "cafe"), ["plain", "accent", "prefix", "other"]);
+        compare(ids(entries, "Cafe\\u0301"), ["accent", "plain", "prefix", "other"]);
+        compare(ids(entries, "resume cafe"), ["other"]);
+        compare(ids([app("bg", "Чай")], "чаи"), []);
+    }
     function test_identity_and_catalogue_refresh() {
         const alpha = app("a", "Alpha");
         const zulu = app("z", "Zulu");

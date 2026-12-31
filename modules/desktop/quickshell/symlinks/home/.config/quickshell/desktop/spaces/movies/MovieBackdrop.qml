@@ -33,6 +33,10 @@ Rectangle {
     Rectangle {
         anchors.fill: parent
 
+        // The software renderer otherwise paints both full-screen gradients
+        // on every frame. Each varies on just one axis. Leave GPU gradients native.
+        layer.enabled: GraphicsInfo.api === GraphicsInfo.Software
+        layer.textureSize: Qt.size(Math.max(1, Math.ceil(width * Screen.devicePixelRatio)), 1)
         gradient: Gradient {
             orientation: Gradient.Horizontal
 
@@ -62,6 +66,8 @@ Rectangle {
     Rectangle {
         anchors.fill: parent
 
+        layer.enabled: GraphicsInfo.api === GraphicsInfo.Software
+        layer.textureSize: Qt.size(1, Math.max(1, Math.ceil(height * Screen.devicePixelRatio)))
         gradient: Gradient {
             GradientStop {
                 position: 0

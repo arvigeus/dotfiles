@@ -181,6 +181,7 @@ ShellRoot {
    const filterButton=find(host.contentItem,"picturesFiltersButton"),originalFilters=page.filters;
    check(!filterButton.highlighted,"default Pictures filters appear active");page.filters=Object.assign({},page.filters,{sorting:"toplist"});check(filterButton.highlighted,"active Pictures filter is not indicated");page.filters=originalFilters;
    check(find(host.contentItem,"picturesBackdrop").visible,"selected wallpaper backdrop is missing");
+   check(!page.gallery,"gallery loaded before first use");
    find(host.contentItem,"pictureFullImage").clicked();
    check(page.dismissTransient(),"gallery did not take Escape");
    page.gridMode=true;

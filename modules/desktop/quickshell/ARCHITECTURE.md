@@ -17,9 +17,16 @@ its Qt/Python, clipboard and capture dependencies.
 `InteractionWindow` handles focus, keyboard ownership, backdrop clicks and Escape.
 `DrawerHost` owns the registry, shortcuts and one lazy `DrawerPage`. Dismissal
 clears `active` immediately but retains the page for its exit animation. Entrance
-waits for page creation to settle. Bind observation/cancellable work to `active`;
-put work that must survive dismissal in a feature service. Page popovers consume
-Escape before the host.
+waits for page creation to settle. The slide takes 150 ms in and 120 ms out,
+scaled to the remaining distance when reversed. Bind observation and cancellable
+work to `active`. Put work that must survive dismissal in a feature service.
+Page popovers consume Escape before the host.
+
+On a valid open request the shell can start the clipboard or power helper
+alongside the page loader. The page still owns the query and telemetry
+subscription. Assistant starts its read-only status check at the same point.
+The open request and page observation share one check even if it finishes
+before the page loads. None of these paths instantiates a drawer at login.
 
 Installed QML files are individual symlinks into the checkout. Existing-file edits
 reload automatically; adding a component requires regeneration and apply before
@@ -32,13 +39,27 @@ handling. For IDs outside `[A-Za-z0-9_][A-Za-z0-9_.-]*`, `launcher/entry_path.py
 resolves the winning XDG entry and passes its path.
 
 The launcher sorts by localized name and ID once per catalogue change. Each
-query groups that order by exact name, prefix, substring, full initials (two
-or more characters), then metadata. Favorites take priority only when browsing.
+query groups that order by exact name, accent-insensitive Latin name, prefix,
+substring, full initials (two or more characters), then metadata. The catalogue
+keeps NFC names for sorting and exact matches. Only combining accents on Latin
+letters are folded for search, preserving distinctions such as и and й.
+Favorites take priority only when browsing.
 Keep favorite IDs typed as `list<string>` so Qt Settings can restore them across
-processes. Enter, arrows, Ctrl+D and Tab flush the pending 32 ms debounce.
+processes. Enter, arrows, Ctrl+D and Tab flush the pending 16 ms debounce.
 Catalogue and favorite changes preserve the selection.
 
 ## Shared UI
+
+`PassiveToolTip` observes hover and keyboard focus without a window. After the
+delay, a loader outside the layout creates the click-through popup and releases
+it on dismissal. Bar buttons load badges, labels and secondary icons only when
+needed. Reserved badge width stays stable when the count is empty.
+
+`Icon.qml` tints the bundled SVGs through Qt Quick Controls' internal
+`IconImage` type. This keeps the tint on the image itself and avoids a separate
+effect per icon. Center the glyph in a square inside its slot. A rectangular
+source size can stretch SVGs even with aspect-fit scaling. On Qt upgrades, check
+that the type still loads and that color changes and high-DPI icons render correctly.
 
 ### Browser links
 
@@ -138,7 +159,9 @@ notifying delegates on unchanged snapshots. Native objects keep their identity.
 ## Spaces
 
 `ui/SpaceState.entries` is the registry. `SpaceState` owns running IDs/current
-Space; `SpaceHost` owns async loaders and effective activation. It uses the shared
+Space. `SpaceHost` owns async loaders and effective activation. One loading ring
+and error panel follow the current loader. Only a visible loader may request
+initial focus on completion. The host uses the shared
 interaction surface, anchored on all edges above the panel with ignored exclusion
 zones. Qt handles output scale. Output loss or another interactive surface hides
 the Space without unloading it; explicit close unloads it and drops pending open
@@ -169,8 +192,9 @@ Provider, persistence and worker details belong to each Space:
 `ui/SpaceQuery.js` recognizes explicit slash categories and aliases plus quoted
 `field:value` constraints. `year:2000..2025`, open ranges, numeric rating/vote/
 bitrate thresholds, duration suffixes and local/library/offline shortcuts become
-typed fields. Category-only input shows examples without starting a search;
-ordinary app queries never start Space discovery. `SpaceSearch.qml` debounces for 300 ms,
+typed fields. Completion replaces the category and retains the original
+criteria, including quotes. Category-only input shows examples without starting a search.
+Ordinary app queries never start Space discovery. `SpaceSearch.qml` debounces for 300 ms,
 publishes saved results before online results, cancels on replacement/dismissal,
 and discards responses by revision. No Space or player loads during search.
 The shared `ui/space_search.py` helper validates category/query/limits, reads
@@ -182,6 +206,15 @@ saved Epic/GOG ownership; it never logs in to a store during the local phase. Te
 the saved directory and favorites, leaving full-directory refresh to its Space.
 Online episodes require a show and `S01E02` or `1x2`; plain queries include saved
 episode names and local files. Provider failures retain saved results.
+
+Each media or music query uses a single read-only SQLite transaction. For
+relevance searches, sources already ordered by availability can stop after
+enough distinct matches pass the filters. Explicit sorts consider later matches.
+Music checks related songs before limiting artist and album results and verifies
+local paths before assigning availability. Mixed music searches without text
+share a connection-local temporary table of song and album IDs. A full local/saved shortlist skips
+provider work because online cards cannot outrank it. Only a search that needs
+an online phase publishes an intermediate result.
 
 `ui/space_filters.py` owns supported fields per category, validation, aliases,
 metadata predicates and sorting. Unsupported fields, unknown movie genres,
@@ -302,7 +335,10 @@ shell, with 50-item retention. `clipboard/backend.py` adapts history operations 
 pauses both watchers. Pause survives shell reload but not the login session.
 History stays in cliphist's database. Private preview files are removed when
 entries disappear, capped at 32 and cleared at helper start/exit. Copy decodes
-by ID into wl-copy's stdin. Dismissal drops queued previews.
+by ID into wl-copy's stdin. Dismissal drops queued previews. After 30 seconds
+without a drawer or outstanding work the shell forgets rows, search and image
+URLs and closes the helper's stdin. The helper removes private previews before
+the next process starts. Collection continues independently.
 
 ## Assistant
 
@@ -1155,6 +1191,8 @@ Brightness is independent. Identify/test windows are bounded session-owned work.
 ### Night light and Keep awake
 
 `ComfortService` enables/disables packaged `hyprsunset.service` with `--now`.
+The first request starts the helper. Its startup snapshot answers a leading
+status request. It exits after 30 seconds without observers, work or leases.
 Keep awake uses flock and atomic JSON for shell-owned display leases. Hardware
 identity checks exclude disconnected or replaced displays. Independent sleep and
 locking pauses live in an atomically replaced JSON file under the Hyprland
@@ -1241,6 +1279,8 @@ default, while the existing clock controls start a repeating cycle. Explicit
 `repeat: true` can make a chat-started cycle repeat. Alarms and countdowns are critical,
 focus/break prompts normal. Local dates/times are re-resolved on timezone/offset
 changes, including DST, rather than treating a saved UTC deadline as permanent.
+The one-second tick updates countdown labels and checks deadlines and timezone
+offsets. Only due or rescheduled entries require rebuilding and saving the list.
 Timers cannot wake a sleeping machine.
 
 ## Events, tasks and notification history

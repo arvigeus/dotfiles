@@ -55,6 +55,7 @@ Item {
     property string libraryFilter: "all"
     property bool gridMode: false
     property bool searchOpen: false
+    property bool searchPending: false
     property bool filtersOpen: false
     property string tab: "overview"
     readonly property bool libraryGame: !!selected.libraryEntry || (selected.ownedBy || []).length > 0 || (selected.installedBy || []).length > 0
@@ -135,6 +136,13 @@ Item {
         return dismissed;
     }
 
+    // Keep both layouts ready without scrolling the hidden one on every key.
+    Binding {
+        target: root.catalogueFocus
+        property: "currentIndex"
+        value: root.titles.findIndex(game => game.id === root.selected.id)
+        restoreMode: Binding.RestoreNone
+    }
     ListModel {
         id: catalogue
     }
@@ -147,6 +155,7 @@ Item {
         spaceId: "games"
         monitorKind: "game"
         monitorJobs: true
+        libraryService: service
         foreground: root.active
         onLibraryChanged: root.loadLocalFiles()
     }
@@ -183,9 +192,9 @@ Item {
             addGame.close();
             return true;
         }
-        if (globalSettings.visible) {
-            if (!globalSettings.dismissPicker())
-                globalSettings.close();
+        if (globalSettings?.visible) {
+            if (!globalSettings?.dismissPicker())
+                globalSettings?.close();
             return true;
         }
         if (downloads.dismissTransient())
@@ -202,7 +211,7 @@ Item {
             matching.close();
             return true;
         }
-        if (globalSettings.dismissPicker())
+        if (globalSettings?.dismissPicker())
             return true;
         if (preferredCopy.popup.visible) {
             preferredCopy.popup.close();
@@ -213,8 +222,8 @@ Item {
             if (row?.closePicker())
                 return true;
         }
-        if (globalSettings.visible) {
-            globalSettings.close();
+        if (globalSettings?.visible) {
+            globalSettings?.close();
             return true;
         }
         if (closeStoreMenus())
@@ -246,14 +255,15 @@ Item {
             gallery.close();
             matching.close();
             uninstall.close();
-            globalSettings.close();
-            globalSettings.closePickers();
+            globalSettings?.close();
+            globalSettings?.closePickers();
             preferredCopy.popup.close();
             for (let index = 0; index < gameSettingRows.count; ++index)
                 gameSettingRows.itemAt(index)?.closePickers();
             closeStoreMenus();
             for (const picker of [sourceChoice, systemChoice, regionChoice, languageChoice, libraryChoice, genre, platform, sort])
                 picker.popup.close();
+            searchPending = searchDelay.running;
             searchDelay.stop();
             detailDelay.stop();
             availabilityCheck.stop();
@@ -273,7 +283,7 @@ Item {
             pollInstalls();
             contentDelay.restart();
             pagination.restart();
-            if (search.text)
+            if (searchPending)
                 searchDelay.restart();
         }
     }
@@ -422,8 +432,12 @@ Item {
         return selected >= 0 ? selected + 2 : 0;
     }
     function browse(append, refresh) {
-        if (append && (loading || !nextOffset))
+        if (append && (loading || searchDelay.running || !nextOffset))
             return;
+        if (!append) {
+            searchPending = false;
+            searchDelay.stop();
+        }
         const generation = append ? browseGeneration : ++browseGeneration;
         const offset = append ? nextOffset : 0;
         loading = true;
@@ -489,7 +503,7 @@ Item {
             pagination.restart();
         }, mode === "retro" && refresh ? 0 : undefined);
     }
-    function clearSelection() {
+    function clearSelection(nextGame) {
         closeStoreMenus();
         availabilityCheck.stop();
         availabilityChecks = [];
@@ -497,7 +511,7 @@ Item {
         ++beatGeneration;
         detailDelay.stop();
         retroInfo = ({});
-        selected = ({});
+        selected = nextGame || ({});
         artwork = ({});
         beatTimes = ({});
         availability = ({
@@ -515,8 +529,7 @@ Item {
     function selectGame(game) {
         if (!game?.id || game.id === selected.id)
             return;
-        clearSelection();
-        selected = game;
+        clearSelection(game);
         detailLoading = true;
         gallery.close();
         matching.close();
@@ -1100,7 +1113,7 @@ Item {
     }
     Timer {
         id: searchDelay
-        interval: 350
+        interval: root.mode === "library" || root.mode === "favorites" ? 140 : 350
         onTriggered: if (root.active)
             root.browse(false)
     }
@@ -1195,8 +1208,14 @@ Item {
                     visible: root.browsing
                     width: 180
                     model: [
-                        {id: "", name: "All genres"},
-                        {id: "__retro__", name: "Retro"}
+                        {
+                            id: "",
+                            name: "All genres"
+                        },
+                        {
+                            id: "__retro__",
+                            name: "Retro"
+                        }
                     ].concat(root.genreOptions)
                     currentIndex: root.genreIndex()
                     textRole: "name"
@@ -1207,7 +1226,9 @@ Item {
                             root.showMode("retro");
                             return;
                         }
-                        root.filters = Object.assign({}, root.filters, {genre: choice.id});
+                        root.filters = Object.assign({}, root.filters, {
+                            genre: choice.id
+                        });
                         if (root.mode !== "discover")
                             root.showMode("discover", true);
                         else
@@ -1230,8 +1251,8 @@ Item {
                         }
                     }
                     MovieChoice {
-                        width: 130
                         id: regionChoice
+                        width: 130
                         model: ["All regions"].concat(root.regions)
                         currentIndex: root.regions.indexOf(root.region) + 1
                         onActivated: {
@@ -1240,8 +1261,8 @@ Item {
                         }
                     }
                     MovieChoice {
-                        width: 144
                         id: languageChoice
+                        width: 144
                         model: ["All languages"].concat(root.languages)
                         currentIndex: root.languages.indexOf(root.language) + 1
                         onActivated: {
@@ -1498,7 +1519,8 @@ Item {
             onClicked: {
                 root.settingsMessage = "";
                 root.loadSettings();
-                globalSettings.open();
+                globalSettingsLoader.active = true;
+                root.globalSettings.open();
             }
         }
         MovieIconButton {
@@ -1527,6 +1549,7 @@ Item {
             spacing: 30
             GridView {
                 id: grid
+                reuseItems: true
                 Keys.onReturnPressed: event => {
                     event.accepted = root.retroGame || root.webGame;
                     if (event.accepted)
@@ -1542,15 +1565,17 @@ Item {
                 cellHeight: cellWidth * 1.65
                 model: catalogue
                 cacheBuffer: height
-                currentIndex: root.titles.findIndex(game => game.id === root.selected.id)
                 onCurrentIndexChanged: if (activeFocus && currentIndex >= 0)
                     root.selectGame(root.titles[currentIndex])
                 onContentYChanged: pagination.start()
                 ScrollBar.vertical: MovieScrollBar {}
                 WheelScroll {
+                    id: gridWheel
                     view: grid
+                    smoothSteps: root.active
                 }
                 delegate: ArtworkCard {
+                    deferArtwork: gridWheel.fastScrolling
                     required property string payload
                     readonly property var game: JSON.parse(payload)
                     width: grid.cellWidth - 8
@@ -2081,6 +2106,7 @@ Item {
         }
         ListView {
             id: rail
+            reuseItems: true
             Keys.onReturnPressed: event => {
                 event.accepted = root.retroGame || root.webGame;
                 if (event.accepted)
@@ -2095,17 +2121,19 @@ Item {
             clip: true
             cacheBuffer: width
             model: catalogue
-            currentIndex: root.titles.findIndex(game => game.id === root.selected.id)
             onCurrentIndexChanged: if (activeFocus && currentIndex >= 0)
                 root.selectGame(root.titles[currentIndex])
             onContentXChanged: pagination.start()
             ScrollBar.horizontal: MovieScrollBar {}
             WheelScroll {
+                id: railWheel
                 view: rail
+                smoothSteps: root.active
                 orientation: Qt.Horizontal
                 verticalToHorizontal: true
             }
             delegate: ArtworkCard {
+                deferArtwork: railWheel.fastScrolling
                 required property string payload
                 readonly property var game: JSON.parse(payload)
                 width: (rail.height - 50) * 0.67
@@ -2184,20 +2212,24 @@ Item {
             }
         }
     }
-    SettingsDialog {
-        id: globalSettings
-        parent: root
-        state: root.settingsState
-        busy: root.settingsLoading || root.settingsSaving
-        message: root.settingsMessage
-        error: root.settingsError
-        onEdited: changes => root.saveLaunchSettings(changes, "")
-        onActionRequested: (action, store) => root.settingsAction(action, store)
-        onDownloadsRequested: {
-            close();
-            downloads.showJobPanel();
+    readonly property var globalSettings: globalSettingsLoader.item
+    Loader {
+        id: globalSettingsLoader
+        active: false
+        sourceComponent: SettingsDialog {
+            parent: root
+            state: root.settingsState
+            busy: root.settingsLoading || root.settingsSaving
+            message: root.settingsMessage
+            error: root.settingsError
+            onEdited: changes => root.saveLaunchSettings(changes, "")
+            onActionRequested: (action, store) => root.settingsAction(action, store)
+            onDownloadsRequested: {
+                close();
+                downloads.showJobPanel();
+            }
+            onUrlRequested: url => root.openUrl(url)
         }
-        onUrlRequested: url => root.openUrl(url)
     }
     Popup {
         id: uninstall

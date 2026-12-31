@@ -24,6 +24,7 @@ sys.path.append('/usr/local/lib/audio-tools')
 import audio_lyrics
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from spaces.movies.provider_http import open_provider
 from integrations.subsonic import MusicError as CloudError
 from spaces.books.jobs import Jobs, check_cancelled, progress
 from spaces.movies.local import fit, place, safe_name, xdg_dir
@@ -142,7 +143,7 @@ def request_body(url, headers=None, timeout=24):
     request_headers.update(clean_headers(headers))
     request = urllib.request.Request(url, headers=request_headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_provider(request, timeout=timeout, error_type=MusicError) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
             if len(body) > MAX_RESPONSE_BYTES:
                 raise MusicError(
@@ -1224,7 +1225,17 @@ def start_player(args):
     if not mpv:
         raise MusicError('Install mpv to play music.')
     reused = False
-    if track.get('source') == 'mpris-uri':
+    start = 0
+    if track.get('source') in ('audiobooks', 'podcasts', 'concerts'):
+        from spaces.music import listening
+
+        uri = safe_url(track.get('uri'))
+        if not uri or not track.get('collection'):
+            raise MusicError('Invalid recording URL.')
+        start = listening.position(track)
+        resolved = {'url': uri, 'headers': {}}
+        ipc_path = player_socket()
+    elif track.get('source') == 'mpris-uri':
         uri = str(track.get('uri') or '')
         parsed = urllib.parse.urlsplit(uri)
         if parsed.scheme == 'file' and parsed.netloc in ('', 'localhost'):
@@ -1302,13 +1313,15 @@ def start_player(args):
         '--input-ipc-server=' + ipc_path,
         '--force-media-title=' + title,
     ]
+    if start > 0:
+        command.append(f'--start={start:.3f}')
     volume = args.get('volume')
     if isinstance(volume, (int, float)) and not isinstance(volume, bool):
         # Each track is a new mpv process; carry the listener's volume over.
         command.append(f'--volume={min(100, max(0, round(volume)))}')
     user_agent = USER_AGENT
     command.extend(('--user-agent=' + user_agent, '--', stream_url))
-    return {'command': command, 'ipcPath': ipc_path, 'reused': reused}
+    return {'command': command, 'ipcPath': ipc_path, 'reused': reused, 'start': start}
 
 
 def player_state(args):
@@ -1447,6 +1460,16 @@ def song_information(args):
 
 def dispatch(args):
     operation = args.get('op')
+    if operation in ('listening', 'checkpoint', 'audio-favorite'):
+        from spaces.music import listening
+
+        if operation == 'checkpoint':
+            return listening.checkpoint(
+                args['track'], args['seconds'], args.get('finished', False)
+            )
+        if operation == 'audio-favorite':
+            return listening.favorite(args['item'], args['enabled'])
+        return listening.browse(args)
     if operation == 'init':
         settings = read_json(CONFIG / 'music-ui.json', {})
         # Validate before publishing a normalized snapshot.
@@ -1526,6 +1549,7 @@ def main():
         # ValueError: Subsonic and Nextcloud account errors and the job queue.
         errors=(MusicError, ValueError),
         latest=(
+            'listening',
             'catalogue-search',
             'catalogue-releases',
             'catalogue-entity',
@@ -1540,6 +1564,8 @@ def main():
             'play',
         ),
         controls=(
+            'checkpoint',
+            'audio-favorite',
             'init',
             'settings-save',
             'download_start',

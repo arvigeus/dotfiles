@@ -69,10 +69,15 @@ def fingerprint(path):
 
 
 def check_parents(path):
-    for parent in path.parents:
-        if parent.is_symlink():
+    for parent in reversed(path.parents):
+        try:
+            mode = parent.lstat().st_mode
+        except FileNotFoundError:
+            # No descendants exist below a missing directory.
+            break
+        if stat.S_ISLNK(mode):
             raise ValueError(f'Refusing to write through directory symlink: {parent}')
-        if parent.exists() and not parent.is_dir():
+        if not stat.S_ISDIR(mode):
             raise ValueError(f'Not a directory: {parent}')
 
 
@@ -317,7 +322,7 @@ class Files:
                 return choice == 'r'
 
     def sync(self, scope, entries):
-        """Entries are (source, absolute target, uid, gid); None removes a file."""
+        """Only omission from the complete list of entries requests removal."""
         previous = self.state.data['files'].setdefault(scope, {})
         targets = {str(target) for _, target, _, _ in entries}
         if len(targets) != len(entries):
@@ -344,6 +349,8 @@ class Files:
         for source, target, uid, gid in operations:
             current = fingerprint(target)
             desired = fingerprint(source) if source is not None else None
+            if source is not None and desired is None:
+                raise ValueError(f'Missing source: {source}')
             baseline = previous.get(str(target))
             if desired == current:
                 if desired is not None:
@@ -351,9 +358,14 @@ class Files:
                         info = target.lstat()
                         if (info.st_uid, info.st_gid) != (uid, gid):
                             os.chown(target, uid, gid, follow_symlinks=False)
-                    previous[str(target)] = desired
+                # Serializing the entire manifest for every unchanged entry
+                # makes a repeat apply quadratic in the number of files.
+                if baseline == desired:
+                    continue
+                if desired is None:
+                    previous.pop(str(target))
                 else:
-                    previous.pop(str(target), None)
+                    previous[str(target)] = desired
                 self.state.save()
                 continue
             clean = current is None or (baseline is not None and current == baseline)
@@ -407,22 +419,33 @@ class Files:
         return not self.conflicts
 
 
-def tree_entries(staging, destination, uid, gid):
-    return [
-        (source, destination / source.relative_to(staging), uid, gid)
-        for source in sorted(staging.rglob('*'))
-        if source.is_symlink() or source.is_file()
-    ]
+def scan_tree(staging, destination, uid, gid):
+    """Inventory the entire stage or fail before interpreting omissions."""
+    if not stat.S_ISDIR(staging.lstat().st_mode):
+        raise ValueError(f'Expected a staging directory: {staging}')
+    entries = []
+    directories = []
+
+    def visit(directory, output):
+        # glob/rglob suppress scan errors, which can look like deletions.
+        for source in sorted(directory.iterdir()):
+            target = output / source.name
+            mode = source.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                directories.append(target)
+                visit(source, target)
+            elif stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+                entries.append((source, target, uid, gid))
+            else:
+                raise ValueError(f'Unsupported staged file: {source}')
+
+    visit(staging, destination)
+    return entries, directories
 
 
 def publish_tree(staging, destination, uid, gid, state, scope, force=False):
-    entries = tree_entries(staging, destination, uid, gid)
+    entries, directories = scan_tree(staging, destination, uid, gid)
     # Generated empty directories (history, XDG folders) have user ownership too.
-    directories = [
-        destination / source.relative_to(staging)
-        for source in sorted(staging.rglob('*'))
-        if source.is_dir() and not source.is_symlink()
-    ]
     for directory in directories:
         check_parents(directory / '.entry')
     if not state.dry_run:

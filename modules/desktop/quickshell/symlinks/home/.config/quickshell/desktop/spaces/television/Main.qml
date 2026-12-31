@@ -19,6 +19,7 @@ Item {
     property bool loading: false
     property bool refreshing: false
     property bool needsBrowse: false
+    property double refreshAfter: 0
     property bool needsRefresh: false
     property bool saving: false
     property bool commandPending: false
@@ -29,8 +30,34 @@ Item {
     property string country: ""
     property string language: ""
     property string category: ""
+    property var guideExpiry: ({})
+    property double guideTime: 0
+    property double nextGuideCheck: 0
+    property bool checkingGuide: false
+
+    function checkGuide() {
+        if (!active || !channels.length || checkingGuide)
+            return;
+        guideTime = Date.now() / 1000;
+        if (guideTime < nextGuideCheck)
+            return;
+        checkingGuide = true;
+        service.request("availability", {}, (result, failure) => {
+            checkingGuide = false;
+            guideExpiry = result || {};
+            guideTime = Date.now() / 1000;
+            nextGuideCheck = guideTime + (failure || !Object.keys(guideExpiry).length ? 900 : 21600);
+        });
+    }
+    Timer {
+        running: root.active && root.channels.length > 0
+        interval: 60000
+        repeat: true
+        onTriggered: root.checkGuide()
+    }
     property var streamChoices: ({})
     property var favorites: []
+    readonly property var favoriteIds: new Set(favorites.map(item => item.id))
     property var channels: []
     property var filters: ({
             countries: [],
@@ -71,6 +98,10 @@ Item {
         spaceId: "television"
         onFailed: message => root.error = message
     }
+    Schedule {
+        id: guide
+        worker: service
+    }
     ListModel {
         id: channelModel
     }
@@ -87,9 +118,10 @@ Item {
             initialFocus.forceActiveFocus();
     }
     function isFavorite(channel) {
-        return favorites.some(item => item.id === channel.id);
+        return favoriteIds.has(channel.id);
     }
     function applySummary(result) {
+        refreshAfter = (result.updated ? result.updated * 1000 : Date.now()) + 86400000;
         filters = result.filters || ({
                 countries: [],
                 languages: [],
@@ -141,7 +173,7 @@ Item {
             needsBrowse = true;
             return;
         }
-        if (append && (loading || nextOffset < 0))
+        if (append && (loading || searchDelay.running || nextOffset < 0))
             return;
         needsBrowse = false;
         searchDelay.stop();
@@ -163,6 +195,7 @@ Item {
                 return;
             }
             channels = Models.update(channelModel, channels, result.items || [], append);
+            checkGuide();
             total = result.total || 0;
             nextOffset = result.nextOffset >= 0 ? result.nextOffset : -1;
             if (!append) {
@@ -179,6 +212,7 @@ Item {
             return;
         }
         needsRefresh = false;
+        refreshAfter = Date.now() + 900000;
         refreshing = true;
         error = "";
         notice = "";
@@ -188,7 +222,8 @@ Item {
                 error = failure;
                 return;
             }
-            applySummary(result);
+            if (!result.warning)
+                applySummary(result);
             notice = result.warning || "";
             browse(false);
         });
@@ -340,6 +375,7 @@ Item {
         return (filters[kind] || []).find(item => item.code === code)?.name || code || fallback;
     }
     function closeMenus() {
+        guide.close();
         countryMenu.close();
         languageMenu.close();
         categoryMenu.close();
@@ -348,6 +384,10 @@ Item {
                 child.closeMenu();
     }
     function dismissTransient() {
+        if (guide.visible) {
+            guide.close();
+            return true;
+        }
         if (countryMenu.visible || languageMenu.visible || categoryMenu.visible) {
             closeMenus();
             return true;
@@ -378,9 +418,10 @@ Item {
             pagination.stop();
             closeMenus();
         } else if (initialized) {
+            checkGuide();
             if (needsBrowse)
                 browse(false);
-            if (needsRefresh)
+            if (needsRefresh || Date.now() >= refreshAfter)
                 refresh();
             refreshStatus();
             Qt.callLater(activate);
@@ -393,7 +434,7 @@ Item {
     }
     Timer {
         id: searchDelay
-        interval: 300
+        interval: 120
         onTriggered: root.browse(false)
     }
     Timer {
@@ -655,6 +696,7 @@ Item {
             Layout.fillHeight: true
             ListView {
                 id: channelList
+                reuseItems: true
                 objectName: "televisionChannelList"
                 anchors.fill: parent
                 clip: true
@@ -663,7 +705,7 @@ Item {
                 activeFocusOnTab: true
                 keyNavigationEnabled: true
                 keyNavigationWraps: false
-                onContentYChanged: if (root.active)
+                onContentYChanged: if (root.active && root.nextOffset >= 0)
                     pagination.restart()
                 Keys.onReturnPressed: if (currentItem)
                     root.play(currentItem.channel)
@@ -675,6 +717,12 @@ Item {
                     root.play(currentItem.channel)
                 delegate: Rectangle {
                     id: row
+                    property bool pooled: false
+                    ListView.onPooled: {
+                        pooled = true;
+                        closeMenu();
+                    }
+                    ListView.onReused: pooled = false
                     required property string payload
                     required property int index
                     readonly property var channel: JSON.parse(payload)
@@ -735,12 +783,14 @@ Item {
                             }
                             Loader {
                                 id: logo
+                                // Reuse the empty image during bursts. Pooling always drops the URL.
                                 anchors.fill: parent
-                                active: root.active && !root.compactRows && /^https?:\/\//i.test(row.channel.logo || "")
+                                active: (!row.pooled || channelListWheel.fastScrolling) && root.active && !root.compactRows && /^https?:\/\//i.test(row.channel.logo || "")
                                 sourceComponent: CachedImage {
                                     objectName: "televisionLogo:" + row.index
                                     cacheService: channelArtwork
-                                    remoteSource: row.channel.logo
+                                    deferLoad: channelListWheel.fastScrolling
+                                    remoteSource: row.pooled ? "" : row.channel.logo
                                     fillMode: Image.PreserveAspectFit
                                     sourceSize.width: 128
                                     sourceSize.height: 108
@@ -774,8 +824,10 @@ Item {
                             id: quality
                             objectName: "televisionStream:" + row.index
                             Layout.preferredWidth: Math.min(270, root.width * 0.24)
-                            model: (row.channel.streams || []).map(root.streamLabel)
-                            currentIndex: root.streamIndex(row.channel)
+                            // Reusing a row with the same single choice needs no new model.
+                            readonly property string singleLabel: row.channel.streams?.length === 1 ? root.streamLabel(row.channel.streams[0], 0) : ""
+                            model: singleLabel ? [singleLabel] : (row.channel.streams || []).map(root.streamLabel)
+                            currentIndex: singleLabel ? 0 : root.streamIndex(row.channel)
                             Accessible.name: "Stream and quality for " + row.channel.name
                             onActivated: index => root.chooseStream(row.channel, index)
                         }
@@ -789,6 +841,19 @@ Item {
                                 iconName: "globe"
                                 text: "Channel website"
                                 onClicked: Browser.open(row.channel.website, "television", "", root.host)
+                            }
+                        }
+                        Item {
+                            implicitWidth: MovieStyle.controlHeight
+                            implicitHeight: MovieStyle.controlHeight
+                            MovieIconButton {
+                                objectName: "televisionSchedule:" + row.index
+                                anchors.fill: parent
+                                readonly property var stream: row.channel.streams[root.streamIndex(row.channel)]
+                                visible: root.guideExpiry[row.channel.id] > root.guideTime || root.guideExpiry[row.channel.id + "@" + stream?.feedId] > root.guideTime
+                                iconName: "calendar-days"
+                                text: "Programme schedule"
+                                onClicked: guide.show(row.channel, stream)
                             }
                         }
                         MovieIconButton {
@@ -819,7 +884,9 @@ Item {
                     }
                 }
                 WheelScroll {
+                    id: channelListWheel
                     view: channelList
+                    smoothSteps: root.active
                     wheelStep: 330
                 }
                 ScrollBar.vertical: MovieScrollBar {}

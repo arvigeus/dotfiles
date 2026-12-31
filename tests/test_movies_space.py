@@ -121,19 +121,37 @@ FloatingWindow {
  implicitWidth:1440;implicitHeight:900
  MediaBrowser {id:page;anchors.fill:parent;active:true}
  property int stage:0
+ function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
  Timer {interval:100;repeat:true;running:true;onTriggered:{try{
-  if(page.titles.length!==200||page.fetchingPosters)return;
-  if(page.titles[0].reads!==1)throw Error("duplicate initial library read");
+  if(stage===5){
+   if(page.titles.length!==1)return;
+   if(page.titles[0].id!=="199"||page.titles[0].reads!==2)throw Error("lost interrupted search");
+   page.active=false;page.active=true;stage++;return;
+  }
+  if(stage>=6){
+   if(page.loading||page.titles[0].reads!==2)throw Error("restore repeated a completed search");
+   if(++stage===12){console.log("DISPLAY_PASS");Qt.quit();}
+   return;
+  }
+  if(page.fetchingPosters||page.titles.length!==(stage===1?1:200))return;
+  if(page.titles[0].reads!==1)throw Error("duplicate library read");
   if(stage===0){
    if(!page.titles[1].poster)return;
    if(page.titles[100].poster||page.posterAttempts.size>20)throw Error("offscreen work");
-   page.active=false;page.gridMode=true;page.catalogueFocus.positionViewAtEnd();stage++;
+   page.searchOpen=true;find(page,"mediaSearch").text="Film 0";stage++;
   }else if(stage===1){
-   if(page.posterAttempts.has("199"))throw Error("hidden browser fetched posters");
+   if(page.titles[0].id!=="0")throw Error("wrong result");
+   find(page,"mediaSearch").clear();stage++;
+  }else if(stage===2){
+   if(!page.titles[1].poster)throw Error("lost artwork after clearing search");
+   page.active=false;page.gridMode=true;page.catalogueFocus.positionViewAtEnd();stage++;
+  }else if(stage===3){
+   if(page.localTitles||page.posterAttempts.has("199"))throw Error("hidden library work");
    page.active=true;page.catalogueFocus.positionViewAtEnd();stage++;
   }else if(page.titles[199].poster){
    if(page.titles[100].poster)throw Error("unseen poster loaded");
-   console.log("DISPLAY_PASS");Qt.quit();
+   find(page,"mediaSearch").text="Film 199";
+   page.active=false;page.active=true;stage++;
   }
  }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
  Timer {interval:5000;running:true;onTriggered:{console.error("DISPLAY_FAIL",stage,page.error,page.posterAttempts.size);Qt.quit();}}

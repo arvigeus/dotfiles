@@ -32,7 +32,7 @@ check_version() {
 
 if [[ ${1-} == --check || ${1-} == --update ]]; then
     if [[ $1 == --update && ! -f $provider ]]; then
-        downloads=$(xdg-user-dir DOWNLOAD 2>/dev/null || echo "$HOME/Downloads")
+        downloads=$(xdg-user-dir DOWNLOAD 2> /dev/null || echo "$HOME/Downloads")
         [[ -f $downloads/$driver ]] || exit 0
         "$0" --install "$downloads/$driver"
     fi
@@ -51,7 +51,7 @@ if [[ ${1-} == --download && ${2-} != --accept-amd-eula ]]; then
     exit 2
 fi
 
-if [[ $# == 2 && ( $1 == --install || $1 == --download ) ]]; then
+if [[ $# == 2 && ($1 == --install || $1 == --download) ]]; then
     mkdir -p -- "$directory"
     temporary=$(mktemp -d "$directory/.install.XXXXXXXX")
     trap 'rm -rf -- "$temporary"' EXIT
@@ -70,7 +70,7 @@ if [[ $# == 2 && ( $1 == --install || $1 == --download ) ]]; then
     else
         archive=$(realpath -e -- "$2")
     fi
-    7z x -y -ssc- "-o$temporary" '-ir!amdxcffx64.dll' "$archive" >/dev/null
+    7z x -y -ssc- "-o$temporary" '-ir!amdxcffx64.dll' "$archive" > /dev/null
     while IFS= read -r -d '' candidate; do
         if matches_provider "$candidate"; then
             mv -fT -- "$candidate" "$provider"

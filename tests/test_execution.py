@@ -166,6 +166,60 @@ TEXT
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(len(calls), 1)
 
+    def test_failed_uv_inventory_never_uninstalls_managed_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / '.local/state/dotfiles/uv-tools'
+            state.parent.mkdir(parents=True)
+            state.write_text('keep-me\n')
+            config = root / 'config.json'
+            for name, command in {
+                'getent': 'echo "tester:x:1000:1000::$HOME:/bin/bash"',
+                'runuser': 'echo "$@" >> "$HOME/calls"',
+                'install': 'exit 0',
+                'id': 'echo tester',
+                'chown': 'exit 0',
+            }.items():
+                script = root / name
+                script.write_text(f'#!/bin/sh\n{command}\n')
+                script.chmod(0o755)
+
+            def apply_tools(tools):
+                config.write_text(
+                    json.dumps(
+                        {
+                            'extra': {
+                                'aur_packages': [],
+                                'flatpak': {'remotes': {}, 'packages': []},
+                                'uv_tools': tools,
+                            }
+                        }
+                    )
+                )
+                return subprocess.run(
+                    [
+                        'bash',
+                        str(REPO / 'scripts/extra-packages.sh'),
+                        str(config),
+                        'tester',
+                    ],
+                    env=dict(
+                        os.environ, HOME=str(root), PATH=f'{root}:' + os.environ['PATH']
+                    ),
+                    capture_output=True,
+                    text=True,
+                )
+
+            for invalid in (False, [{'name': 'first', 'source': 'first'}, 42]):
+                with self.subTest(tools=invalid):
+                    self.assertNotEqual(apply_tools(invalid).returncode, 0)
+                    self.assertFalse((root / 'calls').exists())
+                    self.assertEqual(state.read_text(), 'keep-me\n')
+            result = apply_tools([])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('uv tool uninstall keep-me', (root / 'calls').read_text())
+            self.assertFalse(state.read_text().strip())
+
     def test_xdg_folders_are_published_without_staging_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -294,10 +348,10 @@ TEXT
                 DOTFILES_STATE_DIR=str(root / 'state'),
             )
             # The rootless executor fixture owns its synthetic system paths.
-            assets_cli = repo / 'scripts/reconcile-files.py'
-            assets_cli.write_text(
+            assets_module = repo / 'scripts/reconcile_assets.py'
+            assets_module.write_text(
                 'import os\n'
-                + assets_cli.read_text().replace(
+                + assets_module.read_text().replace(
                     'entries.append((prepared, target, 0, 0))',
                     'entries.append((prepared, target, os.getuid(), os.getgid()))',
                 )
@@ -307,7 +361,7 @@ TEXT
                     ['bash', str(configure), action], env=env, cwd=root, check=True
                 )
 
-            def execute():
+            def execute(expected_status=0):
                 (root / 'configuration.json').unlink(missing_ok=True)
                 (root / 'configuration.json').symlink_to(
                     repo / 'user-configuration.json'
@@ -322,7 +376,7 @@ TEXT
                     text=True,
                     capture_output=True,
                 )
-                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.returncode, expected_status, result.stderr)
 
             for _ in range(2):
                 execute()
@@ -336,6 +390,19 @@ TEXT
                 )
                 self.assertEqual(system_link.resolve(), links / 'linked.conf')
                 self.assertEqual((assets / 'plain.conf').read_text(), 'plain\n')
+            # A missing home link source must abort before publication.
+            manifest = repo / 'user-configuration.json'
+            broken = json.loads(manifest.read_text())
+            for entry in broken['extra']['symlinks']:
+                if entry['target'].startswith('home/'):
+                    entry['source'] = 'missing'
+            manifest.write_text(json.dumps(broken))
+            execute(expected_status=1)
+            self.assertEqual(
+                (home / '.config/linked.conf').resolve(), links / 'linked.conf'
+            )
+            manifest.write_text(json.dumps(config))
+
             # Hook edits apply without regenerating the configuration.
             hook.write_text(
                 hook.read_text().replace(

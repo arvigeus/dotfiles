@@ -239,7 +239,7 @@ class RadioBackend:
         station = api.station_record(args.get('station'))
         if not station:
             raise api.RadioError('Select a station first.')
-        if station.get('source') == 'nextcloud':
+        if station.get('source') in ('nextcloud', 'library'):
             url = http_url(station['url_resolved']) or http_url(station['url'])
             if not url:
                 raise api.RadioError('This saved station has no playable HTTP stream.')
@@ -347,6 +347,31 @@ class RadioBackend:
 
     def handle(self, request):
         op = request['op']
+        if op in (
+            'ambient-search',
+            'ambient-pin',
+            'ambient-recording',
+            'ambient-loop',
+            'ambient-list',
+            'ambient-save',
+        ):
+            from spaces.radio import ambient
+
+            if op == 'ambient-pin':
+                return dict(pins=ambient.pinned(self.data, request))
+            if op == 'ambient-list':
+                return dict(
+                    ambient.mixes(self.data),
+                    pins=ambient.pinned(self.data),
+                    freesound=bool(ambient.freesound_token(self.config)),
+                )
+            if op == 'ambient-search':
+                return ambient.search(self.config, request)
+            if op == 'ambient-recording':
+                return ambient.recorded_loop(self.cache, request.get('clip'))
+            if op == 'ambient-loop':
+                return ambient.loop(self.cache, request['index'])
+            return ambient.mixes(self.data, request)
         if op == 'init':
             return self.init()
         if op == 'settings-save':
@@ -357,7 +382,16 @@ class RadioBackend:
             args = {
                 key: value for key, value in request.items() if key not in ('id', 'op')
             }
-            return self.cached(op, args)
+            ids = args.pop('favoriteIds', [])
+            result = self.cached(op, args)
+            if op == 'browse' and ids and not result.get('warning'):
+                try:
+                    result['unavailable'] = self.source(
+                        'stations'
+                    ).unavailable_favorites(ids, result['items'])
+                except api.RadioError:
+                    result['warning'] = 'Could not verify saved stations.'
+            return result
         if op == 'export':
             from integrations.command import export_stream
 
@@ -390,10 +424,14 @@ def main():
         serve(
             backend.handle,
             errors=(api.RadioError, OSError, ValueError),
-            latest=('browse', 'resolve'),
+            latest=('browse', 'resolve', 'ambient-search'),
+            enrichment=('ambient-recording',),
             controls=(
                 'init',
                 'settings-save',
+                'ambient-save',
+                'ambient-pin',
+                'ambient-list',
                 'favorites-save',
                 'start',
                 'stop',

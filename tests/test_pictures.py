@@ -55,6 +55,13 @@ class WallpaperTests(unittest.TestCase):
         response.headers['Content-Type'] = 'image/png'
         return response
 
+    def test_favorite_badges_only_need_provider_and_id(self):
+        pictures.run(dict(op='favorite', wallpaper=self.item, favorite=True))
+        badges = pictures.run(dict(op='browse', favorites=True, keysOnly=True))
+        self.assertEqual(badges['items'], [dict(provider='wallhaven', id='abc123')])
+        full = pictures.run(dict(op='browse', favorites=True, query='ABC123'))
+        self.assertEqual(full['items'][0]['path'], self.item['path'])
+
     def test_set_updates_shell_setting_without_external_services(self):
         self.cached_wallpaper()
         with (

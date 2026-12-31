@@ -2351,11 +2351,14 @@ ShellRoot {
    drawer.optionsPopup.close();
    AssistantService.draft="keep this draft";drawer.active=false;
   }else if(stage===1){
-   drawer.active=true;
+   // A fast status reply can precede the asynchronous page load.
+   AssistantService.drawerOpen=true;
   }else if(stage===2){
    if(AssistantService.checking)return;
+   drawer.active=true;
+   check(!AssistantService.checking,"page activation repeated the completed status request");
    operations.reload();operations.waitForJob();
-   check(operations.text().trim().split("\\n").every(op=>op==="status")&&!AssistantService.online,"reopening drawer starts the engine");
+   check(operations.text().trim()==="status\\nstatus"&&!AssistantService.online,"expected one status per open");
    find(drawer,"assistantModel").clicked();
   }else if(stage===3){
    if(AssistantService.checking)return;
@@ -2363,6 +2366,7 @@ ShellRoot {
    check(find(drawer.modelPopup.contentItem,"assistantModelAction:new").enabled,"a stopped router cannot be asked to download");
    find(drawer.modelPopup.contentItem,"assistantModelRow:code").clicked();
    check(AssistantService.selectedModel==="code"&&AssistantService.canSend,"cold picker cannot select a model");
+   AssistantService.drawerOpen=false;
    drawer.active=false;
   }else if(stage===4){
    operations.reload();operations.waitForJob();

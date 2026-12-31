@@ -2039,6 +2039,20 @@ class Backend:
             id = alias[0] if alias else t['id']
             row = db.execute('SELECT value FROM personal WHERE id=?', (id,)).fetchone()
             p = json.loads(row[0]) if row else dict(favorite=False, note='', url='')
+            if t.get('kind') == 'tv' and 'bookmark' in r['values']:
+                mark = r['values']['bookmark']
+                if mark is None:
+                    p.pop('bookmark', None)
+                elif (
+                    isinstance(mark, dict)
+                    and type(mark.get('season')) is int
+                    and mark['season'] >= 0
+                    and type(mark.get('number')) is int
+                    and mark['number'] > 0
+                ):
+                    p['bookmark'] = dict(season=mark['season'], number=mark['number'])
+                else:
+                    raise MediaError('Invalid episode bookmark.')
             p.update(
                 {
                     k: v
@@ -2193,6 +2207,8 @@ class Backend:
         op = r['op']
         if op == 'anime_genres':
             return self.anime_genres()
+        if op == 'finished_downloads':
+            return self.local.finished_downloads(r.get('kind'))
         if op == 'local_files':
             return self.local.files(r['title'])
         if op == 'personal':

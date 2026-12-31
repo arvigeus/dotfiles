@@ -327,8 +327,9 @@ ShellRoot {
    check(Math.abs(find(page,"musicVideo:1").parent.mapToItem(page,0,0).x-find(page,"musicVideo:2").parent.mapToItem(page,0,0).x)<1, "video column moved");
    const video = find(page,"musicVideo:1");
    check(video.iconName==="film" && !find(page,"musicVideo:2").visible,"wrong video visibility");
+   check(!page.info,"song information constructed before first use");
    find(page,"musicInfo:1").clicked();
-   const info = Array.from(page.data).find(item => item.objectName === "musicInformation");
+   const info = page.info;
    check(info.visible && !info.editable && info.draft.artist==="Fixture Artist","missing read-only song information");
    check(find(info.contentItem,"musicInfoOpen").visible && find(info.contentItem,"musicInfoRadio").visible,"missing catalogue actions");
    info.close();
@@ -646,6 +647,48 @@ ShellRoot {
             setup=setup,
         )
 
+    def test_library_navigation_restores_selection_and_pending_search_wins(self):
+        self.run_qml(
+            """import QtQuick
+import Quickshell
+import "ui"
+ShellRoot {
+ id:root
+ InteractionState {id:interactions}
+ SpaceHost {id:host;interactionState:interactions}
+ property int step:0
+ function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
+ Timer {interval:60;repeat:true;running:true;onTriggered:{try{
+  if(!root.step){SpaceState.open("music",Quickshell.screens[0]);root.step++;return;}
+  const page=host.currentPage, list=page?.catalogueFocus;
+  if(!page?.initialized||page.loading||!list?.currentItem)return;
+  if(root.step===1){
+   list.currentIndex=12;
+   page.openArtist(page.rows[12]);root.step++;return;
+  }
+  if(root.step===2){
+   if(page.entity?.kind!=="artist"||!page.entityReady)return;
+   page.back();root.step++;return;
+  }
+  if(root.step===3){
+   if(list.currentIndex!==12||list.currentItem.record.id!=="12")throw Error("Back lost the selected song");
+   page.updateRows(page.rows.slice(1),false,true);
+   if(list.currentIndex!==11||list.currentItem.record.id!=="12")throw Error("refresh lost the selected song");
+   page.searchOpen=true;
+   find(host.contentItem,"musicSearch").text="saved";
+   page.browse(true);
+   if(page.loading)throw Error("pagination overrode a pending search");
+   root.step++;return;
+  }
+  if(page.rows.length!==1)return;
+  if(page.rows[0].title!=="Saved song")throw Error("search returned wrong song");
+  SpaceState.close("music");console.log("DISPLAY_PASS");Qt.quit();
+ }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
+ Timer {interval:7000;running:true;onTriggered:{console.error("DISPLAY_FAIL",root.step);Qt.quit();}}
+}""",
+            setup=setup,
+        )
+
     def test_row_covers_wait_for_the_viewport_to_settle(self):
         self.run_qml(
             """import QtQuick
@@ -669,6 +712,22 @@ ShellRoot {
    }else if(artwork.serial!==root.inMotionRequests)throw new Error("Cover requests queued while scrolling");
    list.contentY+=320;
    root.step++;
+   return;
+  }
+  const wheel=[...list.contentItem.children].find(item=>item.smoothSteps===true);
+  if(root.step===6){
+   if(artwork.serial<=root.inMotionRequests||artwork.pendingCount)return;
+   root.inMotionRequests=artwork.serial;
+   root.step++;
+  }
+  if(root.step<=11){
+   if(artwork.serial!==root.inMotionRequests)throw new Error("Cover requests during wheel burst");
+   wheel.scroll({phase:Qt.NoScrollPhase,angleDelta:Qt.point(0,120),accepted:false});
+   root.step++;
+   return;
+  }
+  if(wheel.stepping){
+   if(artwork.serial!==root.inMotionRequests)throw new Error("Cover requested before last frame");
    return;
   }
   if(artwork.serial<=root.inMotionRequests)return;
@@ -800,7 +859,7 @@ ShellRoot {
  Timer {id:driver;interval:80;repeat:false;running:true;onTriggered:{try{
   if(root.step===0){SpaceState.open("music",Quickshell.screens[0]);root.step++;return;}
   const page=host.currentPage;if(!page||!page.initialized||page.loading)return;
-  const info=Array.from(page.data).find(item=>item.objectName==="musicInformation");
+  const info=page.songInfo();
   const files=Array.from(page.data).find(item=>item.objectName==="musicFileService");
   if(root.step===1){info.catalogue=preview;info.showSong({id:"server-song",source:"nextcloud",kind:"song",account:"fixture",title:"Saved song"});root.step++;return;}
   if(info.busy||info.reading)return;

@@ -18,6 +18,11 @@ for each URL. Detail images decode for their physical display size; there is no
 logical-width heuristic that can leave them on thumbnails. Thumbnails crop to fit. Wallhaven tags/categories/order/period/ratio/minimum-resolution filters,
 Bing markets, metadata, favorites and provider identity are retained.
 
+Favorite badges request only validated provider and wallpaper IDs, separately
+from full Favorites searches. Provider filter controls load while expanded and
+the full image gallery loads on first use. Keyboard navigation uses the view's
+index and ignores intermediate changes during model reconciliation.
+
 Escape closes notifications, gallery or provider/tag menus, then filters, then clears search,
 then closes search, then hides the Space. The top-left host X remains accessible throughout.
 Hiding retains selection, catalogue, filter drafts and ongoing actions; it stops
@@ -130,9 +135,14 @@ The runtime retains exclusive control leases, PID/start-time/owner markers,
 crash journals, native playback-policy restoration, bounded retries, fullscreen
 and DPMS suspension, still fallback and exact owned-process cleanup. It queries
 Hyprland itself, only while animated and inside its transient-error handling, so
-a slow compositor reply recovers without tearing down the renderer. Renderer
-children get a parent-death signal tied to the worker's single control thread,
-which lives as long as the worker. Video uses mpvpaper and FFmpeg still
+a slow compositor reply recovers without tearing down the renderer. Both players
+skip window queries while all displays sleep. The wake hook triggers a refresh,
+with a five-second fallback poll. Steady Wallpaper Engine playback shares one
+layer snapshot per check, refreshing it after a project change. Unchanged
+runtime state stays on disk without another write.
+
+Renderer children get a parent-death signal tied to the worker's single control
+thread, which lives as long as the worker. Video uses mpvpaper and FFmpeg still
 extraction.
 Steam, Proton and Wallpaper Engine media remain launcher-owned. The module
 explicitly declares Python, FFmpeg and mpvpaper for command-provider/video support,

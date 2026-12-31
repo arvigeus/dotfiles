@@ -119,6 +119,37 @@ class LauncherNavigationTests(unittest.TestCase):
         lines = record.read_text().splitlines() if record.exists() else []
         return log, [json.loads(line) for line in lines]
 
+    def test_category_keys_preserve_quoted_criteria_and_wrap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log, launches = self.run_launcher(
+                Path(directory),
+                {'app.desktop': entry('Movie app')},
+                """
+    Timer {interval:100;running:true;onTriggered:{try {
+        const field=find(launcher.contentItem,"applicationSearch");
+        field.forceActiveFocus();
+        field.text="/m";field.textEdited();
+        input.keyClick(Qt.Key_Up);
+        check(find(launcher.contentItem,"category-music").checked,"Up did not wrap to music");
+        input.keyClick(Qt.Key_Down);
+        check(find(launcher.contentItem,"category-movie").checked,"Down did not wrap to movie");
+        input.keyClick(Qt.Key_Down);
+        input.keyClick(Qt.Key_Return);
+        check(field.text==="/music "&&field.activeFocus,"Enter lost the selected command or focus");
+        field.text='/so artist:"Daft Punk" duration:..5m';field.textEdited();
+        input.keyClick(Qt.Key_Tab);
+        check(field.text==='/song artist:"Daft Punk" duration:..5m',"Tab discarded criteria");
+        check(launcher.spaceQuery.filters.artist==="Daft Punk"&&launcher.spaceQuery.filters.max_duration===300,"filter parsing changed");
+        check(!launcher.suggestion && field.cursorPosition===field.length,"completion state did not settle");
+        field.text="/xyz";field.submit();input.keyClick(Qt.Key_Return);
+        check(field.text==="/xyz"&&!launcher.suggestion,"unknown category was completed");
+        console.log("NAVIGATION_PASS");Qt.quit();
+    }catch(e){console.error("NAVIGATION_FAIL",stage,e.message);Qt.quit();}}}
+""",
+            )
+            self.assertIn('NAVIGATION_PASS', log)
+            self.assertEqual(launches, [])
+
     def test_space_query_debounce_local_first_stale_results_and_play_shortcut(self):
         def setup(root):
             (root / 'ui/space_search.py').write_text("""import json,sys,time

@@ -36,7 +36,10 @@ are retained. See the [provider API](https://docs.radio-browser.info/).
 `Stations.js` groups equivalent names by country and source website, keeping
 distinct codecs/bitrates as stream choices. The group key algorithm and provider
 UUIDs are unchanged from the reference implementation. Favorites retain all
-available variants. Cached catalogue/country/genre reads survive provider failure
+available variants. A lookup by group, variant UUID or fragment-free stream URL
+identifies favorites. Only favorites that pass the current filters suppress
+discovery rows, while the favorite button checks the complete saved set.
+Cached catalogue/country/genre reads survive provider failure
 with a visible offline warning. The worker indexes hashed JSON snapshots on
 first use and keeps the newest 128 within 32 MiB for up to 90 days. Favorites
 and artwork are separate. Offline pages disable pagination because cursor
@@ -141,3 +144,33 @@ native source per operation. `radio-browser` provides `stations` and `resolve`.
 Launcher and assistant searches and filter lookups use the same source selection
 and bounded cache as the Radio worker. Saved streams and cached results remain
 available during outages.
+
+Restoring Radio repeats the current search if its first page is a day old.
+On first browse, daily restore and manual Refresh, Radio Browser checks saved
+station IDs absent from the first page in batches of 80. Missing and failed
+variants stay saved but hidden. Nextcloud-only streams bypass this lookup.
+
+## Ambient playback
+
+The Ambient mixer tab loads AmbientMixer.qml on demand. Each generated layer plays a
+24-second mono PCM loop through Qt Multimedia. FFmpeg generates each file once
+in the Radio cache (about 11 MiB for all ten). The level sum caps the combined
+gain. Pausing stops the loops and resuming restarts them. The retained Radio
+page owns these sounds independently of station mpv and the Sound drawer.
+
+Named mixes live in Radio's data directory in mixes.json. Layer positions match
+Lurkle's ten synthesized sounds. The eleventh slot represents the legacy CC0
+Café recording by Ultra-Edward, shown only when added or used in a saved mix.
+Six- and ten-level mixes get zero padding. Up to 12 additional Commons or
+Freesound recordings retain their source ID, credit, license, URL and level.
+
+Radio stores up to 12 personal recording descriptors in `ambient-pins.json`
+separately from mix levels. The worker exposes only a Freesound availability
+flag to the toolbar. Commons search retries a temporary API error once with
+a smaller result set and reports rate limits without retrying.
+
+Only allowlisted preview and Commons audio URLs are accepted. The worker
+checks licensing and duration (3–180 seconds), limits downloads to 16 MB and
+pipes audio into FFmpeg for mono WAV playback. The most recent 24 decoded
+clips stay in Radio's cache. Playback can reuse them offline until eviction.
+Freesound search uses a private token in a non-redirected authorization header.

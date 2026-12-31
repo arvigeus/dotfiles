@@ -575,14 +575,20 @@ Scope {
             marker = null;
             bubbleQuote = false;
             show("…", 60);
-            return { ready: shown };
+            return {
+                ready: shown
+            };
         }
         if (name === "highlight") {
             if (!shown || focusedScreen?.name !== args.output)
-                return { error: "Display unavailable" };
+                return {
+                    error: "Display unavailable"
+                };
             marker = args;
             markerTimeout.restart();
-            return { highlighted: true };
+            return {
+                highlighted: true
+            };
         }
         if (name === "media_control")
             return media(String(args.action ?? "status"));

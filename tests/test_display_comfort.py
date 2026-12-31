@@ -600,8 +600,9 @@ for line in sys.stdin:
  r=json.loads(line);time.sleep(.1)
  if r['op']=='status':state['polls']+=1
  if r['op']=='night':state['nightEnabled']=r['enabled']
- if r['op']=='awake':state['awake'][r['name']]=r['identity']
+ if r['op']=='awake':state['awake']={r['name']:r['identity']} if r['enabled'] else {}
  print(json.dumps(dict(reply=True,state=state)),flush=True)
+time.sleep(.2)
 """)
 
         self.run_qml(
@@ -614,7 +615,7 @@ ShellRoot {
  property int ticks:0
  property var owner:({})
  Timer {interval:80;repeat:true;running:true;onTriggered:{try{
-  if(stage===0){ComfortService.start();stage++;}
+  if(stage===0){ComfortService.idleTimeout=150;ComfortService.start();stage++;}
   else if(stage===1&&ComfortService.ready){
    ComfortService.run("night",{enabled:true});
    ComfortService.setAwake({name:"panel",identity:["panel"]},true);stage++;
@@ -633,7 +634,15 @@ ShellRoot {
   }else if(stage===5){
    if(ComfortService.state.polls!==baseline||ComfortService.request)throw new Error("helper polled after dismissal");
    // Longer than the three-second observation interval.
-   if(++ticks>=44){console.log("DISPLAY_PASS");Qt.quit();}
+   if(!ComfortService.worker.running)throw new Error("idle timeout dropped a lease");
+   if(++ticks>=44){ComfortService.setAwake({name:"panel",identity:["panel"]},false);stage++;}
+  }else if(stage===6&&!ComfortService.ready){
+   if(ComfortService.error||ComfortService.awakeFor("panel"))throw new Error("bad release");
+   // Reopen while the old process is still handling EOF.
+   ComfortService.observe(owner,true);stage++;
+  }else if(stage===7&&ComfortService.ready&&!ComfortService.request&&!ComfortService.queue.length){
+   if(ComfortService.error||ComfortService.state.polls!==0)throw new Error("duplicate cold status");
+   console.log("DISPLAY_PASS");Qt.quit();
   }
  }catch(e){console.error("DISPLAY_FAIL",e);Qt.quit();}}}
  Timer {interval:12000;running:true;onTriggered:{console.error("DISPLAY_FAIL timeout stage "+stage);Qt.quit();}}

@@ -7,7 +7,8 @@ import re
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from spaces.movies.provider_http import open_provider
 
 from spaces.television.storage import TelevisionError, atomic_json, http_url, read_json
 
@@ -45,7 +46,7 @@ def fetch_dataset(name):
         },
     )
     try:
-        with urlopen(request, timeout=12) as response:
+        with open_provider(request, timeout=12, error_type=TelevisionError) as response:
             body = response.read(24 * 1024 * 1024 + 1)
         if len(body) > 24 * 1024 * 1024:
             raise TelevisionError('The channel directory returned too much data.')
@@ -81,6 +82,7 @@ def stream_record(raw, feed=None):
         url=url,
         quality=quality,
         feed=text(feed.get('name'), 100),
+        feedId=text(raw.get('feedId') or feed.get('id'), 100),
         labels=labels,
         user_agent=user_agent,
         referrer=referrer,
@@ -123,13 +125,20 @@ def normalize(data):
     for raw in data['streams']:
         channel_id = text(raw.get('channel'))
         metadata = channels.get(channel_id, {})
-        if channel_id in blocked or metadata.get('is_nsfw') or metadata.get('closed'):
+        if channel_id and not metadata:
+            continue
+        if (
+            channel_id in blocked
+            or metadata.get('is_nsfw')
+            or metadata.get('closed')
+            or metadata.get('replaced_by')
+        ):
             continue
         feed = feeds.get(
             (raw.get('channel'), raw.get('feed')),
             main_feeds.get(raw.get('channel'), {}),
         )
-        stream = stream_record(raw, feed)
+        stream = stream_record(raw, feed | {'id': raw.get('feed') or feed.get('id')})
         if stream is None:
             continue
         # Unidentified public streams still have a stable URL identity and title.
@@ -224,7 +233,16 @@ class Catalogue:
             filters=self.snapshot.get('filters', {}),
             updated=self.snapshot.get('updated', 0),
             stale=time.time() - self.snapshot.get('updated', 0) > 86400
-            or bool(channels and 'logo' not in channels[0]),
+            or bool(
+                channels
+                and (
+                    'logo' not in channels[0]
+                    or any(
+                        'feedId' not in stream
+                        for stream in channels[0].get('streams', [])
+                    )
+                )
+            ),
         )
 
     def refresh(self):
@@ -264,34 +282,44 @@ class Catalogue:
     def browse(self, request, favorites):
         snapshot = self.snapshot
         rows = snapshot.get('channels', [])
-        by_id = {row['id']: row for row in rows}
-        favorite_ids = {row['id'] for row in favorites}
-        rows = [by_id.get(row['id'], row) for row in favorites] + [
-            row for row in rows if row['id'] not in favorite_ids
-        ]
+        # The ordinary unfiltered view can slice the saved directory directly.
+        if not rows:
+            rows = favorites
+        elif favorites:
+            by_id = {row['id']: row for row in rows}
+            favorite_ids = {row['id'] for row in favorites}
+            rows = [by_id[row['id']] for row in favorites if row['id'] in by_id] + [
+                row for row in rows if row['id'] not in favorite_ids
+            ]
         query = text(request.get('query')).casefold()
         country, language, category = (
             text(request.get(key)) for key in ('country', 'language', 'category')
         )
 
         def matches(row):
-            haystack = ' '.join(
-                [
-                    row['name'],
-                    *row.get('aliases', []),
-                    row.get('countryName', ''),
-                    *row.get('languageNames', []),
-                    *row.get('categoryNames', []),
-                ]
-            ).casefold()
+            if (
+                (country and row.get('country') != country)
+                or (language and language not in row.get('languages', []))
+                or (category and category not in row.get('categories', []))
+            ):
+                return False
+            if not query:
+                return True
             return (
-                (not query or query in haystack)
-                and (not country or row.get('country') == country)
-                and (not language or language in row.get('languages', []))
-                and (not category or category in row.get('categories', []))
+                query
+                in ' '.join(
+                    [
+                        row['name'],
+                        *row.get('aliases', []),
+                        row.get('countryName', ''),
+                        *row.get('languageNames', []),
+                        *row.get('categoryNames', []),
+                    ]
+                ).casefold()
             )
 
-        rows = [row for row in rows if matches(row)]
+        if query or country or language or category:
+            rows = [row for row in rows if matches(row)]
         try:
             offset = max(0, int(request.get('offset') or 0))
         except (ValueError, TypeError):

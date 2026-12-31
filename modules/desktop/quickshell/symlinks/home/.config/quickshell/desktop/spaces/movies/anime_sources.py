@@ -12,6 +12,7 @@ from http.client import HTTPException
 
 from integrations.command import safe_url
 from integrations.providers import ProviderError
+from spaces.movies.provider_http import open_provider
 
 # Search, episode and player pages are small; a configured source cannot exhaust memory.
 MAX_PAGE = 8 * 1024 * 1024
@@ -45,8 +46,10 @@ def _get(url, referer=''):
     if referer:
         headers['Referer'] = referer
     try:
-        with urllib.request.urlopen(
-            urllib.request.Request(url, headers=headers), timeout=15
+        with open_provider(
+            urllib.request.Request(url, headers=headers),
+            timeout=15,
+            error_type=SourceError,
         ) as response:
             body = response.read(MAX_PAGE + 1)
     except (OSError, HTTPException) as error:

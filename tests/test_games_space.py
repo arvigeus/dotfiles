@@ -60,7 +60,9 @@ QtObject {
             [
                 '    GamesBackend.libraries = lambda self, *args, **kwargs: '
                 + repr(state),
-                '' if real_library else '    GamesBackend.library_games = lambda self, request: self._favorite_games("", 0)',
+                ''
+                if real_library
+                else '    GamesBackend.library_games = lambda self, request: self._favorite_games("", 0)',
                 '    GamesBackend.presentation = lambda self, request: {}',
                 '    GamesBackend.protondb = lambda self, request: dict(tier="gold",label="Gold",total=42,url="https://www.protondb.com/app/620")',
                 '    GamesBackend.howlongtobeat = lambda self, request: dict(main=10, extras=15, complete=20, override="", url="https://howlongtobeat.com/game/1")',
@@ -353,13 +355,13 @@ ShellRoot {
  property int step:0
  function check(value,message){if(!value)throw new Error(message);}
  function find(item,name){if(item.objectName===name)return item;for(const child of item.children??[]){const found=find(child,name);if(found)return found;}return null;}
- function popup(page){return Array.from(page.data).find(item=>item.objectName==="gamesSettingsPopup");}
  function choose(picker,id){const index=picker.model.findIndex(option=>option.id===id);check(index>=0,"option missing: "+id);picker.currentIndex=index;picker.activated(index);}
  Timer {interval:70;running:true;repeat:true;onTriggered:{try{
   if(root.step===0){SpaceState.open("games",Quickshell.screens[0]);root.step++;return;}
   const page=host.currentPage;if(!page||page.busy||page.settingsLoading||page.settingsSaving||page.gameSettingsLoading)return;
-  const global=popup(page);
+  const global=page.globalSettings;
   if(root.step===1){
+   check(!global,"settings constructed before first use");
    check(find(page,"gameSettingsTab").visible,"library Settings tab missing");
    check(!find(page,"gameFindTab").visible,"My Library still offers Find");
    input.mouseClick(find(page.toolbarTarget,"gameDownloads"));input.wait(30);
@@ -404,7 +406,7 @@ ShellRoot {
   if(root.step===13){input.mouseClick(find(page,"gameSettingsTab"));root.step++;return;}
   if(root.step===14){
    check(page.gameSettings[0].settings.overlay==="off"&&page.settingsState.defaults.overlay==="fps","settings lost across reopen");
-   input.mouseClick(find(page.toolbarTarget,"gamesSettingsButton"));global.width=520;global.height=650;root.step++;return;
+   input.mouseClick(find(page.toolbarTarget,"gamesSettingsButton"));page.globalSettings.width=520;page.globalSettings.height=650;root.step++;return;
   }
   if(root.step===15){const navigation=find(global.contentItem,"gamesSettingsNavigation");check(navigation.visible,"narrow settings has no navigation");choose(navigation,"tools");root.step++;return;}
   if(root.step===16){input.mouseClick(find(global.contentItem,"gamesProtonPlus"));root.step++;return;}

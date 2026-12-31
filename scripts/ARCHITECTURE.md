@@ -9,6 +9,9 @@ Live custom commands receive `DOTFILES_REPO` so their script paths remain rooted
 in the checkout while `/run/system-configuration.json` points to a frozen
 configuration snapshot.
 
+`apply.sh --restart-shell` is a standalone user-session command. It restarts
+`desktop-shell.service` directly, bypassing validation, sudo and live apply.
+
 `copy-checkout.py` is an archinstall plugin. Its `on_install` hook copies the
 checkout into `/root/system-configuration` inside the target and runs early setup
 there. Archinstall then executes `custom_commands`, whose first entry runs
@@ -57,6 +60,9 @@ belongs to the Python language module. Topgrade's `uv` step updates installed
 tools and managed Python installations. A failed `uv` step follows Topgrade's
 normal retry/continue/quit handling. Configuration apply reconciles declared
 tools from their configured sources.
+The installer reads the full tool list before comparing it with the ownership
+file. An inventory error aborts reconciliation. An absent or empty declaration
+allows removal of previously managed tools.
 
 Home files are published atomically with user ownership. `files/home/` configs and
 generated files are copied; `symlinks/home/` configs link to the checkout.
@@ -78,6 +84,14 @@ piping a producer into the helper hides its exit status until after publication.
 
 Live apply holds an exclusive lock and freezes the generated JSON for the run.
 Preflight checks all asset sources, destinations and hook syntax before setup.
+`reconcile_assets.py` maps declared paths and modes for both preview and apply.
+Preview compares expected home fingerprints directly. Apply builds a fresh
+staging home before publishing system assets and runs hooks against that home.
+Publication inventories each staging tree in full before processing removals.
+A missing, linked or unreadable staging root, a scan error or an unsupported
+file type aborts publication. A readable empty tree requests removal of the
+scope's tracked files under the usual conflict rules.
+
 Native archinstall handlers collect into a temporary root: their files use the
 same publication rules as assets and hook outputs. Pacman configuration is merged
 with the existing file, preserving unrelated settings; prior managed custom
@@ -104,7 +118,8 @@ Omitted tracked files are removed only when clean or explicitly approved. Empty
 directories and untracked files are not swept. Each replaced/removed entry is
 backed up under `backups/RUN/absolute/path` inside the state directory, with no
 automatic pruning. State and backups are private; publication is atomic per file
-and checkpoints after each successful operation. Failed/interrupted runs can be
+and checkpoints each ownership change. Matching files with unchanged ownership
+records skip manifest serialization. Failed/interrupted runs can be
 retried: matching content is adopted even if its state checkpoint was interrupted.
 There is no whole-system rollback for pacman, boot rebuilding or arbitrary hooks.
 

@@ -7,6 +7,123 @@ import support
 
 @unittest.skipUnless(support.QS, 'Quickshell is required')
 class ModelTests(unittest.TestCase):
+    def test_card_reserves_room_for_labels_and_preserves_video_aspect(self):
+        support.run_qml(
+            self,
+            """import QtQuick
+import Quickshell
+import "spaces/movies"
+FloatingWindow {
+ id:window
+ implicitWidth:400;implicitHeight:400;visible:true
+ property int acquisitions:0
+ function acquire(){acquisitions++;}
+ function release(){}
+ ArtworkCard {
+  id:card;objectName:"sample";width:300;height:330;cacheService:window
+  text:"A long title that wraps across two lines"
+ }
+ Timer {interval:80;running:true;onTriggered:{try{
+  const frame=card.contentItem.children.find(item=>item.objectName==="sampleImageFrame");
+  const initial=frame.height;
+  card.subtitle="Artist";
+  if(!(frame.height>0 && frame.height<initial))throw Error("subtitle overlaps image");
+  card.subtitle="";
+  if(frame.height!==initial)throw Error("subtitle left a gap");
+  card.imageAspectRatio=16/9;
+  card.subtitle="Channel";
+  card.width=320;
+  if(Math.abs(frame.width/frame.height-16/9)>0.001)throw Error("video thumbnail distorted");
+  if(window.acquisitions)throw Error("empty card acquired image buffers");
+  card.imageSource=Qt.resolvedUrl("icons/film.svg");
+  const count=window.acquisitions;
+  card.imageSource="";
+  card.imageSource=Qt.resolvedUrl("icons/book-open.svg");
+  if(!count || window.acquisitions!==count)throw Error("image buffers were not reused");
+  console.log("DISPLAY_PASS");Qt.quit();
+ }catch(error){console.error("DISPLAY_FAIL",error);Qt.quit();}}}
+}""",
+        )
+
+    def test_buffered_grid_only_requests_visible_cold_artwork(self):
+        support.run_qml(
+            self,
+            """import QtQuick
+import Quickshell
+import "spaces/movies"
+FloatingWindow {
+ id:window
+ implicitWidth:200;implicitHeight:300;visible:true
+ property var tickets:[]
+ property int step:0
+ function acquire(){}
+ function release(){}
+ function isWarm(url){return url.endsWith("/16");}
+ function fetch(url,callback){
+  const ticket={url,callback};tickets.push(ticket);return ticket;
+ }
+ GridView {
+  id:grid;anchors.fill:parent;model:100;cacheBuffer:600;reuseItems:true;currentIndex:-1
+  cellWidth:200;cellHeight:150
+  delegate:ArtworkCard {
+   required property int index
+   width:200;height:150;cacheService:window
+   deferArtwork:window.step===2
+   imageSource:"https://fixture.invalid/"+index
+  }
+ }
+ Timer {interval:50;running:true;repeat:true;onTriggered:{
+  if(!window.step&&!grid.itemAtIndex(4))return;
+  const live=window.tickets.filter(t=>t.callback).map(t=>t.url.split("/").pop()).sort().join(",");
+  const expected=["0,1","6,7","16","16,17",""][window.step];
+  if(live!==expected){console.error("DISPLAY_FAIL","expected",expected,"got",live);Qt.quit();return;}
+  if(!window.step)grid.contentY=900;
+  else if(window.step===3)grid.visible=false;
+  else if(window.step===4){console.log("DISPLAY_PASS");Qt.quit();return;}
+  window.step++;
+  if(window.step===2)grid.contentY=2400;
+ }}
+ Timer {interval:4000;running:true;onTriggered:{console.error("DISPLAY_FAIL","no buffered cards");Qt.quit();}}
+}""",
+        )
+
+    def test_recycled_artwork_cards_release_the_old_image_request(self):
+        support.run_qml(
+            self,
+            """import QtQuick
+import Quickshell
+import "spaces/movies"
+FloatingWindow {
+ id:window
+ implicitWidth:220;implicitHeight:300
+ property var tickets:[]
+ property int reused:0
+ function acquire(){}
+ function release(){}
+ function fetch(url,callback,refresh){
+  const ticket={url,callback};tickets.push(ticket);return ticket;
+ }
+ ListView {
+  id:list;anchors.fill:parent;model:100;cacheBuffer:0;reuseItems:true;currentIndex:-1
+  delegate:ArtworkCard {
+   required property int index
+   width:200;height:150;cacheService:window
+   imageSource:index<10?"https://fixture.invalid/"+index:""
+   ListView.onReused:window.reused++
+  }
+ }
+ Timer {interval:80;running:true;repeat:true;onTriggered:{
+  if(!window.tickets.length)return;
+  if(!window.reused){list.contentY+=300;return;}
+  if(list.contentY<2400){list.contentY+=300;return;}
+  if(window.tickets.some(t=>t.callback))console.error("DISPLAY_FAIL","pooled card retained artwork");
+  else console.log("DISPLAY_PASS");
+  Qt.quit();
+ }}
+ Timer {interval:4000;running:true;onTriggered:{console.error("DISPLAY_FAIL","cards not reused");Qt.quit();}}
+}""",
+        )
+
     def test_catalogue_mixed_reorder_removals_payload_and_append(self):
         support.run_qml(
             self,
@@ -14,7 +131,7 @@ class ModelTests(unittest.TestCase):
 import Quickshell
 import "spaces/movies/Catalogue.js" as Catalogue
 ShellRoot {
- ListModel { id: model }
+ ListModel { id: model; property int batches: 0; onRowsInserted: batches++ }
  property var current: []
  function check(keys, expected, append=false) {
   const items = keys.map((id, index) => ({id, index}));
@@ -29,6 +146,7 @@ ShellRoot {
  }
  Timer { interval:1;running:true;onTriggered:{try{
   check(["a","b","c","d","e","f","g","h"], "abcdefgh");
+  if (model.batches !== 1) throw Error("initial rows were not batched");
   check(["x","g","c","y","b","c",""], "xgcyb");
   check(["g","z","x","w"], "xgcybzw", true);
   check(["w","z","b","y","c","g","x"], "wzbycgx");

@@ -1,5 +1,6 @@
 """Reviewable discovery of completed qBittorrent and filesystem media."""
 
+from functools import cache
 import json
 import os
 import re
@@ -9,12 +10,17 @@ from pathlib import Path
 
 from spaces.movies.local import EXTENSIONS, episode_numbers, media_sidecar_paths
 
-try:
-    from guessit import guessit
-except ImportError:
-    guessit = None
-
 EXTRA_FOLDERS = ('extras', 'samples', 'trailers')
+
+
+@cache
+def video_parser():
+    # Only a video scan needs the filename parser and its language tables.
+    try:
+        from guessit import guessit
+    except ImportError:
+        return None
+    return guessit
 
 
 def extra(path, base):
@@ -137,7 +143,7 @@ def audio_tags(path):
 
 
 def guess(path, kind):
-    if kind in ('movie', 'tv') and guessit:
+    if kind in ('movie', 'tv') and (guessit := video_parser()):
         try:
             data = guessit(
                 str(path) if kind == 'tv' else path.name,

@@ -50,7 +50,17 @@ ShellRoot {
         onDrawerOpening: key => {
             if (key === "assistant")
                 AssistantService.desktopContext = DesktopContext.capture(Hyprland);
+            else if (key === "battery" || key === "performance")
+                PowerSession.start();
+            else if (key === "clipboard")
+                ClipboardService.prepare();
         }
+    }
+    // Run the first status read alongside asynchronous page creation.
+    Binding {
+        target: AssistantService
+        property: "drawerOpen"
+        value: drawers.opened && drawers.currentDrawer?.key === "assistant"
     }
     SpaceHost {
         id: spaceHost
@@ -93,7 +103,6 @@ ShellRoot {
         NotificationCenter.start();
         Theme.start();
         layoutRefresh.restart();
-        ComfortService.start();
         DisplayService.start();
         PowerSession.start();
         ClipboardService.start();

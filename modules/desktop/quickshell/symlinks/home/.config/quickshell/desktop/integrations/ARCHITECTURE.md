@@ -177,3 +177,22 @@ existing owner-only registry, appending missing external links by Space and URL.
 Export creates a new private file. Keep it outside public repositories because
 URLs may contain private parameters. Commands and environment bindings are
 excluded. Close and reopen affected Spaces after import.
+
+## Library interchange
+
+`scripts/space-library.py` accepts Lurkle backup v2 and provider list v1 JSON
+up to 1 MB. It writes a private, exclusive v2 file with favorites, links and
+games. The command uses local Space stores. Preview may initialize empty
+databases. Applying a transfer adds records incrementally and is repeatable.
+
+Supported records include Movies and Series titles (IMDb, TMDB, TVmaze and MAL),
+one HTTPS link per title, Open Library works, manga, archive shelves, Apple
+audiobooks with storefront links, web games, podcasts, HTTPS episodes, Archive
+concerts, radio and TV streams, and [ambient mixes](../spaces/radio/ARCHITECTURE.md#ambient-playback).
+Station matches include stream URL overlap. Web games match by URL. Named mixes
+match by name or by levels and recording IDs. Existing entries retain local metadata and progress.
+
+Provider settings, playback history, private request headers, ROMs, local media,
+streaming service tracks and cached audio files stay outside this
+transfer. TV streams needing headers are omitted. Export uses catalogue
+identifiers and saved URLs without fetching media.

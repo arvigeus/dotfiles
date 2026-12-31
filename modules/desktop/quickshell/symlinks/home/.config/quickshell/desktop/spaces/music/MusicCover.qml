@@ -72,13 +72,15 @@ Rectangle {
         invalidateRequest();
         cover.source = "";
         shownIdentity = "";
-        Qt.callLater(resolve);
+        if (fetchEnabled)
+            Qt.callLater(resolve);
     }
-    onFetchEnabledChanged: if (initialized)
+    onFetchEnabledChanged: if (initialized && fetchEnabled)
         Qt.callLater(resolve)
     Component.onCompleted: {
         initialized = true;
-        Qt.callLater(resolve);
+        if (fetchEnabled)
+            Qt.callLater(resolve);
     }
     Component.onDestruction: invalidateRequest()
 }

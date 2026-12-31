@@ -588,18 +588,26 @@ class WallpaperEngineTests(unittest.TestCase):
         )
         runtime = engine.Runtime()
         self.addCleanup(runtime.close)
-        with patch.object(runtime, 'start') as start:
+        with (
+            patch.object(runtime, 'start') as start,
+            patch.object(engine, 'hypr_query') as query,
+            patch.object(engine, 'atomic_write', wraps=engine.atomic_write) as write,
+        ):
             for monitors in (
                 [],
                 [{'name': 'TEST', 'dpmsStatus': False}],
                 [{'name': 'TEST', 'disabled': True}],
             ):
-                self.assertEqual(
-                    runtime.sync({'monitors': monitors, 'clients': []}),
-                    {'screens': []},
-                )
+                query.return_value = monitors
+                self.assertEqual(runtime.sync({}), {'screens': [], 'sleeping': True})
+                query.assert_called_once_with('monitors')
+                query.reset_mock()
                 self.assertEqual(engine.read_state()['status'], 'waiting')
             start.assert_not_called()
+            write.assert_called_once()
+            engine.state_file().unlink()
+            runtime.sync({})
+            self.assertEqual(engine.read_state()['status'], 'waiting')
 
     def test_sigkill_recovery_reaps_stopped_helpers_and_preserves_other_sessions(self):
         environment = self.fixture_environment()
@@ -1468,7 +1476,7 @@ class WallpaperEngineTests(unittest.TestCase):
             patch.dict(os.environ, {'ENGINE_TEST_PIDS': str(pidfile)}),
             patch.object(engine, 'existing_engine', return_value=False),
             patch.object(engine.shutil, 'which', return_value=str(binary)),
-            patch.object(engine, 'hypr_query', return_value=surface),
+            patch.object(engine, 'hypr_query', return_value=surface) as query,
             patch.object(engine, 'control') as control,
         ):
             runtime = engine.Runtime()
@@ -1489,8 +1497,13 @@ class WallpaperEngineTests(unittest.TestCase):
                 ['mute', 'set', 'play', 'mute'],
             )
             control.reset_mock()
+            query.reset_mock()
             client = {'monitor': 0, 'workspace': {'id': 1}, 'fullscreen': 2}
-            runtime.sync({'monitors': monitors, 'clients': [client]})
+            query.side_effect = {'layers': surface, 'clients': [client]}.__getitem__
+            runtime.sync({'monitors': monitors})
+            self.assertCountEqual(
+                [call.args[0] for call in query.call_args_list], ['layers', 'clients']
+            )
             self.assertTrue(runtime.suspended)
             for pid in runtime.suspended:
                 self.assertEqual(

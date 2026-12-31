@@ -215,8 +215,7 @@ class Player:
             position = self.ipc.property(self.socket, 'time-pos')
             self.ready = isinstance(position, (int, float)) and position > 0
         paused = not awake or (
-            self.ready
-            and engine.visible_fullscreen(monitors, request.get('clients', []))
+            self.ready and engine.visible_fullscreen(monitors, request.get('clients'))
         )
         if paused != self.paused:
             if self.ipc.send(self.socket, ['set_property', 'pause', paused]):

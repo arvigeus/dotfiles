@@ -1,6 +1,8 @@
 """IPTV metadata/stream normalization, local favorites and owned desktop playback."""
 
 import copy
+import gzip
+import io
 import json
 import os
 from pathlib import Path
@@ -87,6 +89,42 @@ class TelevisionTests(unittest.TestCase):
         )
         self.addCleanup(self.backend.player.stop)
 
+    def test_feed_schedule_cached_and_preserved_after_bad_refresh(self):
+        from spaces.television import guide
+
+        channel = clean_channel(normalize(datasets(2))['channels'][0])
+        feed = channel['streams'][0]['feedId']
+        self.assertEqual(feed, 'HD')
+        now = guide.timestamp('20261231010000')
+        xml = b"""<tv>
+        <programme channel="Fixture0.us" start="202612310100" stop="202612310200"><title>Generic</title></programme>
+        <programme channel="Fixture0.us@HD" start="202612310800 +0700" stop="202612310900 +0700"><title>A &amp; B</title></programme>
+        <programme channel="Fixture0.us@HD" start="202612310000" stop="202612310100"><title>Expired</title></programme>
+        </tv>"""
+        cache = self.backend.cache
+        with patch.object(
+            guide, 'open_provider', return_value=io.BytesIO(gzip.compress(xml))
+        ) as fetch:
+            rows = guide.schedule(cache, channel['id'], feed, now)
+            self.assertEqual([r['title'] for r in rows], ['A & B'])
+            self.assertEqual(rows[0]['start'], now)
+            self.assertEqual(
+                guide.schedule(cache, channel['id'], 'SD', now)[0]['title'], 'Generic'
+            )
+            self.assertEqual(fetch.call_count, 1)
+            with (
+                patch.object(guide, 'SOURCES', {'atlas': 'fixture'}),
+                patch.object(guide.time, 'time', return_value=now),
+            ):
+                self.assertEqual(
+                    guide.availability(cache),
+                    {'Fixture0.us': now + 3600, 'Fixture0.us@HD': now + 3600},
+                )
+            os.utime(cache / 'atlas.sqlite', (1, 1))
+            fetch.return_value = io.BytesIO(gzip.compress(xml[:-5]))
+            self.assertEqual(guide.schedule(cache, channel['id'], feed, now), rows)
+            self.assertEqual(fetch.call_count, 2)
+
     def test_external_card_plays_new_channel_without_refreshing_retained_directory(
         self,
     ):
@@ -146,6 +184,17 @@ class TelevisionTests(unittest.TestCase):
             )
         )
         self.assertEqual(clean_channel(channel)['streams'], channel['streams'])
+
+    def test_closed_and_removed_channels_do_not_return_from_favorites(self):
+        self.backend.init()
+        self.backend.handle(dict(op='refresh'))
+        channel = self.backend.handle(dict(op='browse'))['items'][0]
+        self.backend.handle(dict(op='favorite', channel=channel, value=True))
+        self.data['channels'][0]['closed'] = '2020-01-01'
+        del self.data['channels'][1]  # Its stream still exists.
+        self.backend.handle(dict(op='refresh'))
+        self.assertEqual(self.backend.handle(dict(op='browse'))['total'], 108)
+        self.assertEqual(self.backend.favorites()[0]['id'], channel['id'])
 
     def test_filters_search_pagination_favorites_and_offline_refresh(self):
         self.backend.init()
