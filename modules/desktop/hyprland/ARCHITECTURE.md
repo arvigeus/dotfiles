@@ -10,6 +10,15 @@ without archinstall's Desktop/Hyprland presets. Those presets bundle a second
 launcher, notification daemon and PolicyKit agent. Logind supplies seat access;
 the polkit module installs its dependency and this module enables hyprpolkitagent.
 
+## Desktop games
+
+The game table in `windows.lua` sets the game content hint and the
+`desktop-game` tag. Add exact class matches there for unrecognized native
+games or per-title `no_vrr` exceptions. NotificationCenter checks the tag
+(including Hyprland's dynamic `*` suffix) and Wayland activation and fullscreen
+state at delivery time. This leaves notification history and manual DND intact.
+The dedicated Gamescope session runs outside Hyprland.
+
 ## Configuration loading
 
 `hyprland.lua` loads each component with Hyprland's `require()`, which searches

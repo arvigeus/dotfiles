@@ -130,6 +130,17 @@ Singleton {
             updates = updates.concat([key]);
         updateTimer.restart();
     }
+    // Check only on delivery. No persistent DND changes or window event polling.
+    function focusedGame(windows: var): bool {
+        return windows.some(window => {
+            const handle = window?.wayland;
+            if (!handle?.activated || !handle.fullscreen)
+                return false;
+            const tags = window.lastIpcObject?.tags || [];
+            return tags.includes("desktop-game") || tags.includes("desktop-game*");
+        });
+    }
+
     function receive(notification: var, replacement = false): void {
         notification.tracked = true;
         let key = Object.keys(live).find(key => live[key] === notification);
@@ -171,7 +182,8 @@ Singleton {
         }
         updateItem(record, !notification.transient, !restored);
         // Do Not Disturb still shows critical notifications.
-        if (restored || drawerOpen || state.paused && notification.urgency !== NotificationUrgency.Critical) {
+        if (restored || drawerOpen || (notification.urgency !== NotificationUrgency.Critical
+                && (state.paused || focusedGame(Hyprland.toplevels.values)))) {
             // New/reloaded notifications enter the server ID map after this callback.
             if (notification.transient)
                 Qt.callLater(() => {

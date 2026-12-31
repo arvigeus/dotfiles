@@ -24,6 +24,10 @@ gaming session. Ctrl+Shift+Tab opens Performance, and Ctrl+Alt+Delete launches
 btop in Kitty. Steam's **Go to Desktop** or **Exit Steam** returns to the desktop.
 Rebooting always starts Hyprland.
 
+On the desktop, focused fullscreen games recognized through Proton, Steam or
+Gamescope suppress ordinary notification popups. Critical alerts still appear.
+Switching away resumes normal delivery without changing Do Not Disturb.
+
 **Restart → Reload session** starts a fresh desktop session, closing running applications.
 Gaming exits, startup failures and a compositor startup timeout return to Hyprland.
 Returning from gaming can take about 30 seconds while Steam and Gamescope shut down.

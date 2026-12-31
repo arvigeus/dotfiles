@@ -16,6 +16,17 @@ conversions use QProcess; no project/history/settings database is created.
 Progress and cancellation live in Convert, with its options disabled during a
 job. The shared footer starts blank and carries operation/error messages.
 
+## Subtitle downloads
+
+Opening Subtitles starts a Python worker over QProcess with the resolved input
+path. It imports the installed Quickshell Movies subtitle backend and reads the
+shared video provider registry. Only explicit searches contact OpenSubtitles.
+The worker accepts defaults, search and download, pins requests to the selected
+file and keeps result IDs in memory until dialog close. The single-file backend
+uses `data=None` to skip library registration and ownership records while keeping
+the shared hash search, episode filtering, retiming and no-clobber SRT writes.
+The Movies and Series workers still require registered files.
+
 ## Presets and output
 
 `$XDG_CONFIG_HOME/video-tools/presets.json` has version 1 and a nonempty `presets`

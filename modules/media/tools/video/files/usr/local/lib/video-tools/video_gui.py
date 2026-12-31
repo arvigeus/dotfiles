@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from subtitle_panel import SubtitlePanel
 from video_core import conversion, probe_command, read_presets, video_info
 
 sys.path.insert(0, '/usr/local/lib/desktop-speech')
@@ -146,6 +147,8 @@ class VideoTools(QDialog):
             lambda busy: self.tabs.tabBar().setEnabled(not busy)
         )
         self.tabs.addTab(self.transcription, 'Transcribe')
+        self.subtitles = SubtitlePanel(Path(path).resolve())
+        self.tabs.addTab(self.subtitles, 'Subtitles')
         layout.addWidget(self.tabs, 1)
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -452,6 +455,7 @@ class VideoTools(QDialog):
             event.ignore()
             return
         self.stop_probe()
+        self.subtitles.stop()
         event.accept()
 
     def reject(self):

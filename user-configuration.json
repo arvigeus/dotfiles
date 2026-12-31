@@ -1606,6 +1606,11 @@
                 "mode": "0755"
             },
             {
+                "source": "modules/media/tools/video/files/usr/local/lib/video-tools/subtitle_panel.py",
+                "target": "/usr/local/lib/video-tools/subtitle_panel.py",
+                "mode": "0644"
+            },
+            {
                 "source": "modules/media/tools/video/files/usr/local/lib/video-tools/video_core.py",
                 "target": "/usr/local/lib/video-tools/video_core.py",
                 "mode": "0644"
@@ -1613,6 +1618,11 @@
             {
                 "source": "modules/media/tools/video/files/usr/local/lib/video-tools/video_gui.py",
                 "target": "/usr/local/lib/video-tools/video_gui.py",
+                "mode": "0644"
+            },
+            {
+                "source": "modules/media/tools/video/files/usr/local/lib/video-tools/video_subtitles.py",
+                "target": "/usr/local/lib/video-tools/video_subtitles.py",
                 "mode": "0644"
             },
             {

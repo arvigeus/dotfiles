@@ -307,12 +307,16 @@ class OpenSubtitles:
 class SubtitleBackend:
     def __init__(self, config=CONFIG, data=DATA, client=None):
         self.config_path = Path(config)
-        self.data = Path(data)
-        self.data.mkdir(parents=True, exist_ok=True)
         self.client_override = client
         self.client = None
         self.selections = {}
         self.selection_lock = threading.RLock()
+        # Single-file clients publish sidecars without a managed library.
+        if data is None:
+            self.data = None
+            return
+        self.data = Path(data)
+        self.data.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
             db.execute(
                 'CREATE TABLE IF NOT EXISTS subtitle_managed ('
@@ -512,6 +516,8 @@ class SubtitleBackend:
                 identity['parent_imdb_id'] = imdb[1]
             elif tmdb:
                 identity['parent_tmdb_id'] = tmdb
+            elif title.get('title'):
+                identity['query'] = title['title']
         elif imdb:
             identity['imdb_id'] = imdb[1]
         elif tmdb:
@@ -623,7 +629,7 @@ class SubtitleBackend:
             'items': items,
             'searchId': search_id,
             'languages': languages,
-            'nextPage': page + 1 if more else 0,
+            'nextPage': page + 1 if more and page < 20 else 0,
         }
 
     def target(self, video, code, marker=''):
@@ -653,6 +659,8 @@ class SubtitleBackend:
                 raise SubtitleError(
                     'A subtitle with that name was added. Refresh and try again.'
                 ) from None
+        if self.data is None:
+            return str(target)
         try:
             with self.db() as db:
                 db.execute(

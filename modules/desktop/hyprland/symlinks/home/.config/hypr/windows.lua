@@ -26,3 +26,20 @@ hl.layer_rule({
     match = { namespace = "^desktop-drawer$" },
     no_anim = true,
 })
+
+-- Tag desktop games for the shell. Keep title-specific exceptions here.
+local games = {
+    { name = "proton", match = { xdg_tag = "proton-game" } },
+    { name = "steam", match = { initial_class = "^steam_app_[0-9]+$" } },
+    { name = "gamescope", match = { class = "^gamescope$" } },
+    -- { name = "example", match = { class = "^ExampleGame$" }, no_vrr = true },
+}
+for _, game in ipairs(games) do
+    hl.window_rule({
+        name = "desktop-game-" .. game.name,
+        match = game.match,
+        tag = "+desktop-game",
+        content = "game",
+        no_vrr = game.no_vrr,
+    })
+end

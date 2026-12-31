@@ -157,3 +157,16 @@ contain every `wallpiperctl` command (`set <path> <monitor>`, `mute`, `play`,
 `WALLPIPER_FORCE_LINEAR`. 2.0.1 ignores that, so the Hyprland/Mesa striping
 workaround needs 2.1; rendering itself is unverified on 2.0.1. Missing Wallpaper
 Engine/Proton reports setup requirements rather than starting a renderer.
+
+### Wallpaper Engine follow-up
+
+On the next Pictures playback or Workshop improvement pass, compare
+[dhrruvsharma/shell](https://github.com/dhrruvsharma/shell) against
+[5a21ac3](https://github.com/dhrruvsharma/shell/tree/5a21ac3f67f14d1cb1e78658404daac5fca2a4c3/quickshell).
+Review `scripts/wallpaper-engine` and the WallpaperEngine and WorkshopWallpapers
+QML services for relevant improvements, especially blank preview rejection,
+failed scene detection and optional display-sized video copies. Check GPLv3
+terms before copying code. Keep Steam handoff separate from playback.
+[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine)
+still needs official assets. Compare any native backend with Wallpiper on
+the same scenes, outputs and frame caps, including fullscreen and sleep.

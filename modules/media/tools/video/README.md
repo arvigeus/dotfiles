@@ -6,6 +6,12 @@ The information view shows container details, resolution, frame rate, codecs,
 color information, audio layouts, subtitles, chapters and tags. Information can
 be copied.
 
+**Subtitles** uses the OpenSubtitles account and preferred languages configured
+for Movies and Series. You can open a video outside either library. Include
+`S02E03` in the search title for an episode. Downloads go beside the video as
+`filename.en.srt` with a number added if needed. Match the frame rate only for
+subtitles from a different-speed release.
+
 **Transcribe** copies speech to the clipboard or saves timed subtitles beside the
 video as `filename.srt`. Choose the spoken language or Auto-detect; existing
 subtitles are kept. It uses the desktop speech service, downloads missing models

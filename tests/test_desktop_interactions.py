@@ -622,6 +622,13 @@ ShellRoot {
                 const first = Quickshell.screens[0], second = Quickshell.screens[1];
                 if (stage === 0) {
                     check(second, "second output missing");
+                    const game = {wayland: {activated:true, fullscreen:true}, lastIpcObject: {tags:["desktop-game*"]}};
+                    const other = {wayland: {activated:true, fullscreen:true}, lastIpcObject: {tags:[]}};
+                    check(NotificationCenter.focusedGame([null, other, game]), "fullscreen game missed");
+                    game.wayland.activated = false;
+                    check(!NotificationCenter.focusedGame([game, other]), "background game muted desktop");
+                    game.wayland = {activated:true, fullscreen:false};
+                    check(!NotificationCenter.focusedGame([game]), "windowed game muted desktop");
                     check(Theme.started && DisplayService.started && PowerSession.started && CalendarService.started
                         && NotificationCenter.started && NotificationCenter.initialized, "a session service did not start");
                     check(SpaceState.host && interactions.activeSurface === null && !drawers.visible && !launcher.visible

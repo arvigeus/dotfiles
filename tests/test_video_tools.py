@@ -171,14 +171,42 @@ class VideoToolsTests(unittest.TestCase):
         self.assertFalse(operation.temporary.exists())
 
     def test_real_dialog_info_conversion_and_cancellation(self):
+        # Run the real subtitle worker with only the remote service replaced.
+        (self.root / 'video_subtitles.py').write_text(r"""
+import os, runpy
+from spaces.movies.subtitle_backend import OpenSubtitles
+
+def request(self, path, params):
+    if 'moviehash' in params:
+        return {'data': []}
+    assert params['query'] == 'Test Show', params
+    assert params['season_number'] == 2 and params['episode_number'] == 3
+    return {'data': [{'attributes': {
+        'language': 'en', 'release': 'Test Show WEB',
+        'feature_details': {'season_number': 2, 'episode_number': 3},
+        'files': [{'file_id': 42}],
+    }}]}
+
+def download(self, file_id):
+    assert file_id == 42
+    return b'1\n00:00:00,000 --> 00:00:00,900\nExample\n', 7
+
+OpenSubtitles.request = request
+OpenSubtitles.download = download
+runpy.run_path(os.environ['VIDEO_WORKER'], run_name='__main__')
+""")
         env = dict(
             os.environ,
+            VIDEO_WORKER=str(LIB / 'video_subtitles.py'),
+            XDG_CONFIG_HOME=str(self.root / 'config'),
             QT_QPA_PLATFORM='offscreen',
             PYTHONPATH=os.pathsep.join(
                 map(
                     str,
                     (
                         LIB,
+                        REPO
+                        / 'modules/desktop/quickshell/symlinks/home/.config/quickshell/desktop',
                         REPO
                         / 'modules/media/tools/transcription/files/usr/local/lib/desktop-speech',
                     ),
@@ -213,6 +241,28 @@ assert not any('Add file' in b.text() for b in w.findChildren(QPushButton))
 assert source.name in w.windowTitle()
 assert not any('VLC' in b.text() or 'presets' in b.text().lower() for b in w.findChildren(QPushButton))
 
+import subtitle_panel
+subtitle_panel.WORKER = source.parent / 'video_subtitles.py'
+panel = w.subtitles
+assert panel.worker.state() == QProcess.ProcessState.NotRunning
+w.tabs.setCurrentWidget(panel)
+wait_for(lambda:panel.search.isEnabled())
+assert panel.languages.text() == 'en'
+panel.title.setText('Test Show S02E03')
+panel.search.click()
+wait_for(lambda:panel.pending is None)
+assert panel.results.topLevelItemCount() == 1, panel.message.text()
+panel.results.setCurrentItem(panel.results.topLevelItem(0))
+existing = source.with_suffix('.en.srt')
+existing.write_text('keep')
+panel.download.click()
+wait_for(lambda:panel.pending is None)
+assert existing.read_text() == 'keep'
+assert 'Example' in source.with_suffix('.2.en.srt').read_text(), panel.message.text()
+assert '7 downloads remaining' in panel.message.text()
+panel.languages.setText('bg')
+assert not panel.download.isEnabled() and not panel.results.topLevelItemCount()
+w.tabs.setCurrentIndex(1)
 w.start_conversion(); wait_for(lambda:not w.active)
 assert w.failures==0,w.log.toPlainText()
 assert next(source.parent.glob('*[[]mp4-h264[]].mp4')).exists()
