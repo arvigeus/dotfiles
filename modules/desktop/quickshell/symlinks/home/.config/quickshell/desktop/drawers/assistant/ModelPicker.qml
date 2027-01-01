@@ -16,7 +16,7 @@ Popup {
         const downloading = new Set(AssistantService.downloads.filter(job => job.running && job.status !== "completed").map(job => job.model_name));
         const groups = [[], [], []];
         for (const row of AssistantService.models) {
-            if ((!AssistantService.needsVision || row.labels.includes("vision")) && (row.id + " " + (row.repository || "") + " " + row.labels.join(" ")).toLowerCase().includes(query))
+            if ((!AssistantService.needsVision || row.labels.includes("vision")) && [row.id, row.label, row.publisher, row.summary, row.repository, ...row.labels].join(" ").toLowerCase().includes(query))
                 groups[row.downloaded ? 0 : downloading.has(row.target || row.id) ? 1 : 2].push(row);
         }
         return groups[0].concat(groups[1], groups[2]);
@@ -58,7 +58,9 @@ Popup {
         return size >= 1 ? qsTr("%1 GB").arg(Number(size).toFixed(1)) : size > 0 ? qsTr("%1 MB").arg(Math.round(size * 1000)) : "";
     }
     function capabilities(entry): var {
-        return [entry.labels.includes("reasoning") ? qsTr("Reasoning") : "", entry.labels.includes("vision") ? qsTr("Vision") : "", entry.labels.includes("tools") ? qsTr("Tool calling") : ""].filter(Boolean);
+        return [entry.labels.includes("vision") ? qsTr("Text and images") : qsTr("Text only"),
+                entry.supportsTools ? qsTr("Desktop tools") : qsTr("No desktop tools"),
+                entry.labels.includes("reasoning") ? qsTr("Optional thinking") : ""].filter(Boolean);
     }
     function progress(job): real {
         if (!job)
@@ -121,6 +123,34 @@ Popup {
                 readonly property bool selected: AssistantService.selectedModel === modelData.id
                 readonly property var loadedModel: AssistantService.loaded.find(item => item.id === targetModel) ?? null
                 readonly property string instanceState: loadedModel?.busy ? qsTr("Answering") : loadedModel?.state === "loading" ? qsTr("Loading…") : loadedModel?.state === "sleeping" ? qsTr("Sleeping") : loadedModel ? qsTr("Loaded") : ""
+                readonly property string activePeer: AssistantService.loaded.find(item => modelData.sharedWith?.includes(item.id))?.id || ""
+                readonly property string sharing: activePeer ? qsTr("Unload %1 before deleting these shared files").arg(activePeer) : modelData.sharedWith?.length ? qsTr("Shares files with %1").arg(modelData.sharedWith.join(", ")) : ""
+                readonly property string downloadSize: root.sizeText(modelData.downloadGB || 0)
+                readonly property string statusText: {
+                    if (job?.running)
+                        return fraction >= 0 ? qsTr("Downloading · %1%").arg(Math.floor(fraction * 100)) : qsTr("Downloading…");
+                    if (job?.error)
+                        return qsTr("Download failed");
+                    return instanceState || (modelData.downloaded || !downloadSize ? "" : qsTr("~%1").arg(downloadSize));
+                }
+                readonly property string details: {
+                    const entry = modelData;
+                    const context = entry.context ? qsTr("%1 token context for the conversation and reply").arg(entry.context.toLocaleString(Qt.locale(), "f", 0)) : "";
+                    const storage = downloadSize ? (entry.downloaded ? qsTr("About %1 on disk") : qsTr("About %1 to download")).arg(downloadSize) : root.sizeText(entry.size);
+                    const availability = entry.downloaded ? qsTr("Downloaded") : qsTr("Downloads on first message");
+                    const state = loadedModel?.state === "sleeping" ? qsTr("Sleeping · reloads on the next message") : instanceState;
+                    const warning = loadedModel?.busy || loadedModel?.state === "loading" ? qsTr("In use · deletion unavailable") : "";
+                    return [
+                        [entry.label, entry.publisher].filter(Boolean).join(" · "),
+                        entry.summary,
+                        entry.replacement ? qsTr("Replaced by %1. Removing this download hides the old model.").arg(entry.replacement) : "",
+                        root.capabilities(entry).join(" · "),
+                        context,
+                        [availability, storage, state].filter(Boolean).join(" · "),
+                        warning, sharing, job?.error,
+                        entry.repository
+                    ].filter(Boolean).join("\n");
+                }
                 readonly property real fraction: root.progress(job)
                 // A failed download stays listed; downloading again starts over.
                 readonly property bool stalled: !!job && !job.running
@@ -136,6 +166,7 @@ Popup {
                     enabled: !AssistantService.busy
                     text: qsTr("Use %1").arg(row.modelData.label)
                     Accessible.name: text
+                    Accessible.description: row.details
                     onClicked: {
                         AssistantService.chooseModel(row.modelData.id);
                         root.close();
@@ -150,29 +181,26 @@ Popup {
                         objectName: "assistantModelToolTip:" + row.modelData.id
                         target: modelButton
                         maximumLineCount: 20
-                        text: action.hovered || action.visualFocus || remove.hovered || remove.visualFocus ? "" : [row.modelData.id, row.modelData.repository, row.modelData.downloaded ? qsTr("Downloaded") : qsTr("Downloads on first message"), row.loadedModel?.state === "sleeping" ? qsTr("Sleeping · memory released, reloads on the next message") : row.instanceState, row.loadedModel?.busy || row.loadedModel?.state === "loading" ? qsTr("In use · deletion unavailable") : "", root.sizeText(row.modelData.size), row.modelData.context ? qsTr("%1 token context").arg(row.modelData.context.toLocaleString(Qt.locale(), "f", 0)) : "", ...root.capabilities(row.modelData), row.job?.error || ""].filter(Boolean).join("\n")
+                        text: action.hovered || action.visualFocus || remove.hovered || remove.visualFocus ? "" : row.details
                     }
                     contentItem: ColumnLayout {
                         spacing: Theme.spacingSmall
                         RowLayout {
                             Layout.fillWidth: true
-                            ColumnLayout {
+                            ShellText {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                spacing: Theme.spacingSmall
-                                ShellText {
-                                    Layout.fillWidth: true
-                                    text: row.modelData.label
-                                    elide: Text.ElideRight
-                                    font.weight: row.selected ? Font.Medium : Font.Normal
-                                }
-                                ShellText {
-                                    Layout.fillWidth: true
-                                    text: [root.sizeText(row.modelData.size), row.instanceState || (row.job?.running ? (row.fraction >= 0 ? qsTr("Downloading · %1%").arg(Math.floor(row.fraction * 100)) : qsTr("Downloading…")) : row.job?.error ? qsTr("Download failed") : row.modelData.downloaded ? qsTr("Downloaded") : ""), ...root.capabilities(row.modelData)].filter(Boolean).join(" · ")
-                                    font.pixelSize: Theme.smallFontSize
-                                    color: row.job?.error ? Theme.danger : Theme.muted
-                                    elide: Text.ElideRight
-                                }
+                                text: row.modelData.label
+                                elide: Text.ElideRight
+                                font.weight: row.selected ? Font.DemiBold : Font.Normal
+                            }
+                            ShellText {
+                                objectName: "assistantModelStatus:" + row.modelData.id
+                                visible: text !== ""
+                                text: row.statusText
+                                font.pixelSize: Theme.smallFontSize
+                                color: row.job?.error ? Theme.danger : Theme.muted
+                                elide: Text.ElideRight
                             }
                             IconButton {
                                 id: action
@@ -181,6 +209,7 @@ Popup {
                                 iconName: row.job?.running ? "x" : "download"
                                 iconColor: row.selected ? Theme.accent : Theme.muted
                                 text: row.job?.running ? qsTr("Cancel download") : row.stalled ? qsTr("Retry download") : qsTr("Download model")
+                                hint: !row.job?.running && row.downloadSize ? qsTr("Download %1 · about %2").arg(row.modelData.label).arg(row.downloadSize) : text
                                 enabled: !AssistantService.busy && (row.job?.running ? AssistantService.online : AssistantService.startable)
                                 onClicked: {
                                     if (row.job?.running)
@@ -193,8 +222,14 @@ Popup {
                                 id: remove
                                 objectName: "assistantModelDelete:" + row.modelData.id
                                 visible: row.modelData.downloaded
-                                text: qsTr("Hold to delete %1 from disk").arg(row.modelData.id)
-                                hint: qsTr("Removes %1 from the Hugging Face cache. The model stays listed and can be downloaded again.").arg(row.modelData.repository)
+                                text: qsTr("Hold to delete %1 from disk").arg(row.modelData.label)
+                                hint: {
+                                    if (row.activePeer)
+                                        return row.sharing;
+                                    const removal = row.sharing ? qsTr("Deleting these files also removes the download for %1.").arg(row.modelData.sharedWith.join(", ")) : qsTr("Removes %1 from disk.").arg(row.modelData.label);
+                                    const next = row.modelData.replacement ? qsTr("This entry will disappear. Use %1 instead.").arg(row.modelData.replacement) : qsTr("You can download it again from this list.");
+                                    return removal + " " + next;
+                                }
                                 Accessible.name: text
                                 implicitWidth: Theme.controlHeight
                                 implicitHeight: Theme.controlHeight

@@ -1,6 +1,7 @@
 """On-demand llama.cpp router control and streaming chat; no conversation storage."""
 
 import http.client
+from functools import cache
 import hashlib
 import contextlib
 import json
@@ -746,10 +747,24 @@ def weights(row):
     return round(size / 1e9, 2)
 
 
+@cache
+def model_cards():
+    """Optional local notes for the exact repository and quantization."""
+    try:
+        data = json.loads(Path(__file__).with_name('model-cards.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def chat_models(rows):
     """The desktop's curated chat presets. The speech preset and other cached
     models are for their own clients (Pip's voice, Pi's model picker)."""
     models = []
+    shared = {}
+    for row in rows:
+        if row.get('source') == 'preset' and (ref := repository(row)):
+            shared.setdefault(ref.casefold(), []).append(row['id'])
     for row in rows:
         tags = [tag for tag in row.get('tags') or [] if isinstance(tag, str)]
         if row.get('source') != 'preset' or 'chat' not in tags:
@@ -768,10 +783,29 @@ def chat_models(rows):
                 context=context_size(row),
             )
         )
+        model = models[-1]
+        card = model_cards().get(model['repository'])
+        if isinstance(card, dict):
+            for key in ('label', 'publisher', 'summary', 'downloadGB', 'replacedBy'):
+                if key in card:
+                    model[key] = card[key]
+        peers = [
+            name for name in shared.get(model['repository'].casefold(), ())
+            if name != model['id']
+        ]
+        if peers:
+            model['sharedWith'] = peers
+    # Keep a locally installed predecessor usable until the owner removes it.
+    # Only supersede when the replacement is also a chat preset on this router.
+    by_id = {model['id']: model for model in models}
+    for model in models:
+        successor = model.pop('replacedBy', None)
+        if successor in by_id and successor != model['id']:
+            model['replacement'] = by_id[successor]['label']
     # The preset tagged `default` comes first, so clients without a valid
     # choice fall back to it rather than to the alphabetically first model.
     return sorted(
-        models,
+        (m for m in models if m['downloaded'] or 'replacement' not in m),
         key=lambda row: (
             not row['downloaded'],
             'default' not in row['labels'],
@@ -1034,6 +1068,9 @@ def control(op, value=None):
         if op == 'delete':
             if not entry['downloaded']:
                 raise ValueError('This model is not downloaded.')
+            for peer in entry.get('sharedWith', ()):
+                if entry_state(rows, peer) in ('loading', 'loaded', 'sleeping'):
+                    raise ValueError(f'Unload {peer} first. These presets share files.')
             if any(job['running'] for job in download_jobs(url, rows, [entry])):
                 raise ValueError('Wait for this model to finish downloading.')
         if loaded:

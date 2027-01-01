@@ -376,8 +376,28 @@ Assistant lists the router's curated presets tagged `chat`; cached models
 without a preset (for Pi) and the `speech` preset (for Pip) are not offered.
 Tags supply capabilities: `tools` enables tool calling and `vision` image
 context. A preset counts as downloaded once the router reports its
-`context_length`, which it reads from complete local GGUF files only. The size
-shown is the router's measured weight size. Instances report `loading`,
+`context_length`, which it reads from complete local GGUF files only. The picker shows availability through its action icon,
+active state during use and approximate download size before installation.
+Hover or keyboard focus exposes model notes, capabilities, storage cost and
+the configured context window (or router fit estimate). The router's weight
+size is a fallback when an estimate is unavailable.
+
+`drawers/assistant/model-cards.json` supplies local labels, publisher,
+searchable advice and decimal GB estimates including automatic sidecars.
+Keys must match the full `hf-repo` value so another quantization cannot
+inherit stale estimates. IDs remain the preference and request keys. The
+card test in `tests/test_assistant_drawer.py` checks coverage against the
+public presets. Optional `replacedBy` names the current chat preset ID.
+With both presets present the picker points owners to the successor and
+hides the old entry after removal. This leaves installed files and saved
+selections under user control. Update predecessor links when retiring
+another generation. The underlying Pi catalogue is independent of this
+picker filter.
+
+The backend groups presets by case-insensitive repository
+and quantization reference, including coding-only presets. It exposes their
+other IDs in `sharedWith` and refuses deletion while any peer is loading,
+loaded or sleeping. Instances report `loading`,
 `loaded` or `sleeping`; a sleeping instance has released its memory and
 reloads on its next request. Busy means `llamacpp:requests_processing` or
 `requests_deferred` above zero in `GET /metrics?model=…&autoload=false`, read

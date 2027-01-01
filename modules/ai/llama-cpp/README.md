@@ -11,12 +11,20 @@ The first message after that takes about 5 s instead of 2.5 s.
 | --- | --- |
 | `qwen3.5-4b` | Chat with tools, images and thinking; the default |
 | `qwen3.5-9b` | Chat with tools; also useful for coding |
-| `qwen4-35b-a3b` | Larger chat model with tools; about 23.4 GB to download, with swap pressure during coding |
+| `qwen4-35b-a3b` | Larger chat model with tools; about 24 GB to download, with swap pressure during coding |
+| `qwen4-35b-a3b-long` | Experimental 64k text-only Pi sessions. Use the 16k coding preset when the task fits. |
+| `gpt-oss-20b` | Text chat with low reasoning effort, 32k context and no desktop tools |
 | `gemma-4-12b` | Chat with tools and images; slower, more capable |
 | `spark-x2.6-4b` | Chat with thinking; no tools |
+| `ministral-3-8b` | Mistral AI’s compact text model for summaries and conversation |
+| `bggpt-4-27b` | Bulgarian writing and correspondence. Slow on this laptop, best used alone. |
 | `kokoro` | Pip's voice |
 
-Download chat models from the Assistant's model list. In Pi, opened with
+The Assistant’s model search includes countries and use cases. Hover or
+focus a model for its tradeoffs. Removing a download frees its files while
+keeping the catalogue entry available, unless a newer preset has replaced it.
+
+In Pi, opened with
 Project Tools' **Open Pi**, use `/llama` to load a model and `/model` to select
 it. `/llama` also lists other models already in the Hugging Face cache
 (`~/.cache/huggingface/hub`); those entries may lack settings suitable for Pi.

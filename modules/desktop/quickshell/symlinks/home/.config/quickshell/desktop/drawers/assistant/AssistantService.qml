@@ -239,7 +239,7 @@ Singleton {
         const entry = models.find(row => row.id === value);
         const target = entry?.target || value;
         const model = loaded.find(row => row.id === target);
-        return startable && !busy && !!entry?.downloaded && !model?.busy && model?.state !== "loading" && !downloads.some(job => job.model_name === target && job.running);
+        return startable && !busy && !!entry?.downloaded && !loaded.some(item => entry.sharedWith?.includes(item.id)) && !model?.busy && model?.state !== "loading" && !downloads.some(job => job.model_name === target && job.running);
     }
     function deleteModel(value: string): void {
         if (canDeleteModel(value))

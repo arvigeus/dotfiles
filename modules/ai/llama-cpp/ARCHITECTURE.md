@@ -94,11 +94,40 @@ choices. `[*]` applies to every preset and to cached models without a preset:
 - `dedup-cache-models = true`: the cache entry for a preset's files is hidden
   once downloaded, so each model is listed once.
 
+Keep the [Assistant card](../../desktop/quickshell/ARCHITECTURE.md#assistant)
+in sync with each chat reference. Compare candidate workloads with the
+closest existing preset. Prefer a replacement when it covers the same role
+and has a measured advantage. Keep a separate entry when it serves a
+distinct language, device budget or workflow. Download size should reflect
+the router transfer, including any projector it fetches for a text-only preset.
+
 Tags are the contract with clients: `chat` marks a model for the Assistant and
 Pip, `tools` enables tool calling, `vision` accepts images, `reasoning` has a
 thinking switch and `speech` marks Pip's voice. `default` marks the chat model
 clients list first and fall back to when a stored choice no longer exists. `c` sets the context window;
 without it the router fits the largest window that fits free memory.
+
+### Single-session presets
+
+The 64k Qwen4 preset shares the coding weights but disables automatic projector
+loading, uses one slot, caps host prompt caching at 512 MiB and disables
+reasoning. Its 26 CPU expert layers and lazy embedding placement are important.
+The larger window is for long text tasks. Short coding accuracy has been
+inconsistent. GPT-OSS uses native MXFP4, one 32k slot, low reasoning effort
+and automatic fitting with a 1024 MiB target. Only advertise chat because
+desktop actions and handling rejected operations have been unreliable.
+
+Both can approach the 8 GiB device limit even alone. Avoid concurrent inference
+when testing. The training context reported by the catalogue can exceed the
+active window. Read the loaded instance's generation settings via `/props`.
+See the private model evaluation verdicts for workload and memory details.
+
+Ministral 3 8B and BgGPT 4 27B are optional 16k text presets. Both use one
+slot and skip loading a projector. The router still fetches a projector for
+Ministral. Keep BgGPT on `load-mode = dio` to limit page cache pressure.
+Its automatic loading mode exceeded the host swap guard. The direct read
+runs fit on AC with one model active. Avoid overlapping with other large
+inference jobs.
 
 ## Router behaviour relied on
 

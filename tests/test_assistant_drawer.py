@@ -1,5 +1,6 @@
 """Local assistant service boundaries, SSE failures and the compact drawer."""
 
+import configparser
 import contextlib
 import http.server
 import io
@@ -1237,6 +1238,39 @@ class AssistantBackendTests(unittest.TestCase):
 class RouterControlTests(unittest.TestCase):
     """The backend's control of the llama.cpp router and its user unit."""
 
+    def test_each_chat_quant_has_a_card_before_download(self):
+        path = support.REPO / 'modules/ai/llama-cpp/files/etc/llama/server/models.ini'
+        presets = configparser.ConfigParser(interpolation=None)
+        presets.read_string('[router]\n' + path.read_text())
+        refs = {
+            presets[name]['hf-repo']
+            for name in presets.sections()
+            if 'chat' in presets[name].get('tags', '').split(',')
+        }
+        self.assertEqual(set(backend.model_cards()), refs)
+        for ref in refs:
+            with self.subTest(ref=ref):
+                row = preset('test', repository=ref, downloaded=False)
+                model, = backend.chat_models([row])
+                self.assertFalse(model['downloaded'])
+                self.assertGreater(model['downloadGB'], 0)
+                self.assertTrue(model['publisher'] and model['summary'])
+                self.assertNotEqual(model['label'], model['id'])
+
+    def test_replaced_model_is_listed_only_while_installed(self):
+        old = preset('old')
+        new = preset('new', downloaded=False)
+        cards = {
+            backend.repository(old): {'replacedBy': 'new'},
+            backend.repository(new): {'label': 'New release'},
+        }
+        with patch.object(backend, 'model_cards', return_value=cards):
+            models = backend.chat_models([old, new])
+            self.assertEqual(models[0]['replacement'], 'New release')
+            old['context_length'] = None
+            self.assertEqual([m['id'] for m in backend.chat_models([old, new])], ['new'])
+            self.assertEqual(backend.chat_models([old])[0]['id'], 'old')
+
     def test_chat_models_are_the_curated_presets(self):
         rows = [
             preset('Zeta'),
@@ -1486,6 +1520,16 @@ class RouterControlTests(unittest.TestCase):
                     router.busy['local'] = busy
                     with self.assertRaisesRegex(ValueError, 'loading or answering'):
                         backend.control(operation, dict(model='local'))
+                self.assertEqual(router.writes(), [])
+
+    def test_delete_respects_shared_coding_weights(self):
+        for state in ('loading', 'loaded', 'sleeping'):
+            with self.subTest(state=state), serving(
+                preset(), preset('long', ('coding',), state, repository='fixture/local-GGUF:Q4_K_M')
+            ) as router:
+                self.assertEqual(backend.status()['models'][0]['sharedWith'], ['long'])
+                with self.assertRaisesRegex(ValueError, 'Unload long first'):
+                    backend.control('delete', dict(model='local'))
                 self.assertEqual(router.writes(), [])
 
     def test_delete_unloads_removes_files_by_reference_and_rescans(self):
@@ -1939,6 +1983,8 @@ else:
     models=[dict(id='local',downloaded=True,size=0.5,labels=['chat','vision','reasoning']),dict(id='code',downloaded=True,size=2,labels=['chat']),dict(id='new',downloaded=state['new'],size=2.5 if state['new'] else 0,labels=['chat'])]
     for row in models:
         row.update(label=row['id'],supportsTools='tools' in row['labels'],target=row['id'],repository='fixture/'+row['id']+'-GGUF:Q4_K_M',context=32768)
+        if row['id']=='new' and state.get('card'):row.update(state['card'])
+        if row['id']=='local' and state.get('sharedWith'):row['sharedWith']=state['sharedWith']
         if row['id'] in state.get('deleted',[]):row.update(downloaded=False,size=0)
     models.sort(key=lambda row:(not row['downloaded'],row['id']))
     loaded=state.get('instances',[dict(id='local',state='loaded',busy=False,pinned=False)] if state['loaded'] else [])
@@ -2477,6 +2523,9 @@ ShellRoot {
                         loaded=True,
                         new=False,
                         downloads=[],
+                        card=dict(label='Fresh 8B', publisher='Example · France',
+                                  downloadGB=5.2, summary='Draft short letters.'),
+                        sharedWith=['long'],
                         deleteError='Disk is read-only',
                     )
                 )
@@ -2524,11 +2573,23 @@ ShellRoot {
    check(AssistantService.selectedModel==="code"&&!drawer.modelPopup.visible,"row padding cannot select model");
    drawer.modelPopup.open();
   }else if(stage===4){
+   check(!find(model("code"),"assistantModelStatus:code").visible,"idle row shows redundant metadata");
+   check(tip("new").text.includes("Draft short letters.")&&tip("new").text.includes("No desktop tools")&&tip("new").text.includes("France"),"missing undownloaded model details");
+   check(find(model("new"),"assistantModelStatus:new").text.includes("5.2 GB"),"missing size before download");
    check(tip("local")?.target===model("local")&&tip("local").text.includes("500 MB")&&tip("local").text.includes("fixture/local-GGUF:Q4_K_M")&&tip("local").text.includes("token context"),"metadata tooltip is not attached to whole row: "+tip("local")?.text);
+   const search=find(drawer.modelPopup.contentItem,"assistantModelSearch");
+   for(const term of ["france","short letters","Fresh 8B"]){
+    search.text=term;
+    check(drawer.modelPopup.rows.length===1&&drawer.modelPopup.rows[0].id==="new","card search missed "+term);
+   }
+   search.clear();
    input.mouseMove(model("local"),2,model("local").height-2);
   }else if(stage===5){
    if(!tip("local").requested)return;
    const idle=AssistantService.loaded;
+   check(remove("local").hint.includes("long"),"missing shared download warning");
+   AssistantService.loaded=[{id:"long",state:"loaded",busy:false,pinned:false}];
+   check(!remove("local").enabled&&remove("local").hint.includes("Unload long"),"shared weights in use are deletable");
    for(const instance of [{state:"loaded",busy:true},{state:"loading",busy:false}]){
     AssistantService.loaded=[Object.assign({id:"local",pinned:false},instance)];
     check(!AssistantService.canDeleteModel("local")&&!remove("local").enabled,"an answering or loading model is deletable");
